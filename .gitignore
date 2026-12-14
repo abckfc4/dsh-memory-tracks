@@ -1,0 +1,6 @@
+node_modules/
+.model-cache/
+*.log
+*.tgz
+eval/
+.DS_Store

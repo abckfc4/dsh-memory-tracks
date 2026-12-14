@@ -1,0 +1,23 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 520" width="1200" height="520">
+  <rect width="1200" height="520" fill="#141018"/>
+  <!-- 左：一份被压扁的摘要 -->
+  <rect x="60" y="120" width="440" height="280" rx="16" fill="#1e1826" stroke="#2f2739"/>
+  <rect x="92" y="156" width="376" height="10" rx="5" fill="#3a3148"/>
+  <rect x="92" y="182" width="300" height="10" rx="5" fill="#332b41"/>
+  <rect x="92" y="208" width="336" height="10" rx="5" fill="#2e2740"/>
+  <rect x="92" y="234" width="220" height="10" rx="5" fill="#2a2339"/>
+  <text x="92" y="300" font-family="system-ui,sans-serif" font-size="20" fill="#7b6f8c">压缩之后：只剩一行摘要</text>
+  <!-- 箭头 -->
+  <path d="M520 260h140" stroke="#8fb7d9" stroke-width="4" stroke-linecap="round" stroke-dasharray="8 10"/>
+  <path d="M648 246l22 14-22 14z" fill="#8fb7d9"/>
+  <!-- 右：摘要 + 一本还能翻回原句的册子 -->
+  <rect x="700" y="120" width="440" height="280" rx="16" fill="#1e1826" stroke="#2f2739"/>
+  <rect x="732" y="156" width="220" height="10" rx="5" fill="#3a3148"/>
+  <rect x="732" y="182" width="170" height="10" rx="5" fill="#332b41"/>
+  <rect x="732" y="230" width="376" height="128" rx="12" fill="#231a2c" stroke="#e8b4c8" stroke-width="2"/>
+  <rect x="756" y="256" width="300" height="9" rx="4" fill="#4a3b57"/>
+  <rect x="756" y="278" width="332" height="9" rx="4" fill="#43354f"/>
+  <rect x="756" y="300" width="260" height="9" rx="4" fill="#3b2f46"/>
+  <text x="756" y="340" font-family="system-ui,sans-serif" font-size="18" fill="#e8b4c8">原文册：mem_read 取回原话</text>
+  <text x="60" y="466" font-family="system-ui,sans-serif" font-size="22" fill="#9c90ad">本地 JSONL · 公开格式 · 压缩折不掉</text>
+</svg>

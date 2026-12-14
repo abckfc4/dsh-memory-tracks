@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "Memory Tracks",
+    "description": "Compaction may downsample; the original words may not vanish. Every utterance is appended to a local JSONL raw track, facts are recorded one line at a time and point back to the exact quote, and superseded facts stay on disk without staying authoritative. After compaction the agent can still pull the original sentence back verbatim. It does not take over the host compaction engine; it is local-first, with optional semantic recall and auto-distillation disabled by default.",
+    "detail": "docs/DETAIL.md"
+  }
+}

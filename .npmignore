@@ -1,0 +1,7 @@
+node_modules/
+.model-cache/
+*.log
+*.bak
+*.bak-*
+*.tmp
+eval/

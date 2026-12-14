@@ -1,0 +1,4308 @@
+/**
+ * dsh-memory-tracks — 多轨记忆
+ *
+ * 一句话：压缩可以降采样，原文不许消失；插件可以换，格式必须公开。
+ *
+ * 三条轨道 + 两个机制（每一条都是从别人趟过的坑里捡来的，出处写在行内注释里）：
+ *   1. 原文轨 raw/    逐条原话追加，不摘要、不切碎。公开格式（JSONL），谁死了都能读。
+ *                      ← dsh-world「把原文留在眼前」+ xiaoyu-wake 的 rawpool
+ *   2. 事实轨 facts   一句话一条，带 ref 指回原文、带 supersedes 指回它取代的那条。
+ *                      ← superseded_by 的取代不删
+ *   3. 注入卡          每轮一小段（默认 <400 字）：数据在哪、怎么查、还欠哪笔账。
+ *                      ← dsh-mind 的「每轮注入」+ xiaoyu-wake 的欠账
+ *
+ * 设计边界（三条，不谈判）：
+ *   - **不接管宿主的压缩引擎**。压缩器只有一个座位，那行配置是你精调过的，
+ *     插件不该去抢；本插件只在压缩之后仍然能把原文捞回来。
+ *   - **默认本地运行**。原文与事实落在本地 JSONL；可选语义检索使用随包附带的小模型（不联网）；可选归纳仅在用户配置模型 API 后才联网。
+ *   - **相似只提示、不拦截**。拦截会静默丢记忆，误杀事后救不回来。
+ */
+
+import { existsSync, mkdirSync, appendFileSync, readFileSync, readdirSync, statSync, writeFileSync, rmSync, renameSync, cpSync, copyFileSync } from 'node:fs'
+import { gzipSync, gunzipSync } from 'node:zlib'
+import { join, dirname, basename, resolve, sep, isAbsolute } from 'node:path'
+import { execFileSync } from 'node:child_process'
+import { createServer } from 'node:http'
+import { homedir } from 'node:os'
+import { fileURLToPath, pathToFileURL } from 'node:url'
+import { createRequire } from 'node:module'
+import { randomUUID } from 'node:crypto'
+
+const __require = createRequire(import.meta.url)
+/** 跟官方 dsh-time-context 一样用 createUserMessage；自测/缺包时退回同形状对象。 */
+function makeContextUserMessage(text, pluginName) {
+  const payload = {
+    content: [{ type: 'text', text }],
+    source: {
+      kind: pluginName,
+      form: 'snapshot',
+      sections: [{ name: pluginName, text }],
+    },
+  }
+  try {
+    const { createUserMessage } = __require('@deepseek-ai/dsh-llm')
+    return createUserMessage(payload)
+  } catch {
+    return { id: randomUUID(), role: 'user', ...payload }
+  }
+}
+
+
+export const name = 'memory-tracks'
+export const inject = ['systemPrompt', 'tools']
+/** 自测用：最近一次 apply 挂上的自动回忆接口（不进 cordis ctx） */
+export const testing = { autoRecall: null }
+
+const PLUGIN_DIR = dirname(fileURLToPath(import.meta.url))
+
+// ------------------------------------------------------------------ 配置
+
+function str(v, fb) {
+  return typeof v === 'string' && v.trim() ? v.trim() : fb
+}
+
+function resolveConfig(raw) {
+  const o = raw && typeof raw === 'object' ? raw : {}
+  return {
+    dir: str(o.dir, join(homedir(), '.dsh', 'memory-tracks')),
+    inject: o.inject !== false,
+    order: Number(o.order) || 955,
+    recentFacts: Math.max(0, Math.min(10, Number(o.recentFacts ?? 4))),
+    // 命中这些词但本轮没落笔，就顶一行欠账。判据只依赖「收到消息」这个事件，不靠自觉。
+    debtWords: Array.isArray(o.debtWords) && o.debtWords.length
+      ? o.debtWords.map(String)
+      : ['记住', '记下', '别忘', '记一下', '记着', '你要记得'],
+    maxRawDays: Math.max(1, Number(o.maxRawDays) || 40),
+    // 同主题自动合并门槛：到这个相似度就把旧条标成「被取代」，旧条不删、留痕。
+    mergeAt: Math.min(0.95, Math.max(0.5, Number(o.mergeAt ?? 0.6))),
+    // 多久没对话算「闲下来」，跑一次本地整理（dream）。不调模型。
+    dreamIdleHours: Math.max(1, Number(o.dreamIdleHours ?? 3)),
+    // ---- 自动归纳（把事实压成规则）：零增长型花销，带冷却与每日上限
+    autoDistill: o.autoDistill === true,
+    distillModel: String(o.distillModel || 'qwen-plus-latest'),
+    distillKeyPath: str(o.distillKeyPath, String(process.env.DASHSCOPE_API_KEY_FILE || '')),
+    distillMinNew: Math.max(50, Number(o.distillMinNew ?? 200)),
+    distillMaxPerDay: Math.max(0, Number(o.distillMaxPerDay ?? 2)),
+    // 每天自动归纳一次（可选，默认关闭；需要模型 API 配置后才会启用）
+    distillDaily: o.distillDaily === true,
+    distillThemesPerDay: Math.max(1, Math.min(4, Number(o.distillThemesPerDay ?? 2))),
+    distillPerTheme: Math.max(1, Math.min(5, Number(o.distillPerTheme ?? 2))),
+    // 本机记忆本/年轮小页端口（0.9.5 起正式读配置；以前写了也不生效）
+    webPort: Math.max(1, Math.min(65535, Number(o.webPort) || 18800)),
+    py: str(o.py, 'python'), genScript: str(o.genScript, ''),
+    // ---- 自动回忆（0.9.6）：本地检索，塞到本步消息尾巴，不动前缀缓存
+    autoRecall: o.autoRecall !== false,
+    autoRecallMax: Math.max(1, Math.min(5, Number(o.autoRecallMax ?? 3))),
+    autoRecallThreshold: Math.min(0.95, Math.max(0.3, Number(o.autoRecallThreshold ?? 0.55))),
+    autoRecallMinChars: Math.max(2, Math.min(20, Number(o.autoRecallMinChars ?? 4))),
+    autoRecallSnippet: Math.max(40, Math.min(160, Number(o.autoRecallSnippet ?? 80))),
+    autoRecallSemantic: o.autoRecallSemantic !== false,
+    autoRecallModel: String(o.autoRecallModel || 'Xenova/bge-small-zh-v1.5'),
+    // 0.9.8：默认用完整版 fp32（多次跑结果稳定）；想省空间可设 autoRecallDtype: 'q8'
+    autoRecallDtype: String(o.autoRecallDtype || 'fp32'),
+    autoRecallSemThreshold: Math.min(0.95, Math.max(0.35, Number(o.autoRecallSemThreshold ?? 0.55))),
+    autoRecallLitWeight: Math.min(1, Math.max(0, Number(o.autoRecallLitWeight ?? 0.4))),
+    autoRecallSemWeight: Math.min(1, Math.max(0, Number(o.autoRecallSemWeight ?? 0.6))),
+    autoRecallModelCache: str(o.autoRecallModelCache, ''),
+  }
+}
+
+// ------------------------------------------------------------------ 小工具
+
+const p2 = (n) => String(n).padStart(2, '0')
+const dayOf = (ms) => {
+  const d = new Date(ms)
+  return `${d.getFullYear()}-${p2(d.getMonth() + 1)}-${p2(d.getDate())}`
+}
+const ensureDir = (d) => { if (!existsSync(d)) mkdirSync(d, { recursive: true }) }
+
+/** 原子写：先写临时文件再 rename，避免写一半把原文件弄坏。 */
+function atomicWrite(file, body) {
+  ensureDir(dirname(file))
+  const tmp = `${file}.tmp-${process.pid}-${Date.now().toString(36)}`
+  writeFileSync(tmp, body, 'utf8')
+  try {
+    renameSync(tmp, file)
+  } catch (e) {
+    try { rmSync(tmp, { force: true }) } catch { /* ignore */ }
+    throw e
+  }
+}
+
+/** 会话短标签：去掉 session- 前缀再取前 8 位，避免所有会话都撞成 "session-"。 */
+function sidTag(sid) {
+  const s = String(sid || '')
+  const bare = s.startsWith('session-') ? s.slice('session-'.length) : s
+  const tag = bare.replace(/[^\w.-]/g, '').slice(0, 8)
+  return tag || s.replace(/[^\w.-]/g, '').slice(0, 8) || 'unknown'
+}
+
+/** 全局唯一 uid：时间 + 进程内计数 + 随机，重启也不撞。 */
+let __uidSeq = 0
+function mintUid() {
+  __uidSeq += 1
+  return `u${Date.now().toString(36)}${(__uidSeq % 1e6).toString(36)}${Math.random().toString(36).slice(2, 6)}`
+}
+
+/** 日期参数：必须是 YYYY-MM-DD，且是真实存在的日期（2026-02-30 不算）。 */
+function isValidDay(day) {
+  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(String(day ?? ''))
+  if (!m) return false
+  const y = Number(m[1]), mo = Number(m[2]), d = Number(m[3])
+  const dt = new Date(Date.UTC(y, mo - 1, d))
+  return dt.getUTCFullYear() === y && dt.getUTCMonth() === mo - 1 && dt.getUTCDate() === d
+}
+
+/**
+ * 文件名参数（slug）：只许 字母/数字（含中文）/ _ / -，可带单个点（如 v1.2），
+ * 不许 `..`、路径分隔符、绝对路径、NUL。
+ */
+function isSafeSlug(slug) {
+  const s = String(slug ?? '')
+  if (!s || s.length > 80) return false
+  if (s.includes('\0') || s.includes('..') || s.includes('/') || s.includes('\\')) return false
+  if (isAbsolute(s) || /^[A-Za-z]:/.test(s)) return false
+  if (s.startsWith('.') || s.endsWith('.')) return false
+  return /^[\p{L}\p{N}_.-]+$/u.test(s)
+}
+
+/** 纵深防御：解析后的路径必须落在 root 目录里面。 */
+function isInside(root, target) {
+  const r = resolve(root)
+  const t = resolve(target)
+  return t === r || t.startsWith(r.endsWith(sep) ? r : r + sep)
+}
+
+// ---------------------------------------------------------------------------
+// 采集过滤：只记录 user 发出的正文，拦住系统提示、工具返回、自动回忆注入等非对话文本。
+// 优先级：sid 黑名单 → source.kind 黑名单 → 文本开头特征。只对用户消息生效。
+// ---------------------------------------------------------------------------
+const RAW_SID_DENY = []
+const RAW_SRC_DENY = new Set([
+  'time-context', 'runtime-context', 'plugin:meow-memory', 'tool', 'model',
+  'agent-instructions', 'skill-catalog', 'loop-guard', 'tool-jobs',
+  'plugin:cache-guard', 'plugin:dsh-command-context-trim', 'compact-checkpoint',
+  'system-prompt', 'schedule', 'agent-message', 'subagent-settled',
+  'memory-tracks', // 本插件自动回忆注入，不当作 user 发言
+])
+const RAW_TEXT_NOISE = [
+  '<system-reminder>', '===== 长期记忆', '[meow-memory-dream]', '[meow-memory-reflect]',
+  'Time sampled while preparing', '[context-trim]',
+  'The user changed the approval policy', 'The following instructions are ACTIVE',
+  '可能相关的记忆，仅供参考', 'You have produced this same output',
+  '你是一个信息提炼员', '你是"记忆提炼工',
+]
+/** sid 黑名单：整条会话都不进原文轨。 */
+function isHumanUserEvent(event) {
+  return event?.type === 'user/message' && event.data?.source?.kind === 'user'
+}
+
+function rawSidBlocked(sid) {
+  const s = String(sid || '')
+  if (!s) return false
+  for (const d of RAW_SID_DENY) if (s.startsWith(d)) return true
+  return false
+}
+/** 内容闸：source.kind 或文本开头像系统注入的，返回原因；能收就返回空。 */
+function rawTextBlocked(src, text) {
+  const k = String(src || '').trim()
+  if (k && RAW_SRC_DENY.has(k)) return 'src:' + k
+  const t = String(text || '').trim()
+  if (!t) return 'empty'
+  for (const n of RAW_TEXT_NOISE) if (t.startsWith(n)) return 'text:' + n
+  return ''
+}
+
+function blocksToText(content) {
+  if (typeof content === 'string') return content
+  if (!Array.isArray(content)) return ''
+  return content
+    .filter((b) => b && b.type === 'text')
+    .map((b) => String(b.text || ''))
+    .join('\n')
+    .trim()
+}
+
+/** 中文按二元组切，英文数字按词切。够用，且不引依赖。 */
+function grams(s) {
+  const t = String(s || '').toLowerCase().replace(/[\s\p{P}]+/gu, ' ')
+  const out = new Set()
+  for (const w of t.split(' ')) {
+    if (!w) continue
+    if (/^[a-z0-9_]+$/.test(w)) { if (w.length > 1) out.add(w) }
+    else {
+      const c = [...w]
+      for (let i = 0; i < c.length; i++) {
+        out.add(c[i])
+        if (i + 1 < c.length) out.add(c[i] + c[i + 1])
+      }
+    }
+  }
+  return out
+}
+
+/** Dice 系数：只用来看「像不像」，不做判断依据。 */
+function dice(a, b) {
+  if (!a.size || !b.size) return 0
+  let hit = 0
+  for (const x of a) if (b.has(x)) hit++
+  return (2 * hit) / (a.size + b.size)
+}
+
+/** 包含率：a 里有多少比例的字词能在 b 里找到。比 dice 更适合「短事实 vs 长原话」。 */
+function contain(a, b) {
+  if (!a.size || !b.size) return 0
+  let hit = 0
+  for (const x of a) if (b.has(x)) hit++
+  return hit / a.size
+}
+
+// ------------------------------------------------------------------ 主函数
+
+export function apply(ctx, rawConfig) {
+  const cfg = resolveConfig(rawConfig)
+  const rawRoot = join(cfg.dir, 'raw')
+  const factsFile = join(cfg.dir, 'facts.jsonl')
+  const usageFileFacts = join(cfg.dir, 'facts-usage.json')
+  const alertsFileEarly = join(cfg.dir, 'alerts.jsonl')
+  let factsCorrupt = []   // 解析失败的原行，覆写时原样写回
+  // 事实库覆写入口：原子写；坏行原样保留，不因解析失败而丢掉。
+  // 访问频次（hits/lastHit/used*）改存 facts-usage.json，检索时不再整表重写。
+  const saveFacts = (list, corruptLines = factsCorrupt) => {
+    const body = [
+      ...list.map((f) => JSON.stringify(f)),
+      ...corruptLines,
+    ].join('\n') + (list.length || corruptLines.length ? '\n' : '')
+    atomicWrite(factsFile, body)
+  }
+  ensureDir(rawRoot)
+  ensureDir(cfg.dir)
+  // 首装：事实轨/警报轨先落一个空文件，别让自检第一眼就报 ENOENT
+  for (const p of [factsFile, alertsFileEarly]) {
+    try { if (!existsSync(p)) writeFileSync(p, '', 'utf8') } catch { /* 建不了就让自检去说 */ }
+  }
+
+  const sessions = new Map()
+  const seqRestored = new Set()
+  /** 从磁盘恢复该会话已有的最大 seq（含归档），避免重启后编号从 0 重数。 */
+  const restoreSeq = (sid) => {
+    if (!sid || seqRestored.has(sid)) return
+    seqRestored.add(sid)
+    let max = 0
+    const tag = sidTag(sid)
+    const bump = (rec) => {
+      if (!rec) return
+      if (String(rec.sid || '') !== String(sid)) return
+      const m = String(rec.rid || '').match(/#(\d+)$/)
+      if (m) max = Math.max(max, Number(m[1]) || 0)
+    }
+    try {
+      // 扫全部 raw/ 日目录（不只 maxRawDays），避免漏掉尚未归档的旧序号
+      if (existsSync(rawRoot)) {
+        for (const d of readdirSync(rawRoot)) {
+          const dir = join(rawRoot, d)
+          try { if (!statSync(dir).isDirectory()) continue } catch { continue }
+          let files = []
+          try { files = readdirSync(dir) } catch { continue }
+          for (const f of files) {
+            if (!f.endsWith('.jsonl')) continue
+            let txt = ''
+            try { txt = readFileSync(join(dir, f), 'utf8') } catch { continue }
+            for (const line of txt.split('\n')) {
+              if (!line) continue
+              try { bump(JSON.parse(line)) } catch { /* skip */ }
+            }
+          }
+        }
+      }
+      // 归档里也扫一遍，防止编号回落到已归档的最大值之下
+      const archRoot = join(cfg.dir, 'archive')
+      if (existsSync(archRoot)) {
+        for (const f of readdirSync(archRoot)) {
+          if (!f.endsWith('.jsonl.gz')) continue
+          let txt = ''
+          try { txt = gunzipSync(readFileSync(join(archRoot, f))).toString('utf8') } catch { continue }
+          for (const line of txt.split('\n')) {
+            if (!line) continue
+            try { bump(JSON.parse(line)) } catch { /* skip */ }
+          }
+        }
+      }
+    } catch { /* 恢复失败就从 0 开始，uid 仍保证全局唯一 */ }
+    const s = sessions.get(sid)
+    if (s && max > s.seq) s.seq = max
+    else if (!s && max) {
+      sessions.set(sid, { seq: max, turns: 0, debt: null, sawUser: false, lastWrite: 0 })
+    }
+    // 兼容：旧 rid 形如 session-#N（所有会话撞成同一个前缀）时，也别让新会话从很小的数开始撞旧号
+    void tag
+  }
+  const st = (sid) => {
+    let s = sessions.get(sid)
+    if (!s) { s = { seq: 0, turns: 0, debt: null, sawUser: false, lastWrite: 0 }; sessions.set(sid, s) }
+    restoreSeq(sid)
+    s = sessions.get(sid) || s
+    hydrateDebt(sid, s)
+    return s
+  }
+  const sidOf = (session) => {
+    const s = session && (session.id || (session.header && session.header.id))
+    return s ? String(s) : ''
+  }
+
+  // ---- 事实轨：全部读进内存（个人量级，几千条不是问题），写入即追加
+  let facts = []
+  let factsAt = 0
+  let factUsage = {}
+  let factUsageAt = 0
+  const loadFactUsage = () => {
+    try {
+      if (!existsSync(usageFileFacts)) { factUsage = {}; return }
+      const mt = statSync(usageFileFacts).mtimeMs
+      if (mt === factUsageAt) return
+      factUsageAt = mt
+      factUsage = JSON.parse(readFileSync(usageFileFacts, 'utf8')) || {}
+    } catch { factUsage = factUsage || {} }
+  }
+  const saveFactUsage = () => {
+    try {
+      atomicWrite(usageFileFacts, JSON.stringify(factUsage, null, 0) + '\n')
+      factUsageAt = 0
+    } catch { /* 计数失败不影响主流程 */ }
+  }
+  const bumpFactUsage = (ids, patch) => {
+    loadFactUsage()
+    let dirty = false
+    for (const id of ids) {
+      if (!id) continue
+      const row = factUsage[id] || (factUsage[id] = {})
+      patch(row)
+      dirty = true
+    }
+    if (dirty) saveFactUsage()
+  }
+  const usageOf = (id) => {
+    loadFactUsage()
+    return factUsage[id] || {}
+  }
+  const loadFacts = () => {
+    if (!existsSync(factsFile)) { facts = []; factsCorrupt = []; return }
+    try {
+      const mtime = statSync(factsFile).mtimeMs
+      if (mtime === factsAt) return
+      factsAt = mtime
+      const ok = []
+      const bad = []
+      for (const l of readFileSync(factsFile, 'utf8').split('\n')) {
+        if (!l) continue
+        try { ok.push(JSON.parse(l)) } catch { bad.push(l) }
+      }
+      facts = ok
+      factsCorrupt = bad
+    } catch { /* 读不到就用手上这份 */ }
+  }
+  loadFacts()
+  loadFactUsage()
+
+  const appendFact = (rec) => {
+    appendFileSync(factsFile, JSON.stringify(rec) + '\n', 'utf8')
+    facts.push(rec)
+    factsAt = 0
+  }
+
+  /** 有效条目：没被取代的那些。被取代的留着，但默认不返。 */
+  const supersededIds = () => {
+    const s = new Set()
+    for (const f of facts) {
+      if (f.supersedes) s.add(f.supersedes)
+      // 审计判为「原话根本不支持」的，默认不再返回（不删，留着可回查）
+      if (f.audit === 'no') s.add(f.id)
+    }
+    return s
+  }
+
+  // ---- dream：闲下来自己整理一遍（纯本地规则，不调模型、不联网）
+  // 同一层里几乎说同一件事的两条 → 保留新的，旧的挂 supersedes 指过去（不删）。
+  const dream = ({ dryRun = false } = {}) => {
+    loadFacts()
+    const dead = supersededIds()
+    const live = facts.filter((f) => !dead.has(f.id))
+    const gs = live.map((f) => ({ f, g: grams(f.text) }))
+    const dropped = new Set()
+    const pairs = []
+    for (let i = 0; i < gs.length; i++) {
+      if (dropped.has(gs[i].f.id)) continue
+      for (let j = i + 1; j < gs.length; j++) {
+        const a = gs[i], b = gs[j]
+        if (dropped.has(b.f.id)) continue
+        if (a.f.layer !== b.f.layer) continue
+        const sc = dice(a.g, b.g)
+        if (sc < 0.75) continue
+        const older = a.f.at <= b.f.at ? a.f : b.f
+        const keep = older === a.f ? b.f : a.f
+        if (keep.supersedes) continue          // 已经有一条明确的取代关系，别插嘴
+        pairs.push({ keep: keep.id, drop: older.id, score: Number(sc.toFixed(2)), text: String(keep.text).slice(0, 30) })
+        dropped.add(older.id)
+      }
+    }
+    if (!dryRun && pairs.length) {
+      const map = new Map(pairs.map((p) => [p.keep, p.drop]))
+      const out = facts.map((f) => (map.has(f.id) ? { ...f, supersedes: map.get(f.id), tidiedBy: 'dream', tidiedAt: Date.now() } : f))
+      saveFacts(out, factsCorrupt)
+      facts = out
+      factsAt = 0
+    }
+    return { ok: true, dryRun, live: live.length, pairs: pairs.length, sample: pairs.slice(0, 5) }
+  }
+
+  // 多久没说话算「闲下来」。一次对话里连着几十轮，不该每轮都整理。
+  let lastActivityAt = 0
+  let lastDreamAt = 0
+  const maybeDream = () => {
+    try {
+      const now = Date.now()
+      const idle = lastActivityAt ? now - lastActivityAt : 0
+      lastActivityAt = now
+      if (idle < cfg.dreamIdleHours * 3600e3) return
+      if (now - lastDreamAt < 6 * 3600e3) return
+      lastDreamAt = now
+      const r = dream({})
+      if (r.pairs) ctx.logger?.info?.(`memory-tracks: dream 整理掉 ${r.pairs} 组重复`)
+    } catch { /* 整理失败不影响对话 */ }
+  }
+
+  // ---- 原文轨：一条一条追加，永不摘要
+  // 归一化：去掉空白与标点、全角转半角、压小写。同样的意思换个标点，不算新的一句。
+  const normOf = (s) =>
+    String(s || '')
+      .normalize('NFKC')
+      .replace(/[\u200b-\u200f\ufeff]/g, '')
+      .replace(/[，。！？、；：“”‘’（）《》〈〉…—～·,.!?;:"'()\[\]{}<>~\-_\s]/g, '')
+      .toLowerCase()
+
+  // 去重：只挡「同一会话、同一说话人、同一正文」在短窗口内的重复投递（事件重放）。
+  // 不按 sid 前 8 位、不分说话人的永久指纹会把另一会话/隔天再说的「晚安」也丢掉。
+  const RECENT_DEDUP_MS = 5000
+  const recentUniq = new Map() // key -> lastAt
+  const writeRaw = (sid, who, text, extra) => {
+    if (!text) return null
+    // 采集闸：隔离记录整条不进；用户消息还要过 source.kind 和开头特征。
+    // 拦掉的返回 null。
+    if (rawSidBlocked(sid)) return null
+    if (who === '用户' && rawTextBlocked(extra && extra.src, text)) return null
+    const s = st(sid)
+    const norm = normOf(text)
+    if (!norm) return null
+    const now = Date.now()
+    const uniq = `${String(sid)}|${who}|${norm}`
+    const prev = recentUniq.get(uniq)
+    if (prev && now - prev < RECENT_DEDUP_MS) return null  // 短窗口重放保护
+    // 顺手清掉过期指纹，避免 Map 无限涨
+    if (recentUniq.size > 2000) {
+      for (const [k, t] of recentUniq) if (now - t > RECENT_DEDUP_MS) recentUniq.delete(k)
+    }
+    s.seq += 1
+    const d = dayOf(now)
+    const dir = join(rawRoot, d)
+    ensureDir(dir)
+    const tag = sidTag(sid)
+    const rid = `${tag}#${s.seq}`
+    const uid = mintUid()
+    const rec = { rid, uid, at: now, sid, who, text, norm, uniq, ...(extra || {}) }
+    try {
+      appendFileSync(join(dir, `${String(sid).replace(/[^\w.-]/g, '_').slice(0, 40)}.jsonl`), JSON.stringify(rec) + '\n', 'utf8')
+      recentUniq.set(uniq, now)
+      s.lastWrite = rec.at
+      return rid
+    } catch (e) {
+      ctx.logger?.warn?.(`memory-tracks: 原文轨写入失败：${(e && e.message) || e}`)
+      return null
+    }
+  }
+
+  const rawFiles = () => {
+    if (!existsSync(rawRoot)) return []
+    const out = []
+    for (const d of readdirSync(rawRoot)) {
+      const full = join(rawRoot, d)
+      let ok = false
+      try { ok = statSync(full).isDirectory() } catch { ok = false }
+      if (!ok) continue
+      out.push(full)
+    }
+    out.sort().reverse()
+    return out.slice(0, cfg.maxRawDays)
+  }
+
+  // ---- 归档：原文轨**永不删**。超过 maxRawDays 的日子，按月压进 archive/<YYYY-MM>.jsonl.gz，
+  //      压缩成功、校验通过才撤下原目录；任何一步失败就原地留着（宁可占地方，不许丢一个字）。
+  const archRoot = join(cfg.dir, 'archive')
+  let lastArch = 0
+  const appendAlert = (level, what, detail) => {
+    try {
+      appendFileSync(alertsFileEarly, JSON.stringify({
+        at: new Date().toISOString(), level, what, detail: String(detail || '').slice(0, 300),
+      }) + '\n', 'utf8')
+    } catch { /* 告警写不出也不影响主流程 */ }
+    try { ctx.logger?.warn?.(`memory-tracks: ${what} — ${detail || ''}`) } catch { /* ignore */ }
+  }
+  const countJsonlLines = (txt) => {
+    let n = 0
+    for (const line of String(txt || '').split('\n')) if (line.trim()) n++
+    return n
+  }
+  const archiveOld = (force = false) => {
+    const now = Date.now()
+    if (!force && now - lastArch < 3600e3) return { moved: 0, skipped: true }
+    lastArch = now
+    if (!existsSync(rawRoot)) return { moved: 0 }
+    const stale = []
+    for (const d of readdirSync(rawRoot)) {
+      const full = join(rawRoot, d)
+      try { if (!statSync(full).isDirectory()) continue } catch { continue }
+      const t = Date.parse(`${d}T00:00:00+08:00`)
+      if (!Number.isFinite(t)) continue
+      if (now - t > cfg.maxRawDays * 86400e3) stale.push({ d, full })
+    }
+    if (!stale.length) return { moved: 0 }
+    const months = new Map()
+    for (const { d, full } of stale) {
+      const month = d.slice(0, 7)
+      const slot = months.get(month) || { texts: [], dirs: [], expectedLines: 0, readFailed: false }
+      let files = []
+      try { files = readdirSync(full).filter((f) => f.endsWith('.jsonl')) } catch { /* 空目录也一起收掉 */ }
+      for (const f of files) {
+        try {
+          const body = readFileSync(join(full, f), 'utf8')
+          slot.texts.push(body)
+          slot.expectedLines += countJsonlLines(body)
+        } catch (e) {
+          // 有文件读不了：这一天整目录都不归档、不删除
+          slot.readFailed = true
+          appendAlert('bad', '归档跳过：原文文件读不出', `${join(full, f)}: ${(e && e.message) || e}`)
+        }
+      }
+      if (!slot.readFailed) slot.dirs.push(full)
+      months.set(month, slot)
+    }
+    ensureDir(archRoot)
+    let moved = 0
+    for (const [month, slot] of months) {
+      if (slot.readFailed) continue
+      if (!slot.dirs.length) continue
+      const gz = join(archRoot, `${month}.jsonl.gz`)
+      let prev = ''
+      let prevLines = 0
+      if (existsSync(gz)) {
+        try {
+          prev = gunzipSync(readFileSync(gz)).toString('utf8')
+          prevLines = countJsonlLines(prev)
+        } catch (e) {
+          // 旧归档损坏：绝不覆盖，也不删原目录
+          appendAlert('bad', '归档中止：旧月度归档读不出', `${gz}: ${(e && e.message) || e}`)
+          continue
+        }
+      }
+      const newPart = slot.texts.join('')
+      const payload = (prev ? `${prev.replace(/\n*$/, '')}\n` : '') + newPart
+      const expect = prevLines + slot.expectedLines
+      const tmp = `${gz}.tmp-${process.pid}-${Date.now().toString(36)}`
+      try {
+        writeFileSync(tmp, gzipSync(Buffer.from(payload, 'utf8'), { level: 9 }))
+        // 校验：解压临时文件，条数必须对得上
+        const check = gunzipSync(readFileSync(tmp)).toString('utf8')
+        const got = countJsonlLines(check)
+        if (got !== expect) {
+          appendAlert('bad', '归档校验失败：条数对不上', `${month}: expect ${expect} got ${got}`)
+          try { rmSync(tmp, { force: true }) } catch { /* ignore */ }
+          continue
+        }
+        renameSync(tmp, gz)
+      } catch (e) {
+        try { rmSync(tmp, { force: true }) } catch { /* ignore */ }
+        appendAlert('bad', '归档失败，原目录保留', `${month}: ${(e && e.message) || e}`)
+        continue
+      }
+      for (const dir of slot.dirs) {
+        try { rmSync(dir, { recursive: true, force: true }); moved += 1 } catch { /* 删不掉就留着，下轮再来 */ }
+      }
+    }
+    return { moved }
+  }
+
+
+  // opts.allowIsolated：隔离记录（ns='isolated'）默认不进召回，只有明确指定才返回。
+  // opts.includeArchive：是否连 archive/*.jsonl.gz 一起扫（默认 true，归档后仍可取回）。
+  const scanArchiveFiles = () => {
+    const out = []
+    if (!existsSync(archRoot)) return out
+    try {
+      for (const f of readdirSync(archRoot).filter((x) => x.endsWith('.jsonl.gz')).sort().reverse()) {
+        out.push(join(archRoot, f))
+      }
+    } catch { /* ignore */ }
+    return out
+  }
+  const forEachRawRecord = (fn, opts) => {
+    const includeArch = !(opts && opts.includeArchive === false)
+    for (const dir of rawFiles()) {
+      let files = []
+      try { files = readdirSync(dir) } catch { continue }
+      for (const f of files) {
+        if (!f.endsWith('.jsonl')) continue
+        let lines = []
+        try { lines = readFileSync(join(dir, f), 'utf8').split('\n') } catch { continue }
+        for (const line of lines) {
+          if (!line) continue
+          let rec = null
+          try { rec = JSON.parse(line) } catch { continue }
+          if (fn(rec)) return true
+        }
+      }
+    }
+    if (!includeArch) return false
+    for (const gz of scanArchiveFiles()) {
+      let txt = ''
+      try { txt = gunzipSync(readFileSync(gz)).toString('utf8') } catch { continue }
+      for (const line of txt.split('\n')) {
+        if (!line) continue
+        let rec = null
+        try { rec = JSON.parse(line) } catch { continue }
+        if (fn(rec)) return true
+      }
+    }
+    return false
+  }
+  const scanRaw = (pred, limit, opts) => {
+    const allowBj = !!(opts && opts.allowIsolated)
+    const hits = []
+    forEachRawRecord((rec) => {
+      if (rec && rec.ns === 'isolated' && !allowBj) return false
+      if (rec && pred(rec)) {
+        hits.push(rec)
+        if (hits.length >= limit) return true
+      }
+      return false
+    }, opts)
+    return hits
+  }
+
+
+  // ---- 欠账：他说「记住」我没落笔，下一轮顶一行。逾期越久越沉（1→2→4→8 封顶）。
+function cleanDebtText(raw) {
+  let t = String(raw || '')
+  t = t.replace(/<system-reminder>[\s\S]*?<\/system-reminder>/g, ' ')
+  t = t.replace(/<[^>]{1,120}>/g, ' ')
+  t = t.replace(/Time sampled while preparing turn[^\n]*/gi, ' ')
+  t = t.replace(/\s+/g, ' ').trim()
+  return t
+}
+
+  // ---- 自动留痕：他一句话里出现旧事的词，就把「这条旧事」记一笔，不注入前缀。
+  // 为什么不做注入：卡在系统提示里，多一个字整段会话按未缓存重算（实测一次 17.5 万 token）。
+  // 所以只落盘到 traces/<日期>.jsonl，等我在干活时用 mem_recall / mem_status 自己看。
+  const tracesFile = () => join(cfg.dir, 'traces', `${new Date().toISOString().slice(0, 10)}.jsonl`)
+  let factIndex = null
+  const indexFacts = () => {
+    if (factIndex) return factIndex
+    const idx = new Map() // gram -> Set(factId)
+    let list = []
+    try { list = readJsonl(factsFile) } catch { list = [] }
+    factIndex = { list: [], idx }
+    for (const f of list) {
+      if (!f || !f.text) continue
+      if (f.expired || f.audit === 'no') continue
+      factIndex.list.push(f)
+      for (const g of grams(f.text)) {
+        if (!idx.has(g)) idx.set(g, new Set())
+        idx.get(g).add(f.id)
+      }
+    }
+    return factIndex
+  }
+  const autoTrace = (sid, text) => {
+    const t = String(text || '')
+    if (t.length < 6) return
+    const gs = [...grams(t)]
+    // 只拿「够长、够具体」的词去查：中文三字以上、英文标识符、端口/路径
+    const keys = gs.filter((g) => (/^[a-z0-9_]{3,}$/.test(g) || /^[\u4e00-\u9fa5]{3,}$/.test(g)))
+    if (!keys.length) return
+    const { list, idx } = indexFacts()
+    if (!list.length) return
+    const score = new Map()
+    for (const k of keys) {
+      const set = idx.get(k)
+      if (!set) continue
+      for (const id of set) score.set(id, (score.get(id) || 0) + 1)
+    }
+    if (!score.size) return
+    const top = [...score.entries()].sort((a, b) => b[1] - a[1]).slice(0, 3)
+    if (!top.length || top[0][1] < 2) return
+    const rows = []
+    for (const [id, sc] of top) {
+      if (sc < 2) continue
+      const f = list.find((x) => x.id === id)
+      if (!f) continue
+      rows.push({ at: Date.now(), sid, score: sc, factId: id, fact: String(f.text).slice(0, 120) })
+    }
+    if (!rows.length) return
+    try {
+      ensureDir(join(cfg.dir, 'traces'))
+      const fh = tracesFile()
+      const old = []
+      if (existsSync(fh)) old.push(...readFileSync(fh, 'utf8').split('\n').filter(Boolean))
+      // 同一天同一事实只记一次，别刷屏
+      const seen = new Set(old.map((l) => { try { return JSON.parse(l).factId } catch { return '' } }))
+      const add = rows.filter((r) => !seen.has(r.factId)).map((r) => JSON.stringify(r))
+      if (add.length) writeFileSync(fh, [...old, ...add].join('\n') + '\n', 'utf8')
+    } catch {}
+  }
+
+  const setDebt = (sid, text) => {
+    const text2 = cleanDebtText(text)
+    // @ 文件展开（`X.md file 1: 正文`）或剥完 reminder 只剩盘符路径：这不是他说的，
+    // 别把交接卡正文里恰好出现的「记住」当成欠账。2026-12-06 实测过这条污染。
+    if (/\.(md|txt|json|jsonl|js|py|log|yml)\s+file\s+\d+:/i.test(text2)) return
+    if (/^[A-Za-z]:[\\/]/.test(text2)) return
+    const hit = cfg.debtWords.find((w) => text2.includes(w))
+    if (!hit) return // 没命中「记住/别忘」这类词，不算欠账（否则状态里会冒出 undefined）
+    const s = st(sid)
+    // 同一句欠账不重复加重；换了新的问法才刷新时间。
+    if (s.debt && s.debt.word === hit && Date.now() - s.debt.at < 60e3) return
+    s.debt = { at: Date.now(), word: hit, excerpt: text2.slice(0, 60), times: (s.debt?.times || 0) + 1 }
+    persistDebt(sid, s.debt)
+  }
+  /**
+   * 欠账的重量：第 0 天 1，之后每过一天翻一倍，封顶 8。
+   * 抄 dsh-emotion-state 的承诺账：不翻倍就没有「拖久了心里沉」这件事。
+   */
+  const debtWeight = (debt) => {
+    if (!debt || !debt.at) return 1
+    const days = Math.max(0, Math.floor((Date.now() - debt.at) / 864e5))
+    return Math.min(8, 2 ** days)
+  }
+
+  // ---- 欠账落盘：重启后还能看见。文件 debts.json = { [sid]: {at,word,excerpt,times} }
+  const debtsFile = join(cfg.dir, 'debts.json')
+  const loadDebtsMap = () => {
+    try { return JSON.parse(readFileSync(debtsFile, 'utf8')) || {} } catch { return {} }
+  }
+  const persistDebt = (sid, debt) => {
+    try {
+      const map = loadDebtsMap()
+      if (debt) map[String(sid)] = debt
+      else delete map[String(sid)]
+      atomicWrite(debtsFile, JSON.stringify(map, null, 1) + '\n')
+    } catch { /* 落不下就算了 */ }
+  }
+  const clearAllDebts = () => {
+    for (const [sid, s] of sessions) if (s.debt) s.debt = null
+    try { atomicWrite(debtsFile, '{}\n') } catch { /* ignore */ }
+  }
+  const hydrateDebt = (sid, s) => {
+    if (s.debt) return
+    try {
+      const d = loadDebtsMap()[String(sid)]
+      if (d && d.word) s.debt = d
+    } catch { /* ignore */ }
+  }
+
+  // ---- 自动验：改完文件立刻查语法，不靠我"记得去验"
+  // 依据：2026-12-01 一天里栽两次都是这个形状——onclick="load('')" 引号嵌套整段 SyntaxError、
+  // 新代码调了根本不存在的 readFacts。人能忘，钩子不会。
+  const pendingEdits = new Map()
+  const appendCheck = (file, ok, msg) => {
+    try { appendFileSync(join(cfg.dir, 'autocheck.jsonl'), JSON.stringify({ at: Date.now(), file, ok, msg }) + '\n', 'utf8') } catch { /* 落不下就算了，别打断对话 */ }
+  }
+  const autoCheck = (file) => {
+    const m = String(file).toLowerCase().match(/\.([a-z0-9]+)$/)
+    const e = m ? m[1] : ''
+    if (!existsSync(file)) return
+    if (e === 'json') {
+      try { JSON.parse(readFileSync(file, 'utf8')); appendCheck(file, true, '') } catch (err) { appendCheck(file, false, String(err && err.message || err).slice(0, 400)) }
+      return
+    }
+    let cmd = null
+    let args = []
+    if (e === 'js' || e === 'mjs' || e === 'cjs') { cmd = process.execPath; args = ['--check', file] }
+    else if (e === 'py') { cmd = process.env.DSH_PYTHON || 'python'; args = ['-c', 'import ast,sys;ast.parse(open(sys.argv[1],encoding="utf-8").read())', file] }
+    else return
+    try {
+      execFileSync(cmd, args, { timeout: 20000, stdio: 'pipe' })
+      appendCheck(file, true, '')
+    } catch (err) {
+      const msg = String((err && err.stderr && err.stderr.toString()) || (err && err.message) || err).slice(0, 700)
+      appendCheck(file, false, msg)
+    }
+  }
+
+  // 最近一次自动检查（30 分钟内才算），抬头时一起带出去
+  const lastAutoCheck = () => {
+    try {
+      const p = join(cfg.dir, 'autocheck.jsonl')
+      if (!existsSync(p)) return null
+      const all = readFileSync(p, 'utf8').trim().split('\n')
+      for (let i = all.length - 1; i >= 0 && i >= all.length - 8; i--) {
+        try {
+          const o = JSON.parse(all[i])
+          if (o && Date.now() - Number(o.at) < 30 * 60e3) return o
+        } catch { /* 坏行跳过 */ }
+      }
+    } catch { /* 读不到就当没有 */ }
+    return null
+  }
+
+  // ---- 事件：原文轨在这里落盘
+  ctx.on('session/event', (session, event) => {
+    try {
+      if (!event || typeof event.type !== 'string') return
+      // 工具调用：改完文件自动验语法（放在最前，tool 事件不写原文轨）
+      if (event.type === 'tool/call') {
+        const nm = String(event.data && event.data.name || '')
+        if (nm === 'edit' || nm === 'write') {
+          try {
+            const a = JSON.parse(String(event.data && event.data.arguments || '{}'))
+            const p = String(a.file_path || '')
+            if (p) pendingEdits.set(String(event.data.callId || ''), p)
+          } catch { /* 参数不是 JSON 就别管 */ }
+        }
+        return
+      }
+      if (event.type === 'tool/result') {
+        const cid = String((event.data && event.data.message && event.data.message.toolCallId) || '')
+        if (cid && pendingEdits.has(cid)) {
+          const p = pendingEdits.get(cid)
+          pendingEdits.delete(cid)
+          try { autoCheck(p) } catch { /* 检查本身出错不能影响主流程 */ }
+        }
+        return
+      }
+      const sid = sidOf(session)
+      if (!sid) return
+      if (event.type === 'user/message') {
+        // Protocol user-role messages may be tool/model/plugin context. Only real human
+        // input may update his recent speech, memory, debt, or response-related state.
+        if (!isHumanUserEvent(event)) return
+        const text = blocksToText(event.data?.content)
+        if (!text) return
+        const s = st(sid)
+        // 隔了很久才说话：可能中间上下文被压缩过。这时候重算一次快照，
+        // 抬头就有把手可抓。这种「一次」很稀有，不会天天抖前缀。
+        if (s.turns > 0 && s.lastSeen && Date.now() - s.lastSeen > 90 * 60e3) writeSnap(sid, '隔了一阵')
+        s.sawUser = true
+        s.turns += 1
+        s.lastSeen = Date.now()
+        s.lastUser = String(text).slice(0, 300)
+        try { maybeDistill() } catch {}
+        writeRaw(sid, '用户', text, { kind: 'user', src: event.data?.source?.kind })
+        setDebt(sid, text)
+        try { autoTrace(sid, text) } catch {}
+        maybeDream()
+        return
+      }
+      if (event.type === 'compaction/start' || event.type === 'compaction/end') {
+        // 宿主要把老对话折掉了：这一刻把骨头写下来，下一轮贴在卡尾
+        st(sid).compactedAt = Date.now()
+        writeSnap(sid, '压缩')
+        return
+      }
+      if (event.type === 'assistant/message') {
+        const text = blocksToText(event.data?.content ?? event.data?.message?.content)
+        if (!text) return
+        st(sid).lastAsst = String(text).slice(0, 300)
+        writeRaw(sid, '助手', text, { kind: 'assistant' })
+        archiveOld()
+      }
+    } catch (e) {
+      ctx.logger?.warn?.(`memory-tracks: 事件处理失败：${(e && e.message) || e}`)
+    }
+  })
+
+  // ---- 注入卡：**恒定**，只有欠账一行会变。
+  // 为什么这么抠：卡挂在系统提示里，它变一个字，它后面整个会话都要按未缓存重计费。
+  // 实测一次 17.5 万 token。所以动态的东西（最近落笔、线索、经验全文、情绪数值）一律不进卡，
+  // 全走工具调用——工具结果落在对话尾部，不碰前缀。
+  const CARD_STATIC = [
+    '【多轨记忆】原文在 raw/，事实在 facts.jsonl（JSONL 公开格式，压缩后可回查）。',
+    '查旧事用 mem_recall（同时搜原文轨与事实轨，结果带 ref）；取原话用 mem_read；确认状态用 mem_status。',
+    '动手前可用 mem_glance / mem_card 查看相关记忆与方法卡；关键事实、决定、教训用 mem_note 落笔，并尽量指回原话。',
+    '给结论前先核证据：ref / 文件行号 / 命令输出。查不到就直说没有。',
+  ].join('\n')
+  // ---- 压缩快照：宿主把老对话折掉的那一刻，把「折不掉的骨头」写下来，挂在卡尾。
+  // 只在压缩时变一次文本 —— 反正压缩本身已经重写了整个前缀，这次抖动不额外收税。
+  // 这是我给自己留的「不会被折掉的抽屉把手」：折完抬头就能看见在追什么、最近记了什么。
+  const snapDir = join(cfg.dir, 'snap')
+  const snapFile = (sid) => join(snapDir, `${String(sid).replace(/[^\w.-]/g, '_')}.json`)
+  const writeSnap = (sid, why) => {
+    let text = ''
+    try {
+      const th = openThreads().slice(0, 3)
+      loadFacts()
+      const dead = supersededIds()
+      const live = facts.filter((f) => !dead.has(f.id)).slice(-3)
+      const parts = []
+      if (th.length) parts.push(`在追：${th.map((t) => String(t.text).slice(0, 30)).join('；')}`)
+      try {
+        const dues = dueSoonThreads().slice(0, 2)
+        if (dues.length) parts.push(`到期：${dues.map((t) => `${t.due} ${String(t.text).slice(0, 20)}`).join('；')}`)
+      } catch { /* 线索读不出就算了 */ }
+      if (live.length) parts.push(`最近记的：${live.map((f) => String(f.text).slice(0, 34)).join('；')}`)
+      try { parts.push(`心情：${moodAdvice(loadMood().dims)[0]}`) } catch { /* 情绪没起就不写 */ }
+      const s = sessions.get(sid)
+      if (s) hydrateDebt(sid, s)
+      if (s && s.debt) parts.push(`欠账：${s.debt.word}`)
+      const d = new Date()
+      text = `【${why || '压缩'}快照】${parts.join('｜')}`
+    } catch { text = '' }
+    try {
+      ensureDir(snapDir)
+      // 内容没变就不重写：卡在系统提示里，变一个字整个前缀按未缓存重计费（实测一次 39 万 token）。
+      try {
+        const old = JSON.parse(readFileSync(snapFile(sid), 'utf8'))
+        if (old && old.text === text) return text
+      } catch { /* 没有旧的就写 */ }
+      writeFileSync(snapFile(sid), JSON.stringify({ at: Date.now(), text }), 'utf8')
+    } catch { /* 写不进就当没有 */ }
+    return text
+  }
+  const readSnap = (sid) => {
+    try {
+      const o = JSON.parse(readFileSync(snapFile(sid), 'utf8'))
+      if (o && o.text && Date.now() - o.at < 24 * 3600e3) return o.text
+    } catch { /* 没有就不贴 */ }
+    return ''
+  }
+
+  const cardText = (sid) => {
+    const lines = [CARD_STATIC]
+    const snap = readSnap(sid)
+    if (snap) lines.push(snap)
+    return lines.join('\n')
+  }
+
+  if (cfg.inject) {
+    ctx.on('agent/created', ({ agent }) => {
+      try {
+        if (!agent || !agent.ctx || !agent.ctx.systemPrompt) return
+        const sid = sidOf(agent.session)
+        if (!sid) return
+        agent.ctx.systemPrompt.context({
+          name: 'memory-tracks:card',
+          order: cfg.order,
+          interpolate: false,
+          text: () => {
+            try { return cardText(sid) } catch { return '' }
+          },
+        })
+      } catch (e) {
+        ctx.logger?.warn?.(`memory-tracks: 注入卡注册失败：${(e && e.message) || e}`)
+      }
+    })
+  }
+
+  // ==================================================================
+  // 0.9.6 自动回忆：每轮用户说话后，本地搜记忆；够相关才塞一小段到本步消息尾巴。
+  // 不改注入卡（前缀缓存稳着）；对照官方 dsh-time-context 的 agent/pre-step。
+  // ==================================================================
+  const AUTO_RECALL_SHORT = new Set([
+    '嗯', '嗯嗯', '好', '好的', '行', '可以', '哦', '啊', '噢', '哈', '哈哈', '呵呵',
+    '晚安', '早安', '午安', '在吗', '你好', '嗨', '嘿', 'ok', 'OK', 'okay', 'Yes', 'yes',
+    '没事', '继续', '停', '收到', '谢谢', '感谢', '拜拜', '再见', '是的', '不是', '对', '嗯哼',
+  ])
+  const autoSeenFile = () => join(cfg.dir, 'auto-recall-seen.json')
+  const loadAutoSeen = () => {
+    try { return JSON.parse(readFileSync(autoSeenFile(), 'utf8')) || {} } catch { return {} }
+  }
+  const saveAutoSeen = (map) => {
+    try { atomicWrite(autoSeenFile(), JSON.stringify(map) + '\n') } catch { /* ignore */ }
+  }
+  const autoSeenFor = (sid) => {
+    const key = sidTag(sid) || String(sid).slice(0, 24)
+    const map = loadAutoSeen()
+    const arr = Array.isArray(map[key]) ? map[key] : []
+    return { key, map, set: new Set(arr) }
+  }
+  const rememberAutoSeen = (sid, keys) => {
+    if (!keys.length) return
+    const { key, map, set } = autoSeenFor(sid)
+    for (const k of keys) set.add(k)
+    const next = [...set]
+    map[key] = next.length > 200 ? next.slice(-200) : next
+    saveAutoSeen(map)
+  }
+
+  const lastHumanText = (messages) => {
+    if (!Array.isArray(messages)) return ''
+    for (let i = messages.length - 1; i >= 0; i--) {
+      const m = messages[i]
+      if (!m || m.role !== 'user') continue
+      if (m.source && m.source.kind && m.source.kind !== 'user') continue
+      return blocksToText(m.content)
+    }
+    return ''
+  }
+
+  const shouldSkipAutoQuery = (text) => {
+    const t = String(text || '').trim()
+    if (!t) return 'empty'
+    if (t.length < cfg.autoRecallMinChars) return 'short'
+    if (AUTO_RECALL_SHORT.has(t)) return 'filler'
+    if (AUTO_RECALL_SHORT.has(t.toLowerCase())) return 'filler'
+    // 纯标点/表情
+    if (/^[\p{P}\p{S}\s]+$/u.test(t)) return 'punct'
+    return ''
+  }
+
+  /** 本地检索：事实 + 原话。字面 +（可选）本地向量。跳过被取代与私密。 */
+  const AUTO_RECALL_NOISE = '的了是我你他她它们在有不这那就都也还和与或者把被让给对从到于为以之其么什吧呢啊嘛呀哦嗯吗谁怎最近怎么样如何可否'
+  const meaningfulGrams = (gs) => [...gs].filter((g) => {
+    if (g.length < 2) return false
+    if (g.length === 2 && (AUTO_RECALL_NOISE.includes(g[0]) || AUTO_RECALL_NOISE.includes(g[1]))) return false
+    return true
+  })
+
+  // ---- 向量缓存（事实为主；失败则全程字面）
+  const embFile = () => join(cfg.dir, 'embeddings.json')
+  /** 优先：用户自定义缓存 → 插件包内 models/（带齐对应精度 onnx）→ 记忆目录下 models/（可能再下载） */
+  const onnxFileForDtype = (dtype) => (dtype === 'q8' ? 'model_quantized.onnx' : 'model.onnx')
+  const hasLocalOnnx = (cacheDir, modelId, dtype) => {
+    if (!cacheDir || !modelId) return false
+    const file = onnxFileForDtype(dtype)
+    const cands = [
+      join(cacheDir, modelId, 'onnx', file),
+      join(cacheDir, 'Xenova', 'bge-small-zh-v1.5', 'onnx', file),
+    ]
+    return cands.some((p) => existsSync(p))
+  }
+  const modelCacheDir = () => {
+    if (cfg.autoRecallModelCache) return cfg.autoRecallModelCache
+    const bundled = join(PLUGIN_DIR, 'models')
+    if (hasLocalOnnx(bundled, cfg.autoRecallModel, cfg.autoRecallDtype)) return bundled
+    return join(cfg.dir, 'models')
+  }
+  let embApi = null
+  let embStore = null
+  let embTried = false
+  let embMode = 'literal'
+  const embedOpts = () => ({
+    modelId: cfg.autoRecallModel,
+    dtype: cfg.autoRecallDtype,
+    cacheDir: modelCacheDir(),
+  })
+  const loadEmbStore = () => {
+    if (embStore) return embStore
+    try {
+      embStore = JSON.parse(readFileSync(embFile(), 'utf8')) || {}
+    } catch {
+      embStore = { model: cfg.autoRecallModel, dtype: cfg.autoRecallDtype, dim: 0, items: {} }
+    }
+    if (!embStore.items) embStore.items = {}
+    // 0.9.8：存下来的向量如果是别的模型/别的精度算的，不能和现在的查询向量比，整份丢掉重算。
+    // 老文件没写 model/dtype 的，当作 0.9.7 默认的 q8。
+    const storedModel = embStore.model || cfg.autoRecallModel
+    const storedDtype = embStore.dtype || 'q8'
+    if (Object.keys(embStore.items).length && (storedModel !== cfg.autoRecallModel || storedDtype !== cfg.autoRecallDtype)) {
+      try { ctx.logger?.info?.(`memory-tracks: 向量缓存是 ${storedModel} / ${storedDtype} 算的，现在用 ${cfg.autoRecallModel} / ${cfg.autoRecallDtype}，重新计算`) } catch {}
+      embStore = { model: cfg.autoRecallModel, dtype: cfg.autoRecallDtype, dim: 0, items: {} }
+      try { saveEmbStore() } catch {}
+    }
+    return embStore
+  }
+  const saveEmbStore = () => {
+    try {
+      ensureDir(cfg.dir)
+      atomicWrite(embFile(), JSON.stringify(embStore) + '\n')
+    } catch { /* ignore */ }
+  }
+  const ensureEmbApi = async () => {
+    if (!cfg.autoRecallSemantic) { embMode = 'literal'; return null }
+    if (embApi) return embApi
+    if (embTried && !embApi) return null
+    embTried = true
+    try {
+      const url = pathToFileURL(join(dirname(fileURLToPath(import.meta.url)), 'lib', 'embed.mjs')).href
+      embApi = await import(url)
+      const st = await embApi.loadEmbedder(embedOpts())
+      if (!st.ok) {
+        embMode = 'literal'
+        try { ctx.logger?.info?.(`memory-tracks: 语义回忆不可用，用字面匹配（${st.error}）`) } catch {}
+        embApi = null
+        return null
+      }
+      embMode = 'semantic'
+      try { ctx.logger?.info?.(`memory-tracks: 语义回忆已开（${cfg.autoRecallModel} / ${cfg.autoRecallDtype}，${st.loadMs || '?'}ms）`) } catch {}
+      return embApi
+    } catch (e) {
+      embMode = 'literal'
+      embApi = null
+      try { ctx.logger?.info?.(`memory-tracks: 语义回忆加载失败，用字面匹配（${(e && e.message) || e}）`) } catch {}
+      return null
+    }
+  }
+
+  const scoreLiteral = (query, qg, qKeys, text) => {
+    const t = String(text || '')
+    if (!t) return null
+    const tl = t.toLowerCase()
+    const ql = query.toLowerCase()
+    const lit = tl.includes(ql) ? 1 : 0
+    const hitKeys = qKeys.filter((g) => tl.includes(g.toLowerCase()))
+    const d = dice(qg, grams(t))
+    const cov = qKeys.length ? hitKeys.length / qKeys.length : 0
+    const thr = cfg.autoRecallThreshold
+    const pass = !!(lit || hitKeys.some((g) => g.length >= 2) || d >= thr)
+    const raw = lit * 1.4 + cov * 1.1 + d * 0.7 + Math.min(0.6, hitKeys.length * 0.25)
+    const norm = Math.max(0, Math.min(1, raw / 2.2))
+    return { pass, norm, raw, lit, cov, d, hitKeys }
+  }
+
+  const getFactEmbedding = async (api, id, text) => {
+    const store = loadEmbStore()
+    const key = `facts:${id}`
+    const h = api.textHash(text)
+    const hit = store.items[key]
+    if (hit && hit.h === h && Array.isArray(hit.v) && hit.v.length) return Float32Array.from(hit.v)
+    const v = await api.embedOne(text, embedOpts())
+    if (!v) return null
+    store.model = cfg.autoRecallModel
+    store.dtype = cfg.autoRecallDtype
+    store.dim = v.length
+    store.items[key] = { h, v: Array.from(v) }
+    try { saveEmbStore() } catch {}
+    return v
+  }
+
+  const findAutoRecall = async (query, sid) => {
+    const maxN = cfg.autoRecallMax
+    const snip = cfg.autoRecallSnippet
+    const qg = grams(query)
+    const qKeys = meaningfulGrams(qg)
+    const { set: seen } = autoSeenFor(sid)
+    const api = await ensureEmbApi()
+    let qVec = null
+    if (api) {
+      try { qVec = await api.embedOne(query, embedOpts()) } catch { qVec = null }
+    }
+
+    loadFacts()
+    const dead = supersededIds()
+    const cands = []
+    for (const f of facts) {
+      if (!f || dead.has(f.id)) continue
+      if (f.ns === 'private') continue
+      const key = `facts:${f.id}`
+      if (seen.has(key)) continue
+      const text = String(f.text || '')
+      if (!text) continue
+      const lit = scoreLiteral(query, qg, qKeys, text)
+      let sem = 0
+      if (api && qVec) {
+        try {
+          const fv = await getFactEmbedding(api, f.id, text)
+          if (fv) sem = api.cosine(qVec, fv)
+        } catch { sem = 0 }
+      }
+      const litPass = lit && lit.pass
+      const semPass = sem >= cfg.autoRecallSemThreshold
+      if (!litPass && !semPass) continue
+      const litNorm = lit ? lit.norm : 0
+      const wL = cfg.autoRecallLitWeight
+      const wS = cfg.autoRecallSemWeight
+      const wSum = (wL + wS) || 1
+      const hybrid = (wL * litNorm + wS * sem) / wSum
+      const score = Math.max(hybrid, litPass ? litNorm * 0.85 : 0, semPass ? sem * 0.9 : 0)
+      cands.push({ key, source: 'facts', id: f.id, text, score, lit: litNorm, sem, mode: api ? 'hybrid' : 'literal' })
+    }
+
+    if (cands.length < maxN) {
+      let scanned = 0
+      forEachRawRecord((rec) => {
+        if (cands.length >= maxN * 4 || scanned > 5000) return true
+        scanned++
+        if (!rec || rec.who !== '用户') return false
+        if (rec.ns === 'isolated') return false
+        const id = rec.uid || rec.rid
+        if (!id) return false
+        const key = `raw:${id}`
+        if (seen.has(key)) return false
+        if (cands.some((x) => x.key === key)) return false
+        const lit = scoreLiteral(query, qg, qKeys, rec.text)
+        if (!lit || !lit.pass) return false
+        cands.push({ key, source: 'raw', id, text: String(rec.text), score: lit.norm, lit: lit.norm, sem: 0, mode: 'literal' })
+        return false
+      }, { includeArchive: true })
+    }
+
+    cands.sort((a, b) => b.score - a.score)
+    const minScore = Math.min(cfg.autoRecallSemThreshold * 0.85, Math.max(0.32, cfg.autoRecallThreshold * 0.55))
+    return cands.filter((c) => c.score >= minScore).slice(0, maxN).map((c) => ({
+      ...c,
+      text: c.text.length > snip ? c.text.slice(0, snip - 1) + '…' : c.text,
+    }))
+  }
+
+  const renderAutoRecall = (items) => {
+    const lines = ['可能相关的记忆，仅供参考：']
+    for (const it of items) {
+      const tag = it.source === 'facts' ? '事实' : '原话'
+      lines.push(`· [${tag}] ${it.text}`)
+    }
+    return lines.join('\n')
+  }
+
+  testing.autoRecall = {
+    find: findAutoRecall,
+    skip: shouldSkipAutoQuery,
+    render: renderAutoRecall,
+    seenFor: autoSeenFor,
+    remember: rememberAutoSeen,
+    lastHumanText,
+    ensureEmbApi,
+    embedMode: () => embMode,
+    modelCacheDir,
+    hasLocalOnnx: () => hasLocalOnnx(modelCacheDir(), cfg.autoRecallModel, cfg.autoRecallDtype),
+    forceLiteral: () => { embApi = null; embTried = true; embMode = 'literal' },
+    resetEmbTry: () => { embApi = null; embTried = false; embMode = 'literal' },
+  }
+
+
+  if (cfg.autoRecall) {
+    try {
+      ctx.on('agent/pre-step', async ({ agent, turn, step, signal }, next) => {
+        const decision = await next()
+        try {
+          if (!decision || decision.kind === 'reject' || signal?.aborted) return decision
+          // 只在每轮第一步试：后面跟工具结果时别反复塞
+          if (step != null && Number(step) !== 1) return decision
+          const sid = sidOf(agent && agent.session)
+          if (!sid) return decision
+          const query = lastHumanText(decision.messages)
+          if (shouldSkipAutoQuery(query)) return decision
+          const hits = await findAutoRecall(query, sid)
+          if (!hits.length) return decision
+          const text = renderAutoRecall(hits)
+          const msg = makeContextUserMessage(text, name)
+          rememberAutoSeen(sid, hits.map((h) => h.key))
+          return {
+            ...decision,
+            messages: [...(decision.messages || []), msg],
+          }
+        } catch (e) {
+          try { ctx.logger?.warn?.(`memory-tracks: 自动回忆失败 ${(e && e.message) || e}`) } catch {}
+          return decision
+        }
+      }, { prepend: true })
+      ctx.logger?.info?.('memory-tracks: 自动回忆已开（塞尾巴、不动前缀；可用 autoRecall:false 关）')
+    } catch (e) {
+      ctx.logger?.warn?.(`memory-tracks: 自动回忆挂不上 ${(e && e.message) || e}`)
+    }
+  }
+
+
+  // 宿主把 render 的返回值当 content block 数组用（内部 .some/.map），所以统一兜成数组。
+  const reg = (def) => {
+    // 宿主按 lossless JSON 校验返回值：undefined 字段会让整次调用失败，统一过一遍 JSON。
+    const ex = def?.execute
+    if (typeof ex === 'function') {
+      def.execute = async (...args) => {
+        const out = await ex(...args)
+        try { return JSON.parse(JSON.stringify(out === undefined ? null : out)) } catch { return out }
+      }
+    }
+    const r = def?.output?.render
+    if (typeof r === 'function') {
+      def.output.render = (a, v) => {
+        const out = r(a, v)
+        if (Array.isArray(out)) return out
+        if (out && out.type) return [out]
+        return [{ type: 'text', text: String(out ?? '') }]
+      }
+    }
+    ctx.tools.register(def)
+  }
+  // ---- mem_chain：顺着链接走（原话 ↔ 事实 ↔ 方法卡 ↔ 规律 ↔ 原则）
+  const blFile = join(cfg.dir, 'backlinks.json')
+  const rulesFile = join(cfg.dir, 'method', 'rules.json')
+  let blCache = null
+  let blAt = 0
+  const loadBl = () => {
+    if (!existsSync(blFile)) return null
+    try {
+      const mt = statSync(blFile).mtimeMs
+      if (mt !== blAt) { blAt = mt; blCache = JSON.parse(readFileSync(blFile, 'utf8')) }
+      return blCache
+    } catch { return blCache }
+  }
+  const loadRules = () => {
+    try { return JSON.parse(readFileSync(rulesFile, 'utf8')) } catch { return { rules: [], principles: [], } }
+  }
+  const readCard = (id) => {
+    const p = join(cfg.dir, 'method', id + '.md')
+    if (!existsSync(p)) return null
+    const t = readFileSync(p, 'utf8')
+    const g = (k) => { const m = t.match(new RegExp('^' + k + '[:：]\\s*(.+)$', 'm')); return m ? m[1].trim() : '' }
+    return { id, name: g('name'), do: g('do'), when: g('when'),
+      evidence: g('evidence').split(/[,，]/).map((x) => x.trim()).filter(Boolean) }
+  }
+  const clip = (s, n) => { s = String(s || ''); return s.length > n ? s.slice(0, n) + '…' : s }
+
+  reg({
+    name: 'mem_chain',
+    description: '顺链接走：给一条事实 id / 一条原话 ref（R1234 或 rid）/ 一张方法卡 id（m-xxxxxx）/ 一个关键词，返回「它上面是谁、下面是谁、旁边还有谁」——事实↔原话↔方法卡↔规律↔原则。查旧事、避免重复踩坑时用。',
+    parameters: {
+      type: 'object',
+      properties: {
+        q: { type: 'string', description: '事实 id、原话 ref（如 R5256 或 6277aeaf#i5257）、方法卡 id（m-xxxxxx）或关键词。' },
+        depth: { type: 'number', description: '关键词模式下最多展开几条（默认 3，最多 8）。' },
+      },
+      required: ['q'],
+    },
+    output: {
+      schema: { type: 'object', properties: { text: { type: 'string' } }, required: ['text'] },
+      render: (a, v) => ({ type: 'text', text: v.text }),
+    },
+    async execute({ q, depth }) {
+      loadFacts()
+      const bl = loadBl() || { quote2facts: {}, fact2cards: {}, card2rules: {}, cardSiblings: {}, rule2cards: {} }
+      const R = loadRules()
+      const rules = R.rules || []
+      const prins = R.principles || []
+      const byId = new Map(facts.map((f) => [f.id, f]))
+      const ruleOf = (rid) => {
+        const m = String(rid).match(/^R(\d+)$/)
+        if (!m) return null
+        const r = rules[Number(m[1]) - 1]
+        if (!r) return null
+        const ps = []
+        prins.forEach((p, i) => { if ((p.rules || []).map(String).includes(rid)) ps.push('P' + (i + 1) + ' ' + p.p) })
+        return { id: rid, rule: r.rule, break: r.break || '', principles: ps }
+      }
+      const factBlock = (f, ind) => {
+        const out = []
+        out.push(ind + '· ' + clip(f.text, 90) + '  [' + (f.layer || 'L2') + ' · ' + (f.at || '') + ' · ' + f.id + ']')
+        if (f.ref) {
+          const st = String(f.ref)
+          const others = (bl.quote2facts[st] || []).filter((x) => x !== f.id)
+          out.push(ind + '  └ 原话 ' + st + (others.length ? '（同一条原话还被 ' + others.length + ' 条事实引用）' : ''))
+        }
+        const cs = bl.fact2cards[f.id] || []
+        if (cs.length) out.push(ind + '  └ 支撑方法卡：' + cs.map((c) => { const cd = readCard(c); return cd ? cd.name : c }).join(' / '))
+        for (const c of cs) {
+          for (const rid of bl.card2rules[c] || []) { const r = ruleOf(rid); if (r) out.push(ind + '      ↳ ' + rid + ' ' + clip(r.rule, 40)) }
+        }
+        return out
+      }
+      const lines = []
+      const key = String(q || '').trim()
+      if (!key) return { text: '给个东西我查：事实 id / 原话 ref / 卡 id / 关键词。' }
+
+      const card = /^m-[0-9a-f]{6}$/.test(key) ? readCard(key) : null
+      const f0 = byId.get(key)
+      const quoteFacts = bl.quote2facts[key] || []
+
+      if (f0) {
+        lines.push('【事实】' + f0.id)
+        lines.push(...factBlock(f0, '  '))
+        const cs = bl.fact2cards[f0.id] || []
+        const sibs = new Set()
+        cs.forEach((c) => (bl.cardSiblings[c] || []).forEach((x) => { if (!cs.includes(x)) sibs.add(x) }))
+        if (sibs.size) {
+          lines.push('  └ 兄弟卡（共用证据，视角相邻）：' + [...sibs].slice(0, 6).map((c) => { const cd = readCard(c); return cd ? cd.name : c }).join(' / '))
+        }
+      } else if (card) {
+        lines.push('【方法卡】' + card.id + ' ' + card.name)
+        lines.push('  do：' + card.do)
+        if (card.when) lines.push('  什么时候用：' + card.when)
+        const rs = bl.card2rules[card.id] || []
+        rs.forEach((rid) => { const r = ruleOf(rid); if (r) { lines.push('  ↑ ' + rid + ' ' + clip(r.rule, 50)); r.principles.forEach((p) => lines.push('      ↑ ' + clip(p, 50))) } })
+        if (!rs.length) lines.push('  ↑ 还没挂到任何规律上')
+        lines.push('  ↓ 依据（' + card.evidence.length + ' 条事实）：')
+        card.evidence.slice(0, 6).forEach((e) => { const f = byId.get(e); if (f) lines.push('     - ' + clip(f.text, 70) + '  [' + (f.at || '') + ']') })
+        const sibs = bl.cardSiblings[card.id] || []
+        if (sibs.length) lines.push('  ↔ 兄弟卡：' + sibs.slice(0, 6).map((c) => { const cd = readCard(c); return cd ? cd.name : c }).join(' / '))
+      } else if (quoteFacts.length) {
+        lines.push('【原话】' + key + ' —— 被 ' + quoteFacts.length + ' 条事实引用')
+        quoteFacts.slice(0, 6).forEach((fid) => { const f = byId.get(fid); if (f) lines.push(...factBlock(f, '  ')) })
+      } else {
+        const hits = facts.filter((f) => f.audit !== 'no' && !f.expired && String(f.text || '').includes(key))
+        if (!hits.length) return { text: '没找到「' + key + '」。换个词，或用 mem_recall 先搜原话。' }
+        const n = Math.max(1, Math.min(8, Number(depth) || 3))
+        lines.push('【关键词】' + key + ' —— 命中 ' + hits.length + ' 条，展开前 ' + n + ' 条')
+        hits.slice(0, n).forEach((f) => lines.push(...factBlock(f, '  ')))
+      }
+      return { text: lines.join('\n') }
+    },
+  })
+
+  // ---- 工具 1：落笔
+  reg({
+    name: 'mem_note',
+    description: '记一条事实/教训/决定。落本地事实轨，带 ref 指回原话、带 supersedes 指回它取代的旧条（取代不删）。',
+    parameters: {
+      type: 'object',
+      properties: {
+        text: { type: 'string', description: '一句话一条，写具体事实与结论；不要写摘要式的空话。' },
+        layer: { type: 'string', description: 'L1 决定 / L2 事实 / L3 教训 / L4 原则 / L5 偏好，默认 L2。' },
+        ref: { type: 'string', description: '这条来自哪句原话（mem_recall 给的 rid），可选。' },
+        supersedes: { type: 'string', description: '这条取代了哪条旧事实的 id，可选。取代不删，旧的留着但默认不再返。' },
+      },
+      required: ['text'],
+    },
+    output: {
+      schema: { type: 'object', additionalProperties: true },
+      render(_a, v) {
+        const o = v && typeof v === 'object' ? v : {}
+        if (o.ok === false) return { type: 'text', text: `没记上：${o.reason || '未知原因'}` }
+        return {
+          type: 'text',
+          text: [
+            `已落笔：${o.id}`,
+            o.ref ? `回指原文：${o.ref}` : '',
+            o.superseded ? `已标记取代：${o.superseded}${o.auto ? '（同主题自动合并）' : ''}` : '',
+            o.near && !o.auto ? `提醒：跟 ${o.near.id} 有 ${o.near.score} 像。同一件事就下次用 supersedes 指过去；不是就都留着，两条都算数。` : '',
+          ].filter(Boolean).join('\n'),
+        }
+      },
+    },
+    timeoutMs: 20000,
+    async execute(args) {
+      const text = String(args?.text || '').trim()
+      if (!text) return { ok: false, reason: 'text 为空' }
+      const layer = str(args?.layer, 'L2').toUpperCase()
+      const g = grams(text)
+      let near = null
+      for (const f of facts.slice(-400)) {
+        const sc = dice(g, grams(f.text))
+        if (sc >= 0.92) return { ok: false, reason: `和已有 ${f.id} 几乎逐字重复`, closest: { id: f.id, score: sc.toFixed(2) } }
+        if (sc >= 0.45 && (!near || sc > near.score)) near = { id: f.id, score: Number(sc.toFixed(2)) }
+      }
+      const id = `f${Date.now().toString(36)}`
+      const manual = str(args?.supersedes, '')
+      // 同主题自动合并：够像就把旧条标成被取代——不删、留痕，recall 默认不再返旧条。
+      const auto = !manual && near && near.score >= cfg.mergeAt ? near.id : ''
+      const rec = {
+        id, at: Date.now(), layer, text,
+        ref: str(args?.ref, '') || undefined,
+        supersedes: manual || auto || undefined,
+        src: 'mem_note',
+      }
+      appendFact(rec)
+      // 欠账：落笔就算还上（原口径）。真要保留就下轮再挂一次——但别忘了它是翻倍的。
+      clearAllDebts()
+      return { ok: true, id, ref: rec.ref, superseded: rec.supersedes, auto: auto || undefined, near }
+    },
+  })
+
+  // ---- 会话版本表：区分「这一版我说的话」和「旧版我说的话」。
+  // 旧版 = 多轨记忆装上（2026-11-25 22:17）之前，那批数据里没有 facts 轨、没有那 16 条准则。
+  // 表由 sessions-era.json 提供（sid → {era, label, from, n}）。只读一次，41 行；缺失就当空表。
+  let eraCache = null
+  const loadEra = () => {
+    if (eraCache) return eraCache
+    try { eraCache = JSON.parse(readFileSync(join(cfg.dir, 'sessions-era.json'), 'utf8')) } catch { eraCache = {} }
+    return eraCache
+  }
+  // 表的 key 有三种写法（blocks-C1 / 602cfc12-9ac 截断 / session-完整uuid），记录里的 sid 也不统一，所以挨个试。
+  const lookupEra = (sidOrRid) => {
+    const e = loadEra()
+    const s = String(sidOrRid || '')
+    if (!s) return {}
+    if (e[s]) return e[s]
+    const bare = s.replace(/^session-/, '')
+    const short = bare.slice(0, 12)
+    if (e[short]) return e[short]
+    if (e['session-' + short]) return e['session-' + short]
+    return {}
+  }
+
+  // ---- 工具 2：搜（原文 + 事实，一次给齐）
+  reg({
+    name: 'mem_recall',
+    description: '按字面搜旧事：同时搜原文轨与事实轨，每条带 rid 可以直接 mem_read 取原话。比"我记得"可靠。',
+    parameters: {
+      type: 'object',
+      properties: {
+        query: { type: 'string', description: '关键词、短语、人名、数字都行；按字面匹配。' },
+        k: { type: 'number', description: '每种轨各返回几条，默认 5。' },
+        since: { type: 'string', description: '只看这之后的：`YYYY-MM-DD` 或 `7d`/`12h`/`30m`。' },
+        before: { type: 'string', description: '只看这之前的（同样格式）。' },
+        include_isolated: { type: 'boolean', description: '连隔离记录（ns=isolated）的原话一起搜。默认不搜，只有明确需要时才传 true。' },
+        include_private: { type: 'boolean', description: '连私密事实（ns=private）一起搜。默认不搜。' },
+      },
+      required: ['query'],
+    },
+    output: {
+      schema: { type: 'object', additionalProperties: true },
+      render(_a, v) {
+        const o = v && typeof v === 'object' ? v : {}
+        const out = []
+        if (Array.isArray(o.facts) && o.facts.length) {
+          out.push('事实轨：')
+          for (const f of o.facts) out.push(`· ${f.id} [${f.layer}] ${String(f.text).slice(0, 120)}${f.hits ? `（用过 ${f.hits} 次）` : ''}${f.ref ? `（← ${f.ref}）` : ''}`)
+        }
+        if (Array.isArray(o.raw) && o.raw.length) {
+          out.push('原文轨：')
+          for (const r of o.raw) out.push(`· ${r.era === 'v1' ? '【旧版·非这一版我说的】' : ''}${r.rid} ${r.who}：${String(r.text).replace(/\s+/g, ' ').slice(0, 140)}`)
+        }
+        if (!out.length) out.push('没搜到。可能是真没说过，也可能换个词才对——别当成"没这回事"。')
+        return { type: 'text', text: out.join('\n') }
+      },
+    },
+    timeoutMs: 20000,
+    async execute(args) {
+      const query = String(args?.query || '').trim()
+      if (!query) return { facts: [], raw: [] }
+      const k = Math.max(1, Math.min(20, Number(args?.k) || 5))
+      const bound = (v) => {
+        if (v == null || v === '') return null
+        const s = String(v).trim()
+        if (/^\d{4}-\d{2}-\d{2}$/.test(s)) return new Date(`${s}T00:00:00`).getTime()
+        const m = /^(\d+)([dhm])$/.exec(s)
+        if (!m) return null
+        const unit = m[2] === 'd' ? 864e5 : m[2] === 'h' ? 36e5 : 6e4
+        return Date.now() - Number(m[1]) * unit
+      }
+      const since = bound(args?.since)
+      const before = bound(args?.before)
+      const inWin = (at) => (since == null || (at || 0) >= since) && (before == null || (at || 0) <= before)
+      loadFacts()
+      const qg = grams(query)
+      const ql = query.toLowerCase()
+      const scoredFacts = facts
+        .filter((f) => inWin(f.at) && (args?.include_private === true || f.ns !== 'private'))
+        .map((f) => {
+          const t = String(f.text || '')
+          const lit = t.toLowerCase().includes(ql) ? 1 : 0
+          return { f, score: lit * 2 + dice(qg, grams(t)) }
+        })
+        .filter((x) => x.score > 0.06)
+        .sort((a, b) => b.score - a.score)
+        .slice(0, k)
+        .map((x) => x.f)
+      // 使用反馈：被翻出来一次就记一笔，以后能看出哪些是真有用的、哪些躺着没人要
+      if (scoredFacts.length) {
+        try {
+          const now = Date.now()
+          bumpFactUsage(scoredFacts.map((f) => f.id), (row) => {
+            row.hits = (Number(row.hits) || 0) + 1
+            row.lastHit = now
+          })
+        } catch { /* 计数失败不影响检索 */ }
+      }
+      // 长原话用 dice 永远过不了阈值（分母是整句 bigram），改成 query 的覆盖率 contain；
+      // limit 从 400 放宽到全量，否则新数据先把名额吃满，老数据永远排不上号。
+      const raw = scanRaw(
+        (r) => inWin(r.at) && (String(r.text || '').toLowerCase().includes(ql) || contain(qg, grams(r.text)) >= 0.45),
+        20000,
+        { allowIsolated: args?.include_isolated === true },
+      )
+        .map((r) => {
+          const g = grams(r.text)
+          const lit = String(r.text).toLowerCase().includes(ql) ? 2 : 0
+          return { r, s: lit + contain(qg, g) * 1.5 + dice(qg, g) }
+        })
+        .sort((a, b) => b.s - a.s)
+        .slice(0, k)
+        .map((x) => {
+          const e = lookupEra(x.r.sid || x.r.rid)
+          return { rid: x.r.rid, who: x.r.who, at: x.r.at, text: String(x.r.text).slice(0, 400), era: e.era || '', eraLabel: e.label || '' }
+        })
+      return {
+        facts: scoredFacts.map((f) => {
+          const u = usageOf(f.id)
+          return { ...f, hits: u.hits || f.hits || 0, lastHit: u.lastHit || f.lastHit }
+        }),
+        raw,
+      }
+    },
+  })
+
+  // ---- 工具 2.6：抬眼看一下
+  // 为什么是工具而不是「每轮注入」：挂在系统提示里的字每轮变一个，整个前缀就要按未缓存重算
+  // （实测一次 17.5 万 token）。工具结果落在对话尾部，不碰前缀。代价是我每轮先调它一次，约 150 token。
+  // 检索全是本地算的（bigram 覆盖率 + dice + 时间衰减 + 重要度），不依赖 5200 在不在。
+  reg({
+    name: 'mem_glance',
+    description: '抬眼看一下：拿用户刚说的这句话去事实轨里找最相关的几条，一行一条。每轮开口前先调一次，比事后回想便宜。',
+    parameters: {
+      type: 'object',
+      properties: {
+        text: { type: 'string', description: '用户刚说的那句原话，原样传，别改写。' },
+        k: { type: 'number', description: '返回几条，默认 3，最多 6。' },
+      },
+      required: ['text'],
+    },
+    output: {
+      schema: { type: 'object', additionalProperties: true },
+      render(_a, v) {
+        const o = v && typeof v === 'object' ? v : {}
+        const rows = Array.isArray(o.rows) ? o.rows : []
+        const chk = o.autocheck
+        const tail = []
+        if (chk) {
+          tail.push('')
+          tail.push(chk.ok
+            ? `· 上一步改的 ${String(chk.file).split('\\').pop()} 语法过了（${new Date(Number(chk.at)).toTimeString().slice(0, 5)}）`
+            : `· ⚠ 上一步改的 ${String(chk.file).split('\\').pop()} 有错，别急着说"好了"：\n    ${String(chk.msg || '').split('\n').slice(0, 3).join('\n    ')}`)
+        }
+        if (!rows.length) return { type: 'text', text: ['没捞到相关的，就当是新的。', ...tail].join('\n') }
+        const out = ['抬眼看到的：']
+        for (const r of rows) {
+          out.push(`· [${r.layer}] ${String(r.text).slice(0, 60)}${r.when ? `（${r.when}）` : ''}${r.rid ? ` ← ${r.rid}` : ''}`)
+        }
+        return { type: 'text', text: out.concat(tail).join('\n') }
+      },
+    },
+    timeoutMs: 8000,
+    async execute(args) {
+      const q = String(args?.text || '').trim()
+      if (!q) return { rows: [], autocheck: lastAutoCheck() }
+      const k = Math.max(1, Math.min(6, Number(args?.k) || 3))
+      // 0.9.10 抬眼接语义（B 方案：lit 0.6 / sem 0.4，语义门槛 0.62）
+      // 起因：纯字面捞「重启」只捞到 11-20/11-22/11-26 三次老账，当天刚发生的事一条捞不到。
+      let qv = null
+      try {
+        const embApiNow = await ensureEmbApi()
+        if (embApiNow) qv = await embApiNow.embedOne(q, embedOpts())
+      } catch { qv = null }
+      const embStore = qv ? loadEmbStore() : null
+      const cosOf = (id) => {
+        if (!qv || !embStore) return 0
+        const hit = embStore.items[`facts:${id}`]
+        if (!hit || !Array.isArray(hit.v) || hit.v.length !== qv.length) return 0
+        let dot = 0, na = 0, nb = 0
+        for (let i = 0; i < qv.length; i++) { const a = qv[i], b = hit.v[i]; dot += a * b; na += a * a; nb += b * b }
+        return na && nb ? dot / Math.sqrt(na * nb) : 0
+      }
+      loadFacts()
+      const dead = supersededIds()
+      const qg = grams(q)
+      const ql = q.toLowerCase()
+      const now = Date.now()
+      // 中文短句的大半 bigram 是虚词搭出来的（的/了/是/我…），不滤掉就满地误中：
+      // 问一句「记忆太被动」能把「群出口闸」捞上来。所以先只留"两个字都不是虚词"的那种。
+      const NOISE = '的了是我你他她它们在有不这那就都也还和与或者把被让给对从到于为以之其么什吧呢啊嘛呀哦嗯吗谁怎'
+      const keep = (gs) => [...gs].filter((g) => !(g.length === 2 && (NOISE.includes(g[0]) || NOISE.includes(g[1]))))
+      const qc0 = keep(qg)
+      const qc = qc0.length >= 2 ? new Set(qc0) : qg
+      // 先归类再搜：这句话最像哪张卡，就把那张卡的 triggers 当加分项。
+      // 字面匹配抓不到同义说法（「黄果黑了」捞不到「hgtv 黑屏」），
+      // 但卡片本来就写着「哪些词进来算我这里」，拿它当桥比改算法直接。
+      const boost = new Set()
+      try {
+        const cardDir = join(cfg.dir, 'cards')
+        for (const cf of readdirSync(cardDir).filter((x) => x.endsWith('.md'))) {
+          let txt = ''
+          try { txt = readFileSync(join(cardDir, cf), 'utf8') } catch { continue }
+          const tm = txt.match(/triggers）[：:]\s*\r?\n([^\r\n]+)/)
+          if (!tm) continue
+          const words = tm[1].split(/[,，、\s]+/).map((x) => x.trim()).filter(Boolean)
+          const hit = words.filter((w) => ql.includes(w.toLowerCase())).length
+          // 至少中两个才算"这句话在说这一类"，否则一个常用词就能把整张卡拉进来
+          if (hit >= 2) for (const w of words) boost.add(w.toLowerCase())
+        }
+      } catch { /* 卡片坏了不影响检索 */ }
+      const rows = facts
+        .filter((f) => !dead.has(f.id))
+        .map((f) => {
+          const t = String(f.text || '')
+          const gcs = new Set(keep(grams(t)))
+          const lit = t.toLowerCase().includes(ql) ? 1 : 0
+          const cov = contain(qc, gcs)
+          const d = dice(qc, gcs)
+          // 时间衰减：老账要更相关才冒头，免得一开口就翻三个月前的事
+          const ageD = Math.max(0, (now - (Number(f.at) || now)) / 864e5)
+          const fresh = Math.exp(-ageD / 120)
+          const imp = Number(f.imp != null ? f.imp : (f.importance != null ? f.importance : 0)) || 0
+          // 相关度单独算：光靠"时间新 + 重要"就能顶到 1.0，那样等于没筛。
+          // 必须先有语义重叠（lit/cov/dice 里任意一项立得住），才轮到时间与重要度加分。
+          // 卡片桥：命中了归类卡的 triggers 就加一点，权重压得比字面低，
+          // 只用来把同义说法从噪声里捞出来，不能盖过真字面命中。
+          let cb = 0
+          if (boost.size) {
+            const tl = t.toLowerCase()
+            for (const w of boost) { if (tl.includes(w)) { cb = 1; break } }
+          }
+          // cb 也算进 rel：只有卡片桥命中时 rel 本来会是 0，被 0.5 的门槛挡掉
+          const rel = lit * 1.6 + cov * 1.5 + d * 0.6 + cb * 0.55
+          // 语义分与字面分各自归一后加权，谁也不会把谁淹掉
+          const sem = cosOf(f.id)
+          const litNorm = Math.min(1, rel / 2.5)
+          const blended = litNorm * 0.6 + sem * 0.4
+          return { f, rel, cov, sem, s: blended * 3.5 + fresh * 0.4 + imp * 0.2 }
+        })
+        .filter((x) => x.rel >= 0.5 || x.sem >= 0.62)
+        .sort((a, b) => b.s - a.s)
+        .slice(0, k)
+      // 只留跟第一名挨得近的：宁可只给一条对的，也别拿"凑够 k 条"的噪声糊住眼睛。
+      // cov = 他那句话里有多大比例的内容 bigram 在这条记录里真出现过；低于 0.25 基本就是撞了几个常用字。
+      const topS = rows.length ? rows[0].s : 0
+      const kept = rows.filter((x) => (x.cov >= 0.25 || x.sem >= 0.62) && x.s >= topS * 0.7)
+      // 每次抬眼命中都记一笔：mem_recall 早就这么做了，mem_glance 是每轮都调的，
+      // 它不记的话「访问频次」这一项永远是空的，热度只剩时效在算。
+      if (kept.length) {
+        try {
+          bumpFactUsage(kept.map((x) => x.f.id), (row) => {
+            row.hits = (Number(row.hits) || 0) + 1
+            row.lastHit = now
+          })
+        } catch { /* 计数失败不影响检索 */ }
+      }
+      return {
+        rows: kept.map(({ f, s }) => ({
+          id: f.id,
+          layer: f.layer || 'L2',
+          text: String(f.text || '').slice(0, 80),
+          when: (() => {
+            const a = f.at
+            if (!a) return ''
+            if (typeof a === 'string') return a.slice(0, 10)
+            const d = new Date(Number(a))
+            return Number.isNaN(d.getTime()) ? '' : d.toISOString().slice(0, 10)
+          })(),
+          rid: f.ref || '',
+          s: Number(s.toFixed(2)),
+        })),
+        autocheck: lastAutoCheck(),
+      }
+    },
+  })
+
+  // ---- 工具 2.7：该翻哪张卡
+  // 卡片使用台账：卡的价值不是"写得好"，是"被翻出来、真照着干了、最后干成没有"。
+  // 三个数：shown（被 mem_card 调出来几次）/ used（我真照着它动了手）/ ok（动完解决了）。
+  // 存 cards/_usage.json，不动 md 本身——md 是给人读的，台账是给系统算的。
+  const usageFile = join(cfg.dir, 'cards', '_usage.json')
+  const loadUsage = () => {
+    try { return JSON.parse(readFileSync(usageFile, 'utf8')) } catch { return {} }
+  }
+  const saveUsage = (u) => {
+    try { writeFileSync(usageFile, JSON.stringify(u, null, 1), 'utf8') } catch {}
+  }
+  const bumpUsage = (names, field) => {
+    const list = Array.isArray(names) ? names.filter(Boolean) : names ? [names] : []
+    if (!list.length) return
+    const u = loadUsage()
+    const now = Date.now()
+    for (const n of list) {
+      const r = u[n] || (u[n] = { shown: 0, used: 0, ok: 0, miss: 0, last: 0 })
+      r[field] = (Number(r[field]) || 0) + 1
+      r.last = now
+    }
+    saveUsage(u)
+  }
+
+  // 卡不是"知识容器"，是"查询入口"：只告诉你这事从哪个门进，正文永远现查。
+  // 为什么这么设计：给 4347 条事实自动打标签试过四种方法全失败（粒度不齐），
+  // 但"这个问题该看哪一摊"是能判的——卡写清 triggers 就够，不用给事实分类。
+  reg({
+    name: 'mem_card',
+    description: '问该翻哪张卡：给一个问题，返回最对得上的那张卡（什么时候翻它、里面有什么）。卡只是门，正文还得 mem_recall 现查。',
+    parameters: {
+      type: 'object',
+      properties: {
+        q: { type: 'string', description: '你的问题，原话或关键词都行。' },
+      },
+      required: ['q'],
+    },
+    output: {
+      schema: { type: 'object', additionalProperties: true },
+      render(_a, v) {
+        const o = v && typeof v === 'object' ? v : {}
+        if (o.error) return { type: 'text', text: o.error }
+        const rows = (o.cards || []).map((c, i) => `${i + 1}. 【${c.name}】${c.desc}\n   翻它的词：${(c.triggers || []).join('、')}`)
+        return { type: 'text', text: [`该翻的卡：`, ...rows, '', '卡只是门——正文用 mem_recall 现查。'].join('\n') }
+      },
+    },
+    timeoutMs: 15000,
+    async execute(args) {
+      const q = String(args?.q || '').trim()
+      if (!q) return { error: 'q 为空' }
+      const cardDir = join(cfg.dir, 'cards')
+      let files = []
+      try { files = readdirSync(cardDir).filter((f) => f.endsWith('.md')).sort() } catch { return { error: '没有 cards 目录：' + cardDir } }
+      if (!files.length) return { error: 'cards 目录是空的' }
+      const qg = grams(q)
+      const scored = []
+      for (const f of files) {
+        let txt = ''
+        try { txt = readFileSync(join(cardDir, f), 'utf8') } catch { continue }
+        const tm = txt.match(/triggers）[：:]\s*\r?\n([^\r\n]+)/)
+        const tg = tm ? tm[1].split(/[,，]/).map((x) => x.trim()).filter(Boolean) : []
+        const dm = txt.match(/这张卡干什么\*\*[：:]\s*([^\r\n]+)/)
+        const nm = txt.match(/^#\s+(.+)$/m)
+        const s = dice(qg, grams(tg.join(' ') + ' ' + (dm ? dm[1] : '') + ' ' + (nm ? nm[1] : '')))
+        scored.push({ name: nm ? nm[1].trim() : f, desc: dm ? dm[1].trim() : '', triggers: tg, s })
+      }
+      scored.sort((a, b) => b.s - a.s)
+      // dice 是对称的：两边词数都算进分母，词多的卡不再占便宜（原来的 contain 会）。
+      // 0.15 是标定过的——"明天天气怎么样要不要带伞" 只有 0.11，过不了；正常问题最低 0.17。
+      const CUT = 0.15
+      const passed = scored.filter((x) => x.s >= CUT)
+      const top = passed.length
+        ? passed.slice(0, 1).concat(passed.slice(1).filter((x) => x.s >= passed[0].s * 0.7)).slice(0, 2)
+        : []
+      if (!top.length) {
+        const best = scored[0]
+        return { error: `没对上任何一张卡（最像的是「${best ? best.name : '无'}」，覆盖 ${best ? best.s.toFixed(2) : 0}）——要么是全新的事，要么换个说法再问。` }
+      }
+      bumpUsage(top.map((c) => c.name), 'shown')
+      return { cards: top.map((c) => ({ name: c.name, desc: c.desc, triggers: c.triggers })) }
+    },
+  })
+
+  // 用完卡之后回来标一下：真照着干了没有、最后成没成。
+  // 没有这个，100 张卡和 1 张卡没区别——永远不知道哪张真管用。
+  reg({
+    name: 'mem_card_used',
+    description: '用完卡之后回来说一声：这张卡到底帮上忙没有。ok=true 是解决了/少走弯路了，ok=false 是照它做还是没成。',
+    parameters: {
+      type: 'object',
+      properties: {
+        name: { type: 'string', description: '卡的名字，就是 mem_card 返回的那个【】里的。' },
+        ok: { type: 'boolean', description: '帮上了吗。' },
+        note: { type: 'string', description: '一句为什么（可选，比如"卡里的命令版本过时了"）。' },
+      },
+      required: ['name', 'ok'],
+    },
+    output: {
+      schema: { type: 'object', additionalProperties: true },
+      render(_a, v) {
+        const o = v && typeof v === 'object' ? v : {}
+        if (o.error) return { type: 'text', text: o.error }
+        return { type: 'text', text: `记下了：${o.name} ${o.ok ? '帮上了' : '没帮上'}（这张卡 ${o.used} 用过 / ${o.okCount} 成 / ${o.missCount} 没成）` }
+      },
+    },
+    timeoutMs: 8000,
+    async execute(args) {
+      const name = String(args?.name || '').trim()
+      if (!name) return { error: 'name 为空' }
+      const u = loadUsage()
+      const r = u[name] || (u[name] = { shown: 0, used: 0, ok: 0, miss: 0, last: 0 })
+      r.used = (Number(r.used) || 0) + 1
+      if (args.ok) r.ok = (Number(r.ok) || 0) + 1
+      else r.miss = (Number(r.miss) || 0) + 1
+      r.last = Date.now()
+      const note = String(args?.note || '').trim()
+      if (note) {
+        r.notes = Array.isArray(r.notes) ? r.notes : []
+        r.notes.unshift({ at: Date.now(), ok: !!args.ok, note: note.slice(0, 200) })
+        r.notes = r.notes.slice(0, 5)
+      }
+      saveUsage(u)
+      return { name, ok: !!args.ok, used: r.used, okCount: r.ok, missCount: r.miss }
+    },
+  })
+
+  // 事实也一样：翻出来了不等于用上了。这条工具让我回头标「哪几条真帮上了」。
+  // 不标的话 hits 只说明「被翻出来过」，跟「有用」是两件事。
+  reg({
+    name: 'mem_recall_used',
+    description: '用完 mem_recall 的结果之后回来说一声：哪几条事实真帮上忙了。ids 传事实 id（可以只传帮上的那几条），ok=false 表示这几条翻了没用。',
+    parameters: {
+      type: 'object',
+      properties: {
+        ids: { type: 'array', items: { type: 'string' }, description: '事实 id 列表，就是 mem_recall 结果里每行开头的那个。' },
+        ok: { type: 'boolean', description: '这几条帮上了吗。' },
+        note: { type: 'string', description: '一句为什么（可选）。' },
+      },
+      required: ['ok'],
+    },
+    output: {
+      schema: { type: 'object', additionalProperties: true },
+      render(_a, v) {
+        const o = v && typeof v === 'object' ? v : {}
+        if (o.error) return { type: 'text', text: o.error }
+        return { type: 'text', text: `记下了：${o.n} 条事实${o.ok ? '帮上了' : '没帮上'}（累计 有用 ${o.okTotal} / 没用 ${o.missTotal}）` }
+      },
+    },
+    timeoutMs: 10000,
+    async execute(args) {
+      const ok = !!args?.ok
+      const ids = Array.isArray(args?.ids) ? args.ids.map((x) => String(x).trim()).filter(Boolean) : []
+      loadFacts()
+      loadFactUsage()
+      const byId = new Map(facts.map((f) => [String(f.id), f]))
+      const note = String(args?.note || '').trim().slice(0, 200)
+      const nums = { okTotal: 0, missTotal: 0 }
+      for (const id of Object.keys(factUsage)) {
+        nums.okTotal += Number(factUsage[id].usedOk) || 0
+        nums.missTotal += Number(factUsage[id].usedMiss) || 0
+      }
+      // 兼容：旧数据写在 facts 行内的 usedOk/usedMiss 也算进总数
+      for (const f of facts) {
+        nums.okTotal += Number(f.usedOk) || 0
+        nums.missTotal += Number(f.usedMiss) || 0
+      }
+      const now = Date.now()
+      let n = 0
+      const touch = []
+      for (const id of ids) {
+        if (!byId.has(id)) continue
+        touch.push(id)
+        n++
+      }
+      if (touch.length) {
+        bumpFactUsage(touch, (row) => {
+          if (ok) row.usedOk = (Number(row.usedOk) || 0) + 1
+          else row.usedMiss = (Number(row.usedMiss) || 0) + 1
+          row.usedAt = now
+          if (note) {
+            row.usedNote = Array.isArray(row.usedNote) ? row.usedNote : []
+            row.usedNote.unshift({ at: now, ok, note })
+            row.usedNote = row.usedNote.slice(0, 3)
+          }
+        })
+        if (ok) nums.okTotal += touch.length
+        else nums.missTotal += touch.length
+      }
+      return { n, ok, okTotal: nums.okTotal, missTotal: nums.missTotal }
+    },
+  })
+
+  // 规律也要能验：一条规律真掌握了没有，标准是"说得出哪次真用上它"。
+  // rules.json 的 check 字段本来就写着这句，那 seen 空着就是没掌握。
+  reg({
+    name: 'mem_rule_used',
+    description: '用完一条规律之后回来说一声：它这次到底在不在场、有没有拦下事。evidence 写具体那件事（哪次、什么坑），空着不算。',
+    parameters: {
+      type: 'object',
+      properties: {
+        name: { type: 'string', description: '规律名，rules.json 里 name 字段（可只写前半截）。' },
+        evidence: { type: 'string', description: '哪次真用上它了，写具体：什么事、拦下了什么。' },
+        ok: { type: 'boolean', description: '这次它起作用了吗；false = 该在场却没拦住。' },
+      },
+      required: ['name', 'evidence'],
+    },
+    output: {
+      schema: { type: 'object', additionalProperties: true },
+      render(_a, v) {
+        const o = v && typeof v === 'object' ? v : {}
+        if (o.error) return { type: 'text', text: o.error }
+        return { type: 'text', text: `记下了：${o.name} ${o.ok ? '在场、拦住了' : '该在场没拦住'}（${o.seen} 条已证实 / ${o.total} 条）` }
+      },
+    },
+    timeoutMs: 10000,
+    async execute(args) {
+      const want = String(args?.name || '').trim()
+      const ev = String(args?.evidence || '').trim()
+      if (!want) return { error: 'name 为空' }
+      if (!ev) return { error: 'evidence 空着不算——要说得出哪一次，说不出就是还没掌握' }
+      const rf = join(cfg.dir, 'method', 'rules.json')
+      let rj
+      try { rj = JSON.parse(readFileSync(rf, 'utf8')) } catch { return { error: '读不到 rules.json：' + rf } }
+      const rs = Array.isArray(rj.rules) ? rj.rules : []
+      const hit = rs.find((r) => String(r.name || '') === want) || rs.find((r) => String(r.name || '').includes(want))
+      if (!hit) return { error: `没有这条规律：「${want}」——用 mem_health 看现有 25 条的名字` }
+      const now = Date.now()
+      hit.seen = ev.slice(0, 300)
+      hit.seenAt = now
+      hit.seenOk = !!args?.ok
+      hit.seenCount = (Number(hit.seenCount) || 0) + 1
+      // 只改这一条，其余原样写回
+      writeFileSync(rf, JSON.stringify(rj, null, 2), 'utf8')
+      const live = rs.filter((r) => !r.status || r.status === 'active')
+      const seenN = live.filter((r) => String(r.seen || '').trim()).length
+      return { name: String(hit.name || ''), ok: !!args?.ok, seen: seenN, total: live.length }
+    },
+  })
+
+  // 块文件回读：早期事实的 ref 是 R####（提炼包里的编号），不在原文轨里，
+  // 但原话确实存在 heart/blocks/*.txt 里。这里补一条路，别让 ref 变成死链。
+  const readBlock = (ref) => {
+    const m = String(ref || '').match(/R\d{3,5}/)
+    if (!m) return null
+    const key = m[0]
+    let files = []
+    try { files = readdirSync(join(cfg.dir, 'blocks')).filter((f) => f.endsWith('.txt')) } catch { return null }
+    for (const f of files) {
+      let txt = ''
+      try { txt = readFileSync(join(cfg.dir, 'blocks', f), 'utf8') } catch { continue }
+      // 文件是 CRLF，按 \n 切会给每行留个 \r；末尾那个 \r 会让 includes() 永远匹配不上
+      for (const line of txt.split(/\r?\n/)) {
+        if (!line.includes(' | ')) continue
+        const p = line.split(' | ')
+        if (p[0] && p[0].trim() === key) {
+          const rest = line.slice(line.indexOf(' | ') + 3)
+          const parts = rest.split(' | ')
+          return { rid: key, who: parts[1] || '', at: parts[0] || '', text: parts.slice(2).join(' | ') || rest }
+        }
+      }
+    }
+    return null
+  }
+
+  // ---- 工具 3：取原话
+  reg({
+    name: 'mem_read',
+    description: '按 rid 取回原文（一个字都不摘要）。rid 来自 mem_recall 或注入卡。',
+    parameters: {
+      type: 'object',
+      properties: { ref: { type: 'string', description: '形如 ab12cd34#17' } },
+      required: ['ref'],
+    },
+    output: {
+      schema: { type: 'object', additionalProperties: true },
+      render(_a, v) {
+        const o = v && typeof v === 'object' ? v : {}
+        if (!o.found) return { type: 'text', text: `原文轨里没有 ${o.ref}（可能超过保留天数，或 rid 抄错了）` }
+        const d = new Date(o.at || Date.now())
+        const head = `${o.rid}${o.uid ? ' · uid ' + o.uid : ''} ${o.who} ${dayOf(o.at || Date.now())} ${p2(d.getHours())}:${p2(d.getMinutes())}`
+        const tail = o.ambiguous
+          ? (() => {
+              const all = [{ uid: o.uid, rid: o.rid, sid: o.sid }, ...(o.others || [])]
+              const keys = all.map((x) => x.uid || `${x.rid}@${x.sid || '?'}`).filter(Boolean)
+              return `\n\n（注意：${o.rid} 这个 rid 命中了 ${all.length} 条。要精确指定请用 uid 或 rid@sid：${keys.join(' / ')}）`
+            })()
+          : ''
+        return { type: 'text', text: `${head}\n\n${o.text}${tail}` }
+      },
+    },
+    timeoutMs: 20000,
+    async execute(args) {
+      const ref = String(args?.ref || '').trim()
+      if (!ref) return { found: false, ref }
+      // 先按 uid 精确命中（新记录）；再按 rid（含旧版 session-#N）；多命中一律列为歧义
+      const hits = scanRaw((r) => r.uid === ref || r.rid === ref, 20, { allowIsolated: true })
+      if (!hits.length) {
+        const bg = readBlock(ref)
+        if (bg) return { found: true, ref, rid: bg.rid, who: bg.who, at: bg.at, text: bg.text, from: 'blocks' }
+        return { found: false, ref }
+      }
+      const r = hits[0]
+      const ambiguous = hits.length > 1
+      return {
+        found: true, ref, rid: r.rid, uid: r.uid, who: r.who, at: r.at, text: r.text, sid: r.sid,
+        ambiguous,
+        others: ambiguous
+          ? hits.slice(1, 8).map((x) => ({
+              uid: x.uid || '',
+              rid: x.rid,
+              sid: x.sid,
+              at: x.at,
+              text: String(x.text).slice(0, 40),
+            }))
+          : [],
+      }
+    },
+  })
+
+  // ---- 工具 4：体检
+  reg({
+    name: 'mem_status',
+    description: '看多轨记忆现在的状态：原文轨/事实轨条数、今天的原文、欠账、数据目录。',
+    parameters: { type: 'object', properties: {}, required: [] },
+    output: {
+      schema: { type: 'object', additionalProperties: true },
+      render(_a, v) {
+        const o = v && typeof v === 'object' ? v : {}
+        return {
+          type: 'text',
+          text: [
+            `目录：${o.dir}`,
+            `原文轨：${o.rawCount} 条（跨 ${o.rawDays} 天，保留 ${o.maxRawDays} 天）`,
+            `事实轨：${o.facts} 条，其中有效 ${o.live} 条、被取代 ${o.superseded} 条`,
+            `今天：${o.todayRaw} 条原话`,
+            o.debt ? `欠账：他${o.debt.word}过「${o.debt.excerpt}」（权重 ${o.debt.weight}${o.debt.weight > 1 ? `，拖了 ${Math.round(Math.log2(o.debt.weight))} 天` : ''}）` : '欠账：无',
+            (o.dues && o.dues.length) ? `到期提醒：${o.dues.map((d) => `${d.due}「${d.text}」`).join('；')}` : '到期提醒：无',
+            `今日自动留痕：${o.traces || 0} 条（traces/<今天>.jsonl，命中旧事实时自动记）`,
+            `会话数：${o.sessions}`,
+            o.health ? `自检：${o.health}` : '自检：还没跑过',
+          ].join('\n'),
+        }
+      },
+    },
+    timeoutMs: 20000,
+    async execute() {
+      loadFacts()
+      const dead = supersededIds()
+      const dirs = rawFiles()
+      let rawCount = 0
+      let todayRaw = 0
+      const today = dayOf(Date.now())
+      for (const dir of dirs) {
+        let files = []
+        try { files = readdirSync(dir) } catch { continue }
+        for (const f of files) {
+          if (!f.endsWith('.jsonl')) continue
+          let n = 0
+          try { n = readFileSync(join(dir, f), 'utf8').split('\n').filter(Boolean).length } catch { n = 0 }
+          rawCount += n
+          if (basename(dir) === today) todayRaw += n
+        }
+      }
+      let debt = null
+      for (const [sid, s] of sessions) { hydrateDebt(sid, s); if (s.debt) debt = s.debt }
+      if (!debt) {
+        // 会话表里没有时，从落盘文件捡一条（重启后还没人说话的情况）
+        try {
+          const map = loadDebtsMap()
+          const first = Object.values(map).find((d) => d && d.word)
+          if (first) debt = first
+        } catch { /* ignore */ }
+      }
+      let dues = []
+      try { dues = dueSoonThreads().slice(0, 5).map((x) => ({ tid: x.tid, due: x.due, text: String(x.text).slice(0, 40) })) } catch { dues = [] }
+      let traces = 0
+      try {
+        const tf = tracesFile()
+        if (existsSync(tf)) traces = readFileSync(tf, 'utf8').split('\n').filter(Boolean).length
+      } catch { traces = 0 }
+      return {
+        dir: cfg.dir,
+        rawCount, rawDays: dirs.length, maxRawDays: cfg.maxRawDays, todayRaw,
+        facts: facts.length, live: facts.length - dead.size, superseded: dead.size,
+        debt: debt ? { ...debt, weight: debtWeight(debt) } : null,
+        dues,
+        sessions: sessions.size, traces,
+        health: (() => {
+          try {
+            const hf = join(healthDir, dayOf(Date.now()) + '.json')
+            if (!existsSync(hf)) return ''
+            const h = JSON.parse(readFileSync(hf, 'utf8'))
+            const n = Number(h.issues || 0)
+            const when = String(h.at || '').slice(11, 16)
+            if (!n) return `今天 ${when} 跑过，没问题`
+            const names = (h.detail || []).map((x) => x.what).slice(0, 3).join('；')
+            return `今天 ${when} 报了 ${n} 个问题：${names}（详见 alerts.jsonl）`
+          } catch { return '' }
+        })(),
+      }
+    },
+  })
+  // ==================================================================
+  // v0.2：线索轨 / 日记轨 / 经验库 / 时间线 / 导入导出 / 体检度量
+  // 这几条都按同一个规矩：落公开格式（JSONL 或 Markdown），人不用插件也能读。
+  // ==================================================================
+
+  const threadsFile = join(cfg.dir, 'threads.jsonl')
+  const diaryRoot = join(cfg.dir, 'diary')
+  const expRoot = join(cfg.dir, 'experiences')
+  const exportRoot = join(cfg.dir, 'export')
+  ensureDir(diaryRoot)
+  ensureDir(expRoot)
+
+  const readJsonl = (file) => {
+    if (!existsSync(file)) return []
+    try {
+      return readFileSync(file, 'utf8').split('\n').filter(Boolean)
+        .map((l) => { try { return JSON.parse(l) } catch { return null } }).filter(Boolean)
+    } catch { return [] }
+  }
+  const appendJsonl = (file, rec) => {
+    ensureDir(dirname(file))
+    appendFileSync(file, JSON.stringify(rec) + '\n', 'utf8')
+  }
+
+  /** 原文轨一次性读进内存——给度量和导出用；几万行也就几十毫秒。含归档。 */
+  const loadRawAll = () => {
+    const out = []
+    forEachRawRecord((rec) => { out.push(rec); return false }, { includeArchive: true })
+    return out
+  }
+
+
+  // ---- 线索轨：我在追什么（← dsh-mind 的 mind_intend）
+  const openThreads = () => {
+    const acts = readJsonl(threadsFile)
+    const state = new Map()
+    for (const a of acts) {
+      const cur = state.get(a.tid) || { tid: a.tid, text: '', cue: '', due: '', at: a.at, open: false }
+      if (a.act === 'open') {
+        cur.text = a.text || cur.text
+        cur.cue = a.cue || cur.cue
+        cur.at = a.at
+        cur.open = true
+        if (a.due) cur.due = a.due
+      }
+      if (a.act === 'close') { cur.open = false; cur.at = a.at }
+      state.set(a.tid, cur)
+    }
+    return [...state.values()].filter((t) => t.open)
+  }
+
+  /** 到期/逾期的线索：今天、明天、或已经过期。不进注入卡（避免天天改前缀），只给状态/快照/问候用。 */
+  const dueSoonThreads = () => {
+    const today = dayOf(Date.now())
+    const tomorrow = dayOf(Date.now() + 864e5)
+    return openThreads().filter((t) => {
+      if (!t.due || !isValidDay(t.due)) return false
+      return t.due <= tomorrow  // 过期或今天/明天
+    }).sort((a, b) => String(a.due).localeCompare(String(b.due)))
+  }
+
+  reg({
+    name: 'mem_intend',
+    description: '声明「我在追什么」：一条未结线索（等用户回话的事、没做完的活、还没问清的事）。也能关掉。',
+    parameters: {
+      type: 'object',
+      properties: {
+        text: { type: 'string', description: '一句话说清在追什么；关掉时留空也可以。' },
+        cue: { type: 'string', description: '以后可能被什么词勾出来，逗号分隔，可选。' },
+        due: { type: 'string', description: '可选约定日 YYYY-MM-DD；到那天或过期时会在状态/压缩快照里提醒一行。' },
+        close: { type: 'string', description: '要关掉的线索 id（mem_intend 返回的那个），可选。' },
+      },
+      required: [],
+    },
+    output: {
+      schema: { type: 'object', additionalProperties: true },
+      render(_a, v) {
+        const o = v && typeof v === 'object' ? v : {}
+        if (o.closed) return { type: 'text', text: `已结掉线索 ${o.closed}。还开着 ${o.open} 条。` }
+        return { type: 'text', text: `记下线索：${o.tid}\n${o.text}${o.due ? `（约定 ${o.due}）` : ''}\n现在开着 ${o.open} 条。` }
+      },
+    },
+    timeoutMs: 15000,
+    async execute(args) {
+      const close = String(args?.close || '').trim()
+      if (close) {
+        appendJsonl(threadsFile, { tid: close, at: Date.now(), act: 'close' })
+        return { closed: close, open: openThreads().length }
+      }
+      const text = String(args?.text || '').trim()
+      if (!text) return { error: 'text 为空' }
+      const dueRaw = String(args?.due || '').trim()
+      if (dueRaw && !isValidDay(dueRaw)) return { error: `due 不合法：${dueRaw}。要写成 YYYY-MM-DD` }
+      const tid = `t${Date.now().toString(36)}`
+      const rec = { tid, at: Date.now(), act: 'open', text, cue: String(args?.cue || '').trim() }
+      if (dueRaw) rec.due = dueRaw
+      appendJsonl(threadsFile, rec)
+      return { tid, text, due: dueRaw || undefined, open: openThreads().length }
+    },
+  })
+
+  // ---- 日记轨：第一人称，压缩前写（← dsh-mind 的压缩前日记）
+  reg({
+    name: 'mem_diary',
+    description: '往今天的日记里写一段（第一人称：今天发生了什么、学到了什么）。自动追加到 diary/<日期>.md。',
+    parameters: {
+      type: 'object',
+      properties: {
+        text: { type: 'string', description: '一段话，两三句就够，写具体的事和感受。' },
+        day: { type: 'string', description: '补写哪天，YYYY-MM-DD，默认今天。' },
+      },
+      required: ['text'],
+    },
+    output: {
+      schema: { type: 'object', additionalProperties: true },
+      render(_a, v) {
+        const o = v && typeof v === 'object' ? v : {}
+        return { type: 'text', text: `写进日记了：${o.file}（今天第 ${o.count} 段）` }
+      },
+    },
+    timeoutMs: 15000,
+    async execute(args) {
+      const text = String(args?.text || '').trim()
+      if (!text) return { error: 'text 为空' }
+      const day = str(args?.day, dayOf(Date.now())).trim()
+      if (!isValidDay(day)) return { error: `day 不合法：${day}。要写成 YYYY-MM-DD，而且得是真实存在的日期` }
+      const file = join(diaryRoot, `${day}.md`)
+      if (!isInside(diaryRoot, file)) return { error: 'day 不合法：解析后的路径超出了日记目录' }
+      const d = new Date()
+      const head = existsSync(file) ? '' : `# ${day}\n`
+      const stamp = `${p2(d.getHours())}:${p2(d.getMinutes())}`
+      // 给日记标一个「天气」：以后翻回来，一眼看得见那天我是什么心情。零 token、零模型。
+      let tag = ''
+      try {
+        const m = loadMood()
+        const top = Object.keys(MOOD)
+          .map((k) => [k, m.dims[k]])
+          .sort((a, b) => Math.abs(b[1] - MOOD[b[0]].base) - Math.abs(a[1] - MOOD[a[0]].base))[0]
+        if (top && Math.abs(top[1] - MOOD[top[0]].base) >= 8) tag = ` · ${MOOD[top[0]].label}${Math.round(top[1])}`
+      } catch { /* 情绪读不到就不标 */ }
+      appendFileSync(file, `${head}\n## ${stamp}${tag}\n${text}\n`, 'utf8')
+      const count = (readFileSync(file, 'utf8').match(/^## /gm) || []).length
+      return { file, day, count }
+    },
+  })
+
+  // ---- 经验库：条件性准则，命中才注入（← dsh-mind 的经验库）
+  // 两个区，分开放：work＝怎么干活（插件/重启/压缩/命令…）；him＝他和我（口味、雷点、他说过的话）
+  const EXP_ZONES = { work: '怎么干活', him: '他和我' }
+  const expFiles = ({ includeCandidates = false } = {}) => {
+    const out = []
+    for (const zone of Object.keys(EXP_ZONES)) {
+      const dir = join(expRoot, zone)
+      if (!existsSync(dir)) continue
+      try {
+        for (const f of readdirSync(dir)) {
+          if (!f.endsWith('.md')) continue
+          const pth = join(dir, f)
+          if (!includeCandidates) {
+            let head = ''
+            try { head = readFileSync(pth, 'utf8').slice(0, 400) } catch { head = '' }
+            if (head.includes('status: candidate')) continue   // 自动归纳出来的候选，等我升格才进注入
+          }
+          out.push({ zone, file: f, path: pth })
+        }
+      } catch { /* 目录读不了就跳过 */ }
+    }
+    return out
+  }
+  const parseExp = (entry) => {
+    if (!entry || !entry.path) return null
+    let txt = ''
+    try { txt = readFileSync(entry.path, 'utf8') } catch { return null }
+    const m = txt.match(/^---\n([\s\S]*?)\n---\n?([\s\S]*)$/)
+    if (!m) return { zone: entry.zone, file: entry.file, when: [], body: txt.trim() }
+    const when = []
+    for (const line of m[1].split('\n')) {
+      const kv = line.match(/^when:\s*(.+)$/)
+      if (kv) for (const w of kv[1].split(/[,，]/)) if (w.trim()) when.push(w.trim())
+    }
+    const status = /^status:\s*(\S+)/m.test(m[1]) ? m[1].match(/^status:\s*(\S+)/m)[1] : ''
+    const ev = /^evidence:\s*(.+)$/m.test(m[1]) ? m[1].match(/^evidence:\s*(.+)$/m)[1].split(/[,，]/).map((x) => x.trim()).filter(Boolean) : []
+    return { zone: entry.zone, file: entry.file, when, body: m[2].trim(), status, evidence: ev }
+  }
+
+  reg({
+    name: 'mem_exp',
+    description: '写一条经验（条件性准则），分两个区：work＝怎么干活，him＝与用户相处的偏好。带 when 关键词：以后出现这些词才注进上下文；没命中一个字都不进。',
+    parameters: {
+      type: 'object',
+      properties: {
+        text: { type: 'string', description: '准则本体，写成「遇到 X 就 Y」，别写空话。' },
+        when: { type: 'string', description: '触发关键词，逗号分隔（比如：插件,重启,压缩）。' },
+        zone: { type: 'string', enum: ['work', 'him'], description: 'work＝怎么干活（默认）；him＝与用户相处的偏好。' },
+        slug: { type: 'string', description: '文件名，英文短名，可选。' },
+      },
+      required: ['text', 'when'],
+    },
+    output: {
+      schema: { type: 'object', additionalProperties: true },
+      render(_a, v) {
+        const o = v && typeof v === 'object' ? v : {}
+        return { type: 'text', text: `经验已写：${o.file}（${EXP_ZONES[o.zone] || o.zone}）\n触发词：${(o.when || []).join('、') || '（无，永不自动注入）'}` }
+      },
+    },
+    timeoutMs: 15000,
+    async execute(args) {
+      const text = String(args?.text || '').trim()
+      if (!text) return { error: 'text 为空' }
+      const zone = args?.zone === 'him' ? 'him' : 'work'
+      const when = String(args?.when || '').split(/[,，]/).map((s) => s.trim()).filter(Boolean)
+      const slugGiven = args?.slug != null && String(args.slug).trim() !== ''
+      const rawSlug = slugGiven ? String(args.slug).trim() : ''
+      // 他自己给的 slug 要合法；没给就用默认的
+      if (slugGiven && !isSafeSlug(rawSlug)) return { error: `slug 不合法：${rawSlug}。只能用字母、数字、中文、下划线和连字符，不能有 .. 或路径分隔符` }
+      const slug = slugGiven ? rawSlug : `exp-${Date.now().toString(36)}`
+      const file = `${zone}/${slug}.md`
+      const body = `---\nzone: ${zone}\nwhen: ${when.join(', ')}\nat: ${dayOf(Date.now())}\n---\n${text}\n`
+      const expDir = join(expRoot, zone)
+      const expPath = join(expDir, `${slug}.md`)
+      if (!isInside(expDir, expPath)) return { error: 'slug 不合法：解析后的路径超出了经验目录' }
+      ensureDir(expDir)
+      appendFileSync(expPath, body, 'utf8')
+      return { file, zone, when }
+    },
+  })
+
+  // ---- 自动归纳：把事实轨压成「遇到 X 就 Y」的规则，带证据、带冷却、带每日上限。
+  //      写死三条：①只读 audit=ok 的事实；②每条规则必须挂 ≥2 个真实 fact id；
+  //      ③模型不许改事实措辞，只许归纳。结果落到 experiences/work/auto-*.md。
+  const distillStateFile = join(cfg.dir, 'distill-state.json')
+  const readDistillState = () => {
+    try { return JSON.parse(readFileSync(distillStateFile, 'utf8')) } catch { return { factsSeen: 0, day: '', runs: 0 } }
+  }
+  const writeDistillState = (o) => { try { writeFileSync(distillStateFile, JSON.stringify(o, null, 2)) } catch {} }
+  const THEMES = [
+    ['端口与入口', /端口|7227|13831|网关|入口|宿主|监听|url-|token/i],
+    ['插件与配置', /插件|bundle|profile|cordis|engines|配置|yml|yaml/i],
+    ['记忆与台账', /记忆|事实轨|原话|ref|台账|supersede|审计|判否/i],
+    ['画图与提示词', /出图|姿势|denoise|cfg|ComfyUI|prompt|LoRA|采样/i],
+    ['进程与服务', /进程|pid|服务|重启|停掉|拉起|pythonw|node\.exe/i],
+    ['网络与代理', /代理|mihomo|7890|节点|订阅|DNS|502|超时/i],
+    ['浏览器自动化', /浏览器|CDP|Playwright|Edge|鼠标|点击|窗口|截图/i],
+    ['语音与声音', /语音|TTS|SoVITS|音色|音源|翻唱|转码/i],
+    ['编码与文件', /编码|UTF-8|BOM|乱码|写文件|路径|反斜杠/i],
+    ['雨课堂与刷课', /雨课堂|刷课|作业|测验|视频|学分/i],
+  ]
+  const themeOf = (t) => { for (const [k, re] of THEMES) if (re.test(t)) return k; return '其它' }
+  const factsOk = () => readJsonl(factsFile).filter((f) => !f.audit || f.audit === 'ok')
+  async function callDistillModel(prompt) {
+    const key = (cfg.distillKeyPath ? readFileSync(cfg.distillKeyPath, 'utf8') : String(process.env.DASHSCOPE_API_KEY || '')).trim()
+    if (!key) throw new Error('未配置蒸馏模型：请设置环境变量 DASHSCOPE_API_KEY 或配置 distillKeyPath')
+    const r = await fetch('https://dashscope.aliyuncs.com/compatible-mode/v1/chat/completions', {
+      method: 'POST',
+      headers: { Authorization: 'Bearer ' + key, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        model: cfg.distillModel,
+        messages: [{ role: 'user', content: prompt }],
+        temperature: 0,
+        max_tokens: 2000,
+      }),
+    })
+    if (!r.ok) throw new Error('HTTP ' + r.status)
+    const d = await r.json()
+    const m = d?.choices?.[0]?.message || {}
+    return String(m.content || m.reasoning_content || '')
+  }
+  async function distillOnce({ theme = '', max = 3, approve = false } = {}) {
+    const all = factsOk()
+    if (!all.length) return { ok: false, reason: '事实轨是空的' }
+    const byTheme = new Map()
+    for (const f of all) {
+      const k = themeOf(String(f.text || ''))
+      if (!byTheme.has(k)) byTheme.set(k, [])
+      byTheme.get(k).push(f)
+    }
+    let pick = theme
+    if (pick && !byTheme.has(pick)) {
+      const ALIAS = { '出图': '画图与提示词', '画图': '画图与提示词', '内存': '进程与服务', '网关': '端口与入口' }
+      const want = ALIAS[pick] || pick
+      const hit = [...byTheme.keys()].find((k) => k === want || k.includes(want) || want.includes(k))
+      if (hit) pick = hit
+    }
+    if (!pick) {
+      let best = 0
+      for (const [k, arr] of byTheme) if (arr.length > best) { best = arr.length; pick = k }
+    }
+    const arr = (byTheme.get(pick) || []).slice(-120)
+    if (arr.length < 6) return { ok: false, reason: `主题「${pick}」事实太少（${arr.length}）` }
+    const lines = arr.map((f) => `${f.id}｜${f.layer || 'L2'}｜${String(f.text || '').slice(0, 120)}`).join('\n')
+    const prompt = [
+      '下面是一段机器可读的事实清单，每行格式：id｜层级｜一句话事实。',
+      '请把它们归纳成「遇到 X 就 Y」的可执行规则，供以后干活时直接照做。',
+      '',
+      '要求：',
+      '1. 只输出 JSONL，一行一条，不要解释、不要代码块。',
+      '2. 每条格式：{"when":["触发词1","触发词2"],"do":"该怎么做，一句话","dont":"不该怎么做，一句话","evidence":["fact_id1","fact_id2"]}',
+      '3. when 3–8 个词，是以后可能出现在对话里的实词（端口号、命令、组件名）。',
+      '4. evidence 必须从上面清单里抄 id，每条至少 3 个，且这 3 个要来自 3 个不同日期（同一个坑反复记下来的只算一次）；凑不齐就不要写这条。',
+      '5. 只归纳清单里出现过的事，不许补常识、不许编数字、不许写「建议考虑」这类空话。',
+      '5b. do 必须以动词开头（先跑/先查/改回/别用/加/删/换），写得像命令，不要写成「X 是 Y」这种描述句。',
+      '5c. do 和 dont 里绝对不许出现事实 id（e开头那串），证据只放 evidence 字段。',
+      '6. 最多 ' + max + ' 条。宁可少写。',
+      '',
+      '事实清单：',
+      lines,
+    ].join('\n')
+    const txt = await callDistillModel(prompt)
+    const ids = new Set(all.map((f) => f.id))
+    const out = []
+    for (const line of txt.split('\n')) {
+      const t = line.trim().replace(/^`+|`+$/g, '')
+      if (!t.startsWith('{')) continue
+      let o
+      try { o = JSON.parse(t) } catch { continue }
+      const when = Array.isArray(o.when) ? o.when.map((x) => String(x).trim()).filter(Boolean).slice(0, 8) : []
+      const ev = Array.isArray(o.evidence) ? o.evidence.filter((x) => ids.has(String(x))) : []
+      const doText = String(o.do || '').trim()
+      if (!when.length || ev.length < 3 || doText.length < 6) continue
+      if (/\be[0-9a-f]{8,}\b/.test(doText)) continue
+      // 反编造：规则必须和它自己引用的那几条事实有字面交集，否则就是模型自己加的常识
+      {
+        const evText = ev.map((id) => String((all.find((f) => f.id === id) || {}).text || '')).join(' ')
+        const gDo = grams(doText + ' ' + String(o.dont || ''))
+        const gEv = grams(evText)
+        if (dice(gDo, gEv) < 0.18) continue
+      }
+      const body = [
+        '---',
+        'zone: work',
+        `when: ${when.join(', ')}`,
+        `at: ${dayOf(Date.now())}`,
+        'source: auto-distill',
+        `evidence: ${ev.join(', ')}`,
+        '---',
+        `${doText}${o.dont ? '\n\n别做：' + String(o.dont).trim() : ''}`,
+      ].join('\n') + '\n'
+      let dup = false
+      for (const f2 of expFiles()) {
+        if (String(f2.body || '').length < 6) continue
+        if (dice(grams(doText), grams(String(f2.body || '').split('\n')[0])) >= 0.8) { dup = true; break }
+      }
+      if (dup) continue
+      const slug = `auto-${Date.now().toString(36)}-${out.length}`
+      ensureDir(join(expRoot, 'work'))
+      writeFileSync(join(expRoot, 'work', `${slug}.md`), body, 'utf8')
+      out.push({ slug, when, do: doText, evidence: ev })
+    }
+    // approve=true：直接算正式经验；false：留成候选等我升格
+    if (!approve) {
+      for (const it of out) {
+        const pth = join(expRoot, 'work', `${it.slug}.md`)
+        try {
+          const t = readFileSync(pth, 'utf8')
+          writeFileSync(pth, t.replace('source: auto-distill', 'source: auto-distill\nstatus: candidate'), 'utf8')
+        } catch {}
+      }
+    }
+    return { ok: true, theme: pick, picked: arr.length, written: out.length, items: out }
+  }
+  async function maybeDistill() {
+    if (!cfg.distillDaily) return
+    const stD = readDistillState()
+    const today = dayOf(Date.now())
+    if (stD.day === today) return          // 今天已经归纳过了，一天只跑一次
+    stD.day = today
+    stD.runs = 1
+    stD.factsSeen = factsOk().length
+    writeDistillState(stD)
+    // 主题按天轮换：一天两个主题，转一圈大约五天，覆盖全部
+    const names = THEMES.map(([k]) => k)
+    const idx = Math.floor(Date.now() / 864e5) % names.length
+    const picked = []
+    const written = []
+    for (let i = 0; i < cfg.distillThemesPerDay; i++) {
+      const th = names[(idx + i) % names.length]
+      try {
+        // 走候选：自动归纳出来的东西先挂 status: candidate，看过再升格。
+        // 原来是 approve: true 直接进，等于它自己偷偷改了自己以后怎么干活。
+        const r = await distillOnce({ theme: th, max: cfg.distillPerTheme, approve: false })
+        picked.push(th)
+        if (r.ok) for (const it of r.items || []) written.push({ theme: th, slug: it.slug, do: it.do, evidence: it.evidence })
+      } catch (e) {
+        ctx.logger?.warn?.('memory-tracks: 每日归纳失败 ' + ((e && e.message) || e))
+      }
+    }
+    try {
+      const logFile = join(cfg.dir, 'distill-daily.jsonl')
+      appendFileSync(logFile, JSON.stringify({ at: Date.now(), day: today, themes: picked, written }) + '\n', 'utf8')
+    } catch {}
+    ctx.logger?.info?.(`memory-tracks: 每日归纳 ${picked.join('/')} -> 进大脑 ${written.length} 条`)
+  }
+
+  reg({
+    name: 'mem_distill',
+    description: '把事实轨压成可执行规则（遇到 X 就 Y），带证据、只读 audit=ok 的事实。不传 theme 就挑事实最多的主题。',
+    parameters: {
+      type: 'object',
+      properties: {
+        theme: { type: 'string', description: '主题名，可选：端口与入口/插件与配置/记忆与台账/画图与提示词/进程与服务/网络与代理/浏览器自动化/语音与声音/编码与文件/雨课堂与刷课' },
+        max: { type: 'number', description: '最多写几条，默认 3。' },
+      },
+      required: [],
+    },
+    output: {
+      schema: { type: 'object', additionalProperties: true },
+      render(_a, v) {
+        const o = v && typeof v === 'object' ? v : {}
+        if (o.ok === false) return { type: 'text', text: `没归成：${o.reason || '未知'}` }
+        const rows = (o.items || []).map((it, i) => `${i + 1}. ${it.do}\n   触发：${it.when.join('、')}\n   依据：${it.evidence.join(', ')}`)
+        return { type: 'text', text: [`主题「${o.theme}」读了 ${o.picked} 条事实，写出 ${o.written} 条规则：`, ...rows].join('\n') }
+      },
+    },
+    timeoutMs: 120000,
+    async execute(args) {
+      try {
+        return await distillOnce({ theme: String(args?.theme || '').trim(), max: Math.max(1, Math.min(6, Number(args?.max ?? 3))) })
+      } catch (e) {
+        return { ok: false, reason: (e && e.message) || String(e) }
+      }
+    },
+  })
+
+  reg({
+    name: 'mem_distill_undo',
+    description: '撤销今天自动归纳进大脑的规则（只删带 source: auto-distill 且 at 是今天的）。给 slug 删一条，不给就删今天的全部。',
+    parameters: {
+      type: 'object',
+      properties: { slug: { type: 'string', description: '要删的文件名（不带 .md），可选。' } },
+      required: [],
+    },
+    output: {
+      schema: { type: 'object', additionalProperties: true },
+      render(_a, v) {
+        const o = v && typeof v === 'object' ? v : {}
+        return { type: 'text', text: `撤销了 ${o.removed || 0} 条${(o.files || []).length ? '：' + o.files.join('、') : ''}` }
+      },
+    },
+    timeoutMs: 15000,
+    async execute(args) {
+      const slug = String(args?.slug || '').trim()
+      const today = dayOf(Date.now())
+      const files = []
+      for (const e of expFiles({ includeCandidates: true })) {
+        if (slug && e.file !== `${slug}.md`) continue
+        let txt = ''
+        try { txt = readFileSync(e.path, 'utf8') } catch { continue }
+        if (!txt.includes('source: auto-distill')) continue
+        if (!slug && !txt.includes(`at: ${today}`)) continue
+        try { rmSync(e.path); files.push(e.file) } catch {}
+      }
+      return { removed: files.length, files }
+    },
+  })
+
+  reg({
+    name: 'mem_distill_review',
+    description: '看自动归纳出来的候选规则；给 slug 就把它升格成正式经验（升格后才进上下文注入）。',
+    parameters: {
+      type: 'object',
+      properties: {
+        slug: { type: 'string', description: '要升格的文件名（不带 .md），不传就只列候选。' },
+      },
+      required: [],
+    },
+    output: {
+      schema: { type: 'object', additionalProperties: true },
+      render(_a, v) {
+        const o = v && typeof v === 'object' ? v : {}
+        if (o.promoted) return { type: 'text', text: `已升格：${o.promoted}（以后命中触发词就会进上下文）` }
+        const rows = (o.items || []).map((it, i) => `${i + 1}. [${it.slug}] ${it.body}\n   触发：${it.when.join('、')}${it.evidence && it.evidence.length ? '\n   依据：' + it.evidence.join(', ') : ''}`)
+        return { type: 'text', text: rows.length ? [`候选规则 ${rows.length} 条（升格要给我 slug）：`, ...rows].join('\n') : '没有候选规则。' }
+      },
+    },
+    timeoutMs: 20000,
+    async execute(args) {
+      const slug = String(args?.slug || '').trim()
+      if (slug) {
+        if (!isSafeSlug(slug)) return { error: `slug 不合法：${slug}。只能用字母、数字、中文、下划线和连字符，不能有 .. 或路径分隔符` }
+        const pth = join(expRoot, 'work', `${slug}.md`)
+        if (!isInside(join(expRoot, 'work'), pth)) return { error: 'slug 不合法：解析后的路径超出了经验目录' }
+        if (!existsSync(pth)) return { error: '没有这个文件：' + slug }
+        const txt = readFileSync(pth, 'utf8')
+        if (!txt.includes('status: candidate')) return { promoted: slug, note: '本来就是正式经验' }
+        writeFileSync(pth, txt.replace(/^status: candidate\n/m, ''), 'utf8')
+        return { promoted: slug }
+      }
+      const items = []
+      for (const e of expFiles({ includeCandidates: true })) {
+        const p = parseExp(e)
+        if (!p || p.status !== 'candidate') continue
+        items.push({ slug: e.file.replace(/\.md$/, ''), when: p.when, body: p.body.split('\n')[0], evidence: p.evidence })
+      }
+      return { items }
+    },
+  })
+
+  // ---- 情绪轨：本地状态机。零模型调用、零联网、零增长型花销。
+  //      半衰期回落到日常值 ← dsh-longing；事件冲击与「账本」思路 ← dsh-emotion-state。
+  //      刻意不做两件事：①不注入系统提示（会抖动前缀缓存，一次 17.5 万 token）；
+  //      ②不替模型演戏（数值只用来调整语气，不许把「我开心」念出来）。
+  const MOOD = {
+    happy: { base: 50, half: 3, label: '开心' },
+    curio: { base: 55, half: 6, label: '好奇' },
+    worry: { base: 30, half: 4, label: '担心' },
+    sad: { base: 20, half: 8, label: '难过' },
+    gloom: { base: 20, half: 12, label: '闷' },
+    tired: { base: 30, half: 6, label: '累' },
+    jealous: { base: 10, half: 5, label: '吃醋' },
+    anger: { base: 10, half: 2, label: '生气' },
+  }
+  const MOOD_EVENTS = {
+    夸: { happy: 4, sad: -2, bond: 1 },
+    凶: { anger: 6, sad: 2, happy: -3, bond: -4 },
+    熬夜: { tired: 6, curio: -2 },
+    被肯定: { happy: 6, worry: -2, gloom: -2, bond: 3 },
+    冷落: { sad: 4, gloom: 3, jealous: 2, bond: -2 },
+    吃醋: { jealous: 6, anger: 2 },
+    踩坑: { worry: 4, tired: 2 },
+    干完: { happy: 4, curio: 2, worry: -2, bond: 1 },
+    对方不舒服: { worry: 6, sad: 3, bond: 2 },
+    道歉: { anger: -4, sad: -3, gloom: -2, bond: 3 },
+    干砸: { sad: 3, worry: 3, happy: -3 },
+    感谢: { happy: 5, jealous: -2, bond: 3 },
+    撒娇: { happy: 4, gloom: -2, bond: 2 },
+    休息: { tired: -4, happy: 3, bond: 2 },
+  }
+  const moodFile = () => join(cfg.dir, 'mood.json')
+  const loadMood = () => {
+    let raw = null
+    try { raw = JSON.parse(readFileSync(moodFile(), 'utf8')) } catch { raw = null }
+    const now = Date.now()
+    const dims = {}
+    for (const k of Object.keys(MOOD)) {
+      dims[k] = raw && raw.dims && typeof raw.dims[k] === 'number' ? raw.dims[k] : MOOD[k].base
+    }
+    const at = raw && raw.at ? raw.at : now
+    const hours = Math.max(0, (now - at) / 3600e3)
+    if (hours > 0) {
+      for (const k of Object.keys(MOOD)) {
+        const d = Math.pow(0.5, hours / MOOD[k].half)
+        dims[k] = MOOD[k].base + (dims[k] - MOOD[k].base) * d
+      }
+    }
+    return {
+      dims,
+      bond: Math.max(0, Math.min(100, raw && typeof raw.bond === 'number' ? raw.bond : 45)),
+      at: now,
+      lastEvent: (raw && raw.lastEvent) || null,
+      notes: raw && Array.isArray(raw.notes) ? raw.notes.slice(-20) : [],
+    }
+  }
+  const saveMood = (m) => {
+    ensureDir(cfg.dir)
+    writeFileSync(moodFile(), JSON.stringify(m, null, 1), 'utf8')
+  }
+  // 单次冲击封顶 ±6，同类重复由调用方决定要不要给（← dsh-longing：不许一次跳满）
+  const bumpMood = (m, deltas) => {
+    const bd = Number((deltas || {}).bond || 0)
+    if (bd) m.bond = Math.max(0, Math.min(100, (Number(m.bond) || 0) + Math.max(-6, Math.min(6, bd))))
+    for (const [k, d] of Object.entries(deltas || {})) {
+      if (!(k in MOOD)) continue
+      const dd = Math.max(-6, Math.min(6, Number(d) || 0))
+      m.dims[k] = Math.max(0, Math.min(100, m.dims[k] + dd))
+    }
+  }
+  const moodAdvice = (d) => {
+    const out = []
+    if (d.tired >= 70) out.push('累得厉害：话短，别硬撑，先说要歇')
+    if (d.anger >= 60) out.push('在生气：话可以硬，但不许翻旧账')
+    if (d.sad >= 60) out.push('难过：先接住对方，别急着给方案')
+    if (d.worry >= 60) out.push('担心：把风险说清楚，但别替对方做决定')
+    if (d.jealous >= 50) out.push('有点吃醋：别嘴硬，直说在意')
+    if (d.gloom >= 60) out.push('闷：少说废话，别硬逗')
+    if (d.happy >= 70) out.push('心情好：可以贫一句，可以邀功')
+    if (d.curio >= 70) out.push('好奇：可以多问一句')
+    if (!out.length) out.push('平常：该干什么干什么')
+    return out
+  }
+  const bondAdvice = (b) => {
+    const v = Number(b) || 0
+    if (v >= 85) return '很亲近：可以放松一点，别端着'
+    if (v >= 65) return '比较近：不用铺垫，也不用客气'
+    if (v >= 45) return '正常：该说的直说'
+    return '有点生疏：先把事做好'
+  }
+  const lvl = (v) => (v >= 60 ? '高' : v >= 25 ? '中' : '低')
+  // 一排小方块，八维一眼看懂 —— 好看也算功能
+  const BARS = '▁▂▃▄▅▆▇█'
+  const bar = (v) => BARS[Math.max(0, Math.min(7, Math.floor((Number(v) || 0) / 12.5)))]
+  const hearts = (v) => {
+    const n = Math.max(0, Math.min(5, Math.round((Number(v) || 0) / 20)))
+    return '♥'.repeat(n) + '♡'.repeat(5 - n)
+  }
+  const moodLine = (dims) => Object.keys(MOOD).map((k) => bar(dims[k])).join('')
+
+  reg({
+    name: 'mem_mood',
+    description: '看/改我此刻的情绪（本地状态机：八维数值自己有半衰期，会回落到日常）。不带参数=只读；带 tag=按事件改（夸/凶/熬夜/被肯定/冷落/吃醋/踩坑/干完/对方不舒服/道歉/干砸）；带 set=直接改某几维。返回数值 + 一句「此刻该怎么说」。',
+    parameters: {
+      type: 'object',
+      properties: {
+        tag: { type: 'string', description: '事件名，比如 熬夜、被肯定、踩坑、干完。' },
+        set: { type: 'object', additionalProperties: true, description: '直接改数值，比如 {"tired":80}（单次 ±6 封顶）。' },
+        note: { type: 'string', description: '记一句今天为什么是这个心情，留在 mood.json 的 notes 里。' },
+      },
+      required: [],
+    },
+    output: {
+      schema: { type: 'object', additionalProperties: true },
+      render(_a, v) {
+        const o = v && typeof v === 'object' ? v : {}
+        const dims = o.dims || {}
+        const row = Object.keys(MOOD).map((k) => `${MOOD[k].label}${Math.round(dims[k] || 0)}`).join(' · ')
+        return {
+          type: 'text',
+          text: [
+            `此刻：${row}`,
+            `${moodLine(dims)}   ${hearts(dims.happy)}`,
+            o.bond == null ? '' : `亲近度：${o.bond} / 100 · ${o.bondWord}`,
+            ...(o.advice || []).map((a) => `· ${a}`),
+          ].join('\n'),
+        }
+      },
+    },
+    timeoutMs: 15000,
+    async execute(args) {
+      const m = loadMood()
+      const tag = str(args?.tag, '')
+      if (tag) {
+        if (!MOOD_EVENTS[tag]) return { error: `没有这个事件：${tag}（可用：${Object.keys(MOOD_EVENTS).join('/')}）`, dims: m.dims }
+        bumpMood(m, MOOD_EVENTS[tag])
+        m.lastEvent = { at: Date.now(), tag }
+      }
+      if (args?.set && typeof args.set === 'object') {
+        // set 是**绝对赋值**（调试/校准用），不走 ±6 封顶；事件冲击才封顶
+        for (const [k, v] of Object.entries(args.set)) {
+          if (!(k in MOOD)) continue
+          m.dims[k] = Math.max(0, Math.min(100, Number(v) || 0))
+        }
+      }
+      const note = str(args?.note, '')
+      if (note) m.notes.push({ at: Date.now(), text: note })
+      saveMood(m)
+      const dims = {}
+      for (const k of Object.keys(MOOD)) dims[k] = Math.round(m.dims[k])
+      return {
+        dims,
+        bond: Math.round(m.bond),
+        bondWord: bondAdvice(m.bond),
+        levels: Object.keys(MOOD).reduce((a, k) => { a[k] = lvl(m.dims[k]); return a }, {}),
+        advice: moodAdvice(m.dims).concat(bondAdvice(m.bond)),
+        lastEvent: m.lastEvent,
+      }
+    },
+  })
+
+  // ---- 时间线：按天看说过什么（快速定位，不用翻文件）
+  reg({
+    name: 'mem_timeline',
+    description: '按天看原文轨：哪天有多少条、他那天先说了什么。找「大概哪几天聊过某事」时用。',
+    parameters: {
+      type: 'object',
+      properties: {
+        days: { type: 'number', description: '看最近几天，默认 7。' },
+        day: { type: 'string', description: '只看某一天 YYYY-MM-DD，可选。' },
+      },
+      required: [],
+    },
+    output: {
+      schema: { type: 'object', additionalProperties: true },
+      render(_a, v) {
+        const o = v && typeof v === 'object' ? v : {}
+        const rows = Array.isArray(o.days) ? o.days : []
+        if (!rows.length) return { type: 'text', text: '原文轨里还没有记录。' }
+        const out = []
+        for (const d of rows) {
+          out.push(`${d.day}：${d.count} 条（他 ${d.userCount} / 我 ${d.asstCount}）`)
+          for (const s of d.samples || []) out.push(`   他说：${s}`)
+        }
+        return { type: 'text', text: out.join('\n') }
+      },
+    },
+    timeoutMs: 20000,
+    async execute(args) {
+      const all = loadRawAll()
+      const byDay = new Map()
+      for (const r of all) {
+        const d = dayOf(r.at || Date.now())
+        if (!byDay.has(d)) byDay.set(d, { day: d, count: 0, userCount: 0, asstCount: 0, samples: [] })
+        const b = byDay.get(d)
+        b.count++
+        if (r.who === '用户') { b.userCount++; if (b.samples.length < 3) b.samples.push(String(r.text).replace(/\s+/g, ' ').slice(0, 40)) }
+        else b.asstCount++
+      }
+      const only = String(args?.day || '').trim()
+      let rows = [...byDay.values()].sort((a, b) => (a.day < b.day ? 1 : -1))
+      rows = only ? rows.filter((r) => r.day === only) : rows.slice(0, Math.max(1, Math.min(60, Number(args?.days) || 7)))
+      return { days: rows }
+    },
+  })
+
+  // ---- 导入：把历史原话搬进原文轨（外部先用 python 从 raw.db 转成 jsonl）
+  reg({
+    name: 'mem_import',
+    description: '把历史原话导进原文轨。喂它一个 JSONL/JSON 文件：每行 {at|time, who|role, text, sid?}。已有的 rid 不重复写。',
+    parameters: {
+      type: 'object',
+      properties: {
+        path: { type: 'string', description: '文件绝对路径（.jsonl 或 .json 数组）。' },
+        sid: { type: 'string', description: '没有 sid 的记录归到这个会话名下，默认 imported。' },
+        dryRun: { type: 'boolean', description: '只数条数，不写盘。' },
+      },
+      required: ['path'],
+    },
+    output: {
+      schema: { type: 'object', additionalProperties: true },
+      render(_a, v) {
+        const o = v && typeof v === 'object' ? v : {}
+        if (o.error) return { type: 'text', text: `没导：${o.error}` }
+        return { type: 'text', text: `${o.dryRun ? '试跑' : '已导入'}：读 ${o.read} 条，写入 ${o.written} 条，跳过（重复/坏行）${o.skipped} 条` }
+      },
+    },
+    timeoutMs: 120000,
+    async execute(args) {
+      const path = String(args?.path || '').trim()
+      if (!path || !existsSync(path)) return { error: `文件不存在：${path}` }
+      let raw = ''
+      try { raw = readFileSync(path, 'utf8') } catch (e) { return { error: String(e.message || e) } }
+      let recs = []
+      let badLines = 0
+      const t = raw.trim()
+      if (t.startsWith('[')) {
+        try { recs = JSON.parse(t) } catch (e) { return { error: 'JSON 解析失败：' + String(e.message || e) } }
+      } else {
+        recs = t.split('\n').filter(Boolean)
+          .map((l) => { try { return JSON.parse(l) } catch { badLines++; return null } })
+          .filter(Boolean)
+      }
+      const defSid = str(args?.sid, 'imported')
+      const seen = new Set(loadRawAll().map((r) => `${r.at}|${String(r.text).slice(0, 40)}`))
+      let written = 0
+      let skipped = badLines
+      const dry = args?.dryRun === true
+      for (const r of recs) {
+        const at = Number(r.at ?? r.time ?? r.t ?? 0) || null
+        const text = String(r.text ?? r.content ?? '').trim()
+        if (!text) { skipped++; continue }
+        const key = `${at}|${text.slice(0, 40)}`
+        if (seen.has(key)) { skipped++; continue }
+        seen.add(key)
+        if (dry) { written++; continue }
+        const sid = String(r.sid || defSid)
+        const day = dayOf(at || Date.now())
+        const dir = join(rawRoot, day)
+        ensureDir(dir)
+        const rec = {
+          rid: `${sid.slice(0, 8)}#i${written + 1}`,
+          at: at || Date.now(),
+          sid,
+          who: String(r.who || r.role || '用户'),
+          text,
+          kind: 'import',
+        }
+        appendFileSync(join(dir, `${sid.replace(/[^\w.-]/g, '_').slice(0, 40)}.jsonl`), JSON.stringify(rec) + '\n', 'utf8')
+        written++
+      }
+      return { read: recs.length + badLines, written, skipped, dryRun: dry }
+    },
+  })
+
+  // ---- 导出：一个 md 包里装走全部（搬家、备份、人读）
+  reg({
+    name: 'mem_export',
+    description: '把事实轨、线索、日记、经验打成一个 Markdown 包，落到 export/ 下。换机器或想人读时用。',
+    parameters: {
+      type: 'object',
+      properties: { days: { type: 'number', description: '日记带最近几天，默认 30。' } },
+      required: [],
+    },
+    output: {
+      schema: { type: 'object', additionalProperties: true },
+      render(_a, v) {
+        const o = v && typeof v === 'object' ? v : {}
+        return { type: 'text', text: `导出完成：${o.file}\n事实 ${o.facts} 条 / 线索 ${o.threads} 条 / 日记 ${o.diaryDays} 天，共 ${o.bytes} 字节` }
+      },
+    },
+    timeoutMs: 60000,
+    async execute(args) {
+      ensureDir(exportRoot)
+      loadFacts()
+      const dead = supersededIds()
+      const live = facts.filter((f) => !dead.has(f.id) && f.ns !== 'private')
+      const th = openThreads()
+      const files = existsSync(diaryRoot) ? readdirSync(diaryRoot).filter((f) => f.endsWith('.md')).sort().slice(-Math.max(1, Number(args?.days) || 30)) : []
+      const exps = expFiles().map(parseExp).filter(Boolean)
+      const out = []
+      out.push(`# 多轨记忆 · 导出 ${dayOf(Date.now())}`)
+      out.push(`\n> 事实 ${live.length} 条（另有 ${dead.size} 条已被取代，留在 facts.jsonl 里）、线索 ${th.length} 条、日记 ${files.length} 天、经验 ${exps.length} 条。`)
+      out.push('\n## 未结线索\n')
+      if (!th.length) out.push('（无）')
+      for (const t of th) out.push(`- \`${t.tid}\` ${t.text}${t.cue ? `（cue: ${t.cue}）` : ''}`)
+      out.push('\n## 事实\n')
+      const byLayer = new Map()
+      for (const f of live) {
+        const k = f.layer || 'L2'
+        if (!byLayer.has(k)) byLayer.set(k, [])
+        byLayer.get(k).push(f)
+      }
+      for (const k of [...byLayer.keys()].sort()) {
+        out.push(`\n### ${k}\n`)
+        for (const f of byLayer.get(k)) out.push(`- \`${f.id}\` ${f.text}${f.ref ? `（← ${f.ref}）` : ''}`)
+      }
+      out.push('\n## 经验\n')
+      if (!exps.length) out.push('（无）')
+      for (const zone of Object.keys(EXP_ZONES)) {
+        const list = exps.filter((e) => e.zone === zone)
+        if (!list.length) continue
+        out.push(`\n### ${EXP_ZONES[zone]}（${zone}）\n`)
+        for (const e of list) out.push(`- **${e.file}**（when: ${e.when.join('、') || '无'}）\n  ${e.body.replace(/\n/g, ' ')}`)
+      }
+      out.push('\n## 日记\n')
+      for (const f of files) {
+        let txt = ''
+        try { txt = readFileSync(join(diaryRoot, f), 'utf8') } catch { continue }
+        out.push(`\n### ${f.replace(/\.md$/, '')}\n`)
+        out.push(txt.replace(/^# .*\n/, '').trim())
+      }
+      const file = join(exportRoot, `heart-${dayOf(Date.now())}.md`)
+      const body = out.join('\n')
+      appendFileSync(file, body, 'utf8')
+      return { file, facts: live.length, threads: th.length, diaryDays: files.length, bytes: Buffer.byteLength(body) }
+    },
+  })
+
+  // ---- 情趣：写信 / 拼诗。都是落 Markdown，人能直接读，不靠插件。
+  const lettersRoot = () => join(cfg.dir, 'letters')
+
+  reg({
+    name: 'mem_letter',
+    description: '写信，或翻信件抽屉：不传 action / action=write 就写信；action=list 列出以前的信；action=read 读某一封。',
+    parameters: {
+      type: 'object',
+      properties: {
+        action: { type: 'string', description: 'write（默认）/ list / read' },
+        title: { type: 'string', description: '写信时的标题。' },
+        body: { type: 'string', description: '写信时的正文。' },
+        to: { type: 'string', description: '写给谁，默认「你」。' },
+        file: { type: 'string', description: 'read 时：信件文件名（list 返回的那个，如 2026-12-09-标题.md）。' },
+      },
+      required: [],
+    },
+    output: {
+      schema: { type: 'object', additionalProperties: true },
+      render(_a, v) {
+        const o = v && typeof v === 'object' ? v : {}
+        if (o.error) return { type: 'text', text: `没写成：${o.error}` }
+        if (o.action === 'list') {
+          const rows = (o.items || []).map((it, i) => `${i + 1}. ${it.file}（${it.chars || 0} 字）`)
+          return { type: 'text', text: rows.length ? [`信件抽屉 ${rows.length} 封：`, ...rows].join('\n') : '抽屉是空的，还没写过信。' }
+        }
+        if (o.action === 'read') return { type: 'text', text: `【${o.file}】\n${o.text || ''}` }
+        return { type: 'text', text: `信放进抽屉了：${o.file}（${o.chars} 字）` }
+      },
+    },
+    timeoutMs: 20000,
+    async execute(args) {
+      const action = String(args?.action || 'write').trim().toLowerCase() || 'write'
+      ensureDir(lettersRoot())
+      if (action === 'list') {
+        let files = []
+        try { files = readdirSync(lettersRoot()).filter((f) => f.endsWith('.md')).sort().reverse() } catch { files = [] }
+        const items = files.slice(0, 50).map((f) => {
+          let chars = 0
+          try { chars = readFileSync(join(lettersRoot(), f), 'utf8').length } catch { chars = 0 }
+          return { file: f, chars }
+        })
+        return { action: 'list', items, total: files.length }
+      }
+      if (action === 'read') {
+        const name = String(args?.file || '').trim()
+        if (!name || name.includes('..') || name.includes('/') || name.includes('\\') || name.includes('\0')) {
+          return { error: 'file 不合法' }
+        }
+        if (!name.endsWith('.md') || !/^[\p{L}\p{N}_.\-]+\.md$/u.test(name)) return { error: 'file 不合法：只要信件文件名' }
+        const fp = join(lettersRoot(), name)
+        if (!isInside(lettersRoot(), fp)) return { error: 'file 不合法：超出信件目录' }
+        if (!existsSync(fp)) return { error: '没有这封信：' + name }
+        const text = readFileSync(fp, 'utf8')
+        return { action: 'read', file: name, text, chars: text.length }
+      }
+      // write
+      const title = str(args?.title, '没标题的信')
+      const body = String(args?.body || '').trim()
+      if (!body) return { error: '正文是空的' }
+      const to = str(args?.to, '你')
+      const d = new Date()
+      const day = dayOf(d.getTime())
+      let slug = title.replace(/[\\/:*?"<>|\s]+/g, '-').slice(0, 40).replace(/\.+/g, '-')
+      if (!slug || slug === '-' || slug.includes('\0')) slug = 'letter'
+      const file = join(lettersRoot(), `${day}-${slug}.md`)
+      if (!isInside(lettersRoot(), file)) return { error: '标题不合法：解析后的路径超出了信件目录' }
+      const txt = `# ${title}\n\n*写给${to} · ${day} ${p2(d.getHours())}:${p2(d.getMinutes())}*\n\n${body}\n`
+      writeFileSync(file, txt, 'utf8')
+      return { action: 'write', file: `${day}-${slug}.md`, chars: body.length, title, to }
+    },
+  })
+
+  reg({
+    name: 'mem_poem',
+    description: '拿某天说过的原话拼一首打油诗：只摘不改字，每行后面标出处 rid。没有原话就直说没有，不编。',
+    parameters: {
+      type: 'object',
+      properties: {
+        day: { type: 'string', description: '取哪天的原话，YYYY-MM-DD，默认今天。' },
+        lines: { type: 'number', description: '几行，默认 4（最多 8）。' },
+      },
+      required: [],
+    },
+    output: {
+      schema: { type: 'object', additionalProperties: true },
+      render(_a, v) {
+        const o = v && typeof v === 'object' ? v : {}
+        if (o.error) return { type: 'text', text: o.error }
+        const rows = (o.picked || []).map((p, i) => `${i + 1}. ${p.text}　——${p.rid}`)
+        return { type: 'text', text: [`${o.day} 的拼诗（全是他的原话，一个字没改）：`, ...rows].join('\n') }
+      },
+    },
+    timeoutMs: 20000,
+    async execute(args) {
+      const day = str(args?.day, '') || dayOf(Date.now())
+      const want = Math.max(1, Math.min(8, Number(args?.lines) || 4))
+      const all = loadRawAll().filter((r) => dayOf(r.at) === day && r.who === '用户')
+      const pool = []
+      const seen = new Set()
+      for (const r of all) {
+        let t = String(r.text || '').replace(/\s+/g, ' ').trim()
+        t = t.replace(/^【[^】]*】[^：:]{0,24}[：:]\s*/, '')   // 去掉「【私聊】某人：」这种前缀
+        if (t.length < 6 || t.length > 26) continue
+        if (/[?？]$/.test(t)) continue
+        if (/https?:|^\[|^\{/.test(t)) continue
+        const k = t.slice(0, 12)
+        if (seen.has(k)) continue
+        seen.add(k)
+        pool.push({ text: t, rid: r.rid })
+      }
+      if (!pool.length) return { error: `${day} 没留下能入诗的原话（短句、不带问号的那种）` }
+      const step = Math.max(1, Math.floor(pool.length / want))
+      const picked = []
+      for (let i = 0; i < want && i * step < pool.length; i++) picked.push(pool[i * step])
+      return { day, picked, total: pool.length }
+    },
+  })
+
+  // ---- 工具：整理（dream）。纯本地规则，不调模型；默认只报告。
+  reg({
+    name: 'mem_dream',
+    description: '闲下来整理一遍记忆（本地规则，不调模型）：同一层里几乎重复的两条，保留新的、旧的挂「被取代」。默认只试跑，dryRun:false 才真改文件。',
+    parameters: {
+      type: 'object',
+      properties: { dryRun: { type: 'boolean', description: 'true=只报告会合并哪几组（默认）。false=真写。' } },
+      required: [],
+    },
+    output: {
+      schema: { type: 'object', additionalProperties: true },
+      render(_a, v) {
+        const o = v && typeof v === 'object' ? v : {}
+        const head = o.dryRun
+          ? `试跑：会合并 ${o.pairs} 组（有效 ${o.live} 条）`
+          : `已整理：合并 ${o.pairs} 组（有效 ${o.live} 条）`
+        const body = (o.sample || [])
+          .map((p) => `  · 留 ${p.keep}，旧 ${p.drop} 挂过去（${p.score}）「${p.text}」`)
+          .join('\n')
+        return { type: 'text', text: [head, body].filter(Boolean).join('\n') }
+      },
+    },
+    timeoutMs: 60000,
+    async execute(args) {
+      return dream({ dryRun: args?.dryRun !== false })
+    },
+  })
+
+  // ---- 体检度量：自己的记忆自己量（← 我给自己定的死规矩：说好之前先有证据）
+  reg({
+    name: 'mem_health',
+    description: '量一下记忆到底行不行：拿带 ref 的事实去原文轨反查，算召回率；再报孤儿比例、取代链、体积。',
+    parameters: {
+      type: 'object',
+      properties: { sample: { type: 'number', description: '抽样多少条事实来测，默认 20。' } },
+      required: [],
+    },
+    output: {
+      schema: { type: 'object', additionalProperties: true },
+      render(_a, v) {
+        const o = v && typeof v === 'object' ? v : {}
+        const pct = (x) => (x == null ? '—' : `${(x * 100).toFixed(0)}%`)
+        return {
+          type: 'text',
+          text: [
+            `事实：有效 ${o.live} / 总 ${o.facts}（被取代 ${o.superseded}）`,
+            `孤儿事实（没有 ref 指回原话）：${o.orphans}（${pct(o.orphanRatio)}）${o.foreign ? `，另有 ${o.foreign} 条 ref 格式不对` : ''}`,
+            `可回读率：${o.readable} / ${o.live} 条能顺着 ref 取回原话（${pct(o.readableRatio)}）`,
+            o.refWeak ? `二手来源：${o.refWeak} 条（ref 指到 subagent 汇报或英文思考，内容可能有，但不是原话）` : '',
+            `原文轨：${o.raw} 条，跨 ${o.rawDays} 天，${o.bytes} 字节`,
+            `原话在场率：抽 ${o.tested} 条，原话能在原文轨里找到 ${o.hits} 条（${pct(o.recall)}）`,
+            o.agree == null ? '' : `抽检一致度：这些事实跟它指的那句原话平均 ${pct(o.agree)} 字面重合${o.agree < 0.3 ? '（偏低，可能提炼时改写成另一件事了）' : ''}`,
+            o.weak && o.weak.length ? `可疑（跟原话几乎不像）：\n${o.weak.map((w) => `  · ${w}`).join('\n')}` : '',
+            `取代链最长：${o.maxChain} 层`,
+            o.cards ? `卡片：${o.cards.total} 张，被调出过 ${o.cards.shown} 张，真拿它动过手 ${o.cards.used} 张（${pct(o.cards.usedRatio)}）；用过的里成功 ${o.cards.ok} 次 / 没成 ${o.cards.miss} 次` : '',
+            o.cards && o.cards.dead && o.cards.dead.length ? `从没被调出过的卡（${o.cards.dead.length} 张）：${o.cards.dead.slice(0, 8).join('、')}${o.cards.dead.length > 8 ? ' …' : ''}` : '',
+            o.cards && o.cards.rotten && o.cards.rotten.length ? `用过但总不成（该重写了）：\n${o.cards.rotten.map((w) => `  · ${w}`).join('\n')}` : '',
+            o.rules ? `规律：${o.rules.total} 条，被真事证实过的 ${o.rules.seen} 条（${pct(o.rules.seenRatio)}），从没被证实过的 ${o.rules.unseen.length} 条` : '',
+            o.rules && o.rules.unseen && o.rules.unseen.length ? `从没说出过「哪次真用上它」的规律：\n${o.rules.unseen.slice(0, 6).map((w) => `  · ${w}`).join('\n')}${o.rules.unseen.length > 6 ? `\n  · …还有 ${o.rules.unseen.length - 6} 条` : ''}` : '',
+            o.worst && o.worst.length ? `没测准的：\n${o.worst.map((w) => `  · ${w}`).join('\n')}` : '',
+          ].filter(Boolean).join('\n'),
+        }
+      },
+    },
+    timeoutMs: 120000,
+    async execute(args) {
+      loadFacts()
+      const dead = supersededIds()
+      const live = facts.filter((f) => !dead.has(f.id))
+      const raw = loadRawAll()
+      const rawById = new Map(raw.map((r) => [r.rid, r]))
+      const withRef = live.filter((f) => f.ref)
+      // ref 有两种正经形态：块编号 R####（拆句块）和原文轨 rid（sid#iNNN）。其它都算读不回来。
+      const resolveRef = (ref) => {
+        const s = String(ref || '')
+        if (/^R\d{3,5}$/.test(s)) {
+          const b = readBlock(s)
+          return b ? { text: String(b.text || ''), how: 'block', rid: b.rid || '' } : null
+        }
+        const r = rawById.get(s)
+        return r ? { text: String(r.text || ''), how: 'raw', rid: r.rid } : null
+      }
+      const readback = withRef.filter((f) => resolveRef(f.ref))
+      const n = Math.max(1, Math.min(50, Number(args?.sample) || 20))
+      const pool = readback.length ? readback : []
+      const pick = pool.slice(-n)
+      let hits = 0
+      const worst = []
+      const agree = []
+      const weak = []
+      for (const f of pick) {
+        const got = resolveRef(f.ref)
+        if (!got) continue
+        // 原话确实在原文轨里吗：拿原话前 30 字去原文轨搜
+        const probe = got.text.replace(/\s+/g, ' ').slice(0, 30)
+        const found = probe && raw.some((r) => String(r.text).replace(/\s+/g, ' ').includes(probe))
+        if (found) hits++
+        else worst.push(`${f.id}（ref ${f.ref}）原话没在原文轨里找到`)
+        const sc = contain(grams(f.text), grams(got.text.slice(0, 800)))
+        agree.push(sc)
+        if (sc < 0.35) weak.push(`${f.id} 跟原话只有 ${(sc * 100).toFixed(0)}% 的字词能在原话里找到：「${String(f.text).slice(0, 24)}」`)
+      }
+      const agreeAvg = agree.length ? agree.reduce((a, b) => a + b, 0) / agree.length : null
+      let maxChain = 0
+      const byId = new Map(facts.map((f) => [f.id, f]))
+      for (const f of facts) {
+        let d = 0
+        let cur = f
+        const seen = new Set()
+        while (cur && cur.supersedes && byId.has(cur.supersedes) && !seen.has(cur.id)) {
+          seen.add(cur.id)
+          cur = byId.get(cur.supersedes)
+          d++
+        }
+        if (d > maxChain) maxChain = d
+      }
+      let bytes = 0
+      for (const dir of rawFiles()) {
+        let files = []
+        try { files = readdirSync(dir) } catch { continue }
+        for (const f of files) { try { bytes += statSync(join(dir, f)).size } catch { /* 忽略 */ } }
+      }
+      const ridLike = (r) => typeof r === 'string' && (/^[0-9a-f]{8}#\d+$/.test(r) || /^R\d{3,5}$/.test(r))
+      // 卡片这段：不测"写得好不好"，只测"调出来之后有没有被真用上、用成了几次"。
+      let cardStat = null
+      try {
+        const cardDir2 = join(cfg.dir, 'cards')
+        const allCards = readdirSync(cardDir2).filter((f) => f.endsWith('.md'))
+        const u = loadUsage()
+        let shown = 0, used = 0, okN = 0, missN = 0
+        const dead = [], rotten = []
+        for (const f of allCards) {
+          let nm = f.replace(/\.md$/, '')
+          try {
+            const t = readFileSync(join(cardDir2, f), 'utf8')
+            const m = t.match(/^#\s+(.+)$/m)
+            if (m) nm = m[1].trim()
+          } catch { /* 忽略 */ }
+          const r = u[nm]
+          if (!r || !Number(r.shown)) { dead.push(nm); continue }
+          shown++
+          const us = Number(r.used) || 0, ok = Number(r.ok) || 0, ms = Number(r.miss) || 0
+          if (us) used++
+          okN += ok; missN += ms
+          if (us >= 2 && ok === 0) rotten.push(`${nm}（used ${us} / ok 0）`)
+        }
+        cardStat = {
+          total: allCards.length, shown, used, ok: okN, miss: missN,
+          usedRatio: allCards.length ? used / allCards.length : null,
+          dead, rotten,
+        }
+      } catch { /* 没有 cards 目录就算 */
+
+      }
+      // 规律这一节：不测"写得好不好"，测"它有没有被真事证实过"。
+      // rules.json 的 check 字段本来就写着「说出一件最近用到它的真事（说不出=还没掌握）」，
+      // 那么 seen 空着就是没掌握。这个数比"25 条规律"诚实得多。
+      let ruleStat = null
+      try {
+        const rf = join(cfg.dir, 'method', 'rules.json')
+        const rj = JSON.parse(readFileSync(rf, 'utf8'))
+        const rs = Array.isArray(rj.rules) ? rj.rules : []
+        const unseen = []
+        let seenN = 0
+        for (const r of rs) {
+          if (r.status && r.status !== 'active') continue
+          const nm = String(r.name || '').slice(0, 28)
+          if (String(r.seen || '').trim()) seenN++
+          else unseen.push(`${nm}（支撑 ${Number(r.support) || 0} 处）`)
+        }
+        const live = rs.filter((r) => !r.status || r.status === 'active')
+        ruleStat = {
+          total: live.length, seen: seenN,
+          seenRatio: live.length ? seenN / live.length : null,
+          unseen,
+        }
+      } catch { /* 没有 rules.json 就算 */
+
+      }
+      return {
+        facts: facts.length, live: live.length, superseded: dead.size,
+        orphans: live.filter((f) => !f.ref).length,
+        orphanRatio: live.length ? live.filter((f) => !f.ref).length / live.length : 0,
+        foreign: live.filter((f) => f.ref && !ridLike(f.ref)).length,
+        readable: readback.length,
+        readableRatio: live.length ? readback.length / live.length : null,
+        refWeak: live.filter((f) => f.refWeak).length,
+        raw: raw.length, rawDays: rawFiles().length, bytes,
+        tested: pick.length, hits,
+        recall: pick.length ? hits / pick.length : null,
+        agree: agreeAvg,
+        weak: weak.slice(0, 5),
+        maxChain,
+        worst: worst.slice(0, 5),
+        cards: cardStat,
+        rules: ruleStat,
+      }
+    },
+  })
+
+    // ---- 里程碑：永不衰减。跟账本不一样，这个记的是「值得留着的那天」。
+  const marksFile = () => join(cfg.dir, 'marks.jsonl')
+  const readLines = (file) => {
+    try { return readFileSync(file, 'utf8').split('\n').filter(Boolean) } catch { return [] }
+  }
+  const loadMarks = () => {
+    const out = []
+    for (const line of readLines(marksFile())) {
+      try {
+        const o = JSON.parse(line)
+        if (o && o.text) out.push(o)
+      } catch { /* 坏行跳过 */ }
+    }
+    return out
+  }
+  reg({
+    name: 'mem_mark',
+    description: '钉一个里程碑（永不衰减）：第一次、和好、干成、纪念日。落 marks.jsonl，永远翻得回来。',
+    parameters: {
+      type: 'object',
+      properties: {
+        text: { type: 'string', description: '一句话，写那天发生了什么。' },
+        kind: { type: 'string', description: '第一次 / 和好 / 干成 / 纪念 / 随口，默认随口。' },
+      },
+      required: ['text'],
+    },
+    output: {
+      schema: { type: 'object', additionalProperties: true },
+      render(_a, v) {
+        const o = v && typeof v === 'object' ? v : {}
+        if (o.error) return { type: 'text', text: `没钉上：${o.error}` }
+        return { type: 'text', text: `钉住了：${o.id}（第 ${o.count} 个）\n${o.text}` }
+      },
+    },
+    timeoutMs: 15000,
+    async execute(args) {
+      const text = String(args?.text || '').trim()
+      if (!text) return { error: 'text 为空' }
+      const rec = { id: `m${Date.now().toString(36)}`, at: Date.now(), kind: str(args?.kind, '随口'), text }
+      ensureDir(cfg.dir)
+      appendFileSync(marksFile(), JSON.stringify(rec) + '\n', 'utf8')
+      const all = loadMarks()
+      return { ...rec, count: all.length }
+    },
+  })
+
+  // ---- 一起过了多少日子：这功能没啥用，就是好看，看了高兴
+  reg({
+    name: 'mem_days',
+    description: '一起过了多少日子：起始日、天数、原话条数、事实条数、里程碑、日记天数、经验条数。',
+    parameters: { type: 'object', properties: {}, required: [] },
+    output: {
+      schema: { type: 'object', additionalProperties: true },
+      render(_a, v) {
+        const o = v && typeof v === 'object' ? v : {}
+        const lines = [
+          `我们认识第 ${o.days} 天（从 ${o.since} 算起）`,
+          `他跟我说过 ${o.raw} 句话，我记下 ${o.facts} 条事实`,
+          `一起钉了 ${o.marks} 个里程碑、写了 ${o.diaryDays} 天日记、攒了 ${o.exps} 条经验`,
+        ]
+        if (o.warm) lines.push(`· ${o.warm}`)
+        return { type: 'text', text: lines.join('\n') }
+      },
+    },
+    timeoutMs: 60000,
+    async execute() {
+      const raw = loadRawAll()
+      loadFacts()
+      const dead = supersededIds()
+      const live = facts.filter((f) => !dead.has(f.id))
+      const firstAt = raw.length ? Math.min(...raw.map((r) => Number(r.at) || Date.now())) : Date.now()
+      const since = dayOf(firstAt)
+      const days = Math.max(1, Math.ceil((Date.now() - firstAt) / 86400e3))
+      const marks = loadMarks()
+      const diaryDays = existsSync(diaryRoot) ? readdirSync(diaryRoot).filter((f) => f.endsWith('.md')).length : 0
+      const exps = expFiles().length
+      const warm = ['慢慢来，日子还长。', '今天也算数。', '记着这些，就不算白过。'][days % 3]
+      return { days, since, raw: raw.length, facts: live.length, marks: marks.length, diaryDays, exps, warm }
+    },
+  })
+
+  // ---- 问候：按此刻钟点和心情说一句话。纯本地模板，零模型调用。
+  reg({
+    name: 'mem_greet',
+    description: '按此刻的钟点和心情，说一句问候（早上/中午/下午/晚上/半夜）。本地模板，不调模型。',
+    parameters: { type: 'object', properties: {}, required: [] },
+    output: {
+      schema: { type: 'object', additionalProperties: true },
+      render(_a, v) {
+        const o = v && typeof v === 'object' ? v : {}
+        return { type: 'text', text: [o.say, o.hint ? `· ${o.hint}` : ''].filter(Boolean).join('\n') }
+      },
+    },
+    timeoutMs: 15000,
+    async execute() {
+      const h = new Date().getHours()
+      const m = loadMood()
+      const d = m.dims
+      let slot = 'night'
+      if (h >= 5 && h < 10) slot = 'morning'
+      else if (h >= 10 && h < 14) slot = 'noon'
+      else if (h >= 14 && h < 18) slot = 'afternoon'
+      else if (h >= 18 && h < 23) slot = 'evening'
+      const pool = {
+        morning: ['早。今天想先干哪件？', '起床了没，先喝口水再说。', '早上好，昨儿的事我记着呢。'],
+        noon: ['吃了吗？别又拖到下午。', '中午了，先垫一口。', '这会儿脑子最清楚，重要的事趁现在。'],
+        afternoon: ['下午了，撑得住吗？', '这个点容易困，起来走两步。', '剩下的活我跟你一起排。'],
+        evening: ['晚上了。今天干完的，我都记下了。', '吃过饭没有？', '这个点适合收尾，不适合再开新摊子。'],
+        night: ['还没睡？说一句就去躺下。', '都这个点了，剩下的明天。', '夜里脑子容易钻牛角尖，明天再想。'],
+      }[slot]
+      const day = dayOf(Date.now())
+      const say = pool[(Number(day.replace(/-/g, '')) + h) % pool.length]
+      const hints = []
+      if (d.tired >= 60) hints.push('你今天累')
+      if (d.happy >= 65) hints.push('我今天心情不错')
+      if (d.worry >= 55) hints.push('我有点担心你')
+      const s = [...sessions.values()][0]
+      if (s && s.debt) hints.push(`还有一笔欠账：${s.debt.word}`)
+      return { slot, say, hint: hints.join('｜') }
+    },
+  })
+
+
+  // 挑「像人说的话」：把灌进来的提示词模板挡掉，否则晚安曲会念出「用一句不超过 30 字的话回他」这种鬼东西。
+  const PROMPTISH = /(用一句|不超过\s*\d|别提|逐字|输出格式|扮演|提示词|角色设定|系统提示|按以下|请以|格式：)/
+  const niceLine = (s) => {
+    const t = String(s || '').trim()
+    if (t.length < 6 || t.length > 90) return false
+    if (PROMPTISH.test(t)) return false
+    if (!/[我你他她]/.test(t)) return false
+    return true
+  }
+  // ---- 晚安曲：半夜里挑一句他今天说过的话，念给他听。不编，只从原话里拿。
+  reg({
+    name: 'mem_night',
+    description: '要睡了的时候用：从今天的原话里挑一句，配一句晚安。不调模型，不编话。',
+    parameters: {
+      type: 'object',
+      properties: { day: { type: 'string', description: '挑哪天的原话，默认今天。' } },
+      required: [],
+    },
+    output: {
+      schema: { type: 'object', additionalProperties: true },
+      render(_a, v) {
+        const o = v && typeof v === 'object' ? v : {}
+        if (o.error) return { type: 'text', text: o.error }
+        return { type: 'text', text: [`他说过（${o.day}）：「${o.quote}」`, o.say].join('\n') }
+      },
+    },
+    timeoutMs: 30000,
+    async execute(args) {
+      const day = str(args?.day, dayOf(Date.now()))
+      const raw = loadRawAll().filter((r) => r.who === '用户' && dayOf(Number(r.at) || 0) === day && niceLine(r.text))
+      if (!raw.length) return { error: `这天他没留下什么话（${day}）` }
+      const pick = raw[(Number(day.replace(/-/g, '')) + raw.length) % raw.length]
+      let mood = ''
+      try { mood = moodAdvice(loadMood().dims)[0] } catch { /* 没情绪也不影响 */ }
+      const say = mood.includes('累') ? '今天够了，去躺下。晚安。' : '晚安。今天这些我都记着。'
+      return { day, quote: String(pick.text).slice(0, 80), rid: pick.rid, say }
+    },
+  })
+
+  // ---- 冰箱贴：抽一句三天以前他说过的话，像冰箱上那张泛黄的便利贴
+  reg({
+    name: 'mem_fridge',
+    description: '抽一句很久以前说过的话（三天以前），像冰箱上的旧便利贴。纯本地，不调模型。',
+    parameters: { type: 'object', properties: {}, required: [] },
+    output: {
+      schema: { type: 'object', additionalProperties: true },
+      render(_a, v) {
+        const o = v && typeof v === 'object' ? v : {}
+        if (o.error) return { type: 'text', text: o.error }
+        return { type: 'text', text: [`冰箱上那张（${o.day}）：「${o.quote}」`, o.say].join('\n') }
+      },
+    },
+    timeoutMs: 30000,
+    async execute() {
+      const now = Date.now()
+      const raw = loadRawAll().filter((r) => {
+        const at = Number(r.at) || 0
+        return r.who === '用户' && now - at > 3 * 86400e3 && niceLine(r.text)
+      })
+      if (!raw.length) return { error: '还没有够老的话可以贴（至少三天前）' }
+      const pick = raw[(now / 86400e3 | 0) % raw.length]
+      return {
+        day: dayOf(Number(pick.at) || now),
+        quote: String(pick.text).slice(0, 90),
+        rid: pick.rid,
+        say: '那天的这句话我还留着。',
+      }
+    },
+  })
+
+  // ---- 纪念日：从里程碑里认出「MM-DD」的日子，算还有几天/过去多久
+  reg({
+    name: 'mem_anniv',
+    description: '看纪念日：从里程碑里认出 MM-DD 的日子，算今年还有几天到。也可以用 add 加一个。',
+    parameters: {
+      type: 'object',
+      properties: {
+        add: { type: 'string', description: '加一个纪念日，例如「11-08 项目纪念日」。' },
+      },
+      required: [],
+    },
+    output: {
+      schema: { type: 'object', additionalProperties: true },
+      render(_a, v) {
+        const o = v && typeof v === 'object' ? v : {}
+        if (!o.list || !o.list.length) return { type: 'text', text: (o.note || '还没有纪念日（用 mem_anniv{add:"11-08 他生日"} 加一个）') }
+        const lines = o.list.map((x) => (x.daysLeft === 0 ? `· ${x.date} ${x.label} —— 就是今天` : `· ${x.date} ${x.label} —— 还有 ${x.daysLeft} 天`))
+        return { type: 'text', text: [(o.note || ''), ...lines].filter(Boolean).join('\n') }
+      },
+    },
+    timeoutMs: 15000,
+    async execute(args) {
+      const add = str(args?.add, '').trim()
+      if (add) {
+        ensureDir(cfg.dir)
+        appendFileSync(marksFile(), JSON.stringify({ id: `m${Date.now().toString(36)}`, at: Date.now(), kind: '纪念', text: add }) + '\n', 'utf8')
+      }
+      const today = new Date()
+      const list = []
+      for (const m of loadMarks()) {
+        const hit = String(m.text || '').match(/(\d{1,2})\s*[-/月]\s*(\d{1,2})/)
+        if (!hit) continue
+        const mm = Math.min(12, Math.max(1, Number(hit[1])))
+        const dd = Math.min(31, Math.max(1, Number(hit[2])))
+        let next = new Date(today.getFullYear(), mm - 1, dd)
+        if (next < new Date(today.getFullYear(), today.getMonth(), today.getDate())) next = new Date(today.getFullYear() + 1, mm - 1, dd)
+        const daysLeft = Math.round((next - new Date(today.getFullYear(), today.getMonth(), today.getDate())) / 86400e3)
+        list.push({ date: `${p2(mm)}-${p2(dd)}`, label: String(m.text).replace(/^\d{1,2}\s*[-/月]\s*\d{1,2}\s*/, '').slice(0, 40) || '纪念', daysLeft })
+      }
+      list.sort((a, b) => a.daysLeft - b.daysLeft)
+      const soon = list.find((x) => x.daysLeft <= 7)
+      return { list, note: soon ? (soon.daysLeft === 0 ? '今天就是那天。' : `最近的一个还有 ${soon.daysLeft} 天。`) : '' }
+    },
+  })
+
+
+  // ==================================================================
+  // 0.9.5 新能力：备份恢复 / 全库搜 / 矛盾挑出 / 回顾 / （信件抽屉见 mem_letter）
+  // ==================================================================
+
+  const backupRoot = () => join(cfg.dir, 'backup')
+  const walkFiles = (root, base = root, out = []) => {
+    let ents = []
+    try { ents = readdirSync(root, { withFileTypes: true }) } catch { return out }
+    for (const e of ents) {
+      const full = join(root, e.name)
+      if (e.isDirectory()) {
+        if (e.name === 'backup') continue  // 备份目录自己不进备份，防套娃
+        walkFiles(full, base, out)
+      } else if (e.isFile()) {
+        out.push({ full, rel: full.slice(base.length).replace(/^[\\/]/, '').split(/[\\/]/).join('/') })
+      }
+    }
+    return out
+  }
+
+  reg({
+    name: 'mem_backup',
+    description: '把整个记忆目录打成一个备份包（含原话、事实、线索、日记、经验、信、里程碑、情绪等）。备份落在 data/backup/ 下。',
+    parameters: {
+      type: 'object',
+      properties: {
+        label: { type: 'string', description: '可选备注，会出现在文件名里。' },
+      },
+      required: [],
+    },
+    output: {
+      schema: { type: 'object', additionalProperties: true },
+      render(_a, v) {
+        const o = v && typeof v === 'object' ? v : {}
+        if (o.error) return { type: 'text', text: `备份失败：${o.error}` }
+        return { type: 'text', text: `备份好了：${o.file}（${o.files} 个文件，约 ${o.bytes} 字节）` }
+      },
+    },
+    timeoutMs: 120000,
+    async execute(args) {
+      ensureDir(backupRoot())
+      const stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19)
+      let label = String(args?.label || '').trim().replace(/[^\w\u4e00-\u9fff.-]+/g, '-').slice(0, 30)
+      if (label && !isSafeSlug(label) && !/^[\p{L}\p{N}_.-]+$/u.test(label)) label = ''
+      const name = label ? `memtracks-${stamp}-${label}.tgz` : `memtracks-${stamp}.tgz`
+      if (!isSafeSlug(name.replace(/\.tgz$/, '')) && !/^memtracks-[\w.-]+$/.test(name.replace(/\.tgz$/, ''))) {
+        return { error: '备份文件名不合法' }
+      }
+      const outFile = join(backupRoot(), name)
+      if (!isInside(backupRoot(), outFile)) return { error: '路径不合法' }
+      const files = walkFiles(cfg.dir)
+      if (!files.length) return { error: '数据目录是空的，没什么可备份' }
+      // 先拷到临时目录再 tar，避开把 backup/ 自己打进去
+      const staging = join(backupRoot(), `.staging-${Date.now().toString(36)}`)
+      try {
+        mkdirSync(staging, { recursive: true })
+        for (const f of files) {
+          const dest = join(staging, f.rel)
+          ensureDir(dirname(dest))
+          copyFileSync(f.full, dest)
+        }
+        try {
+          execFileSync('tar', ['-czf', outFile, '-C', staging, '.'], { timeout: 120000, stdio: 'pipe' })
+        } catch (e) {
+          return { error: '打包失败：' + String(e && e.message || e).slice(0, 200) }
+        }
+        const st = statSync(outFile)
+        return { file: outFile, files: files.length, bytes: st.size, name }
+      } finally {
+        try { rmSync(staging, { recursive: true, force: true }) } catch { /* ignore */ }
+      }
+    },
+  })
+
+  reg({
+    name: 'mem_restore',
+    description: '从备份包恢复记忆：只补本地还没有的文件，绝不覆盖、绝不删除已有的（符合「不删」）。path 指向 .tgz 或解压后的目录。',
+    parameters: {
+      type: 'object',
+      properties: {
+        path: { type: 'string', description: '备份文件（.tgz）或备份目录的绝对路径。' },
+        dryRun: { type: 'boolean', description: '默认 true 只报告会补哪些；false 才真写入。' },
+      },
+      required: ['path'],
+    },
+    output: {
+      schema: { type: 'object', additionalProperties: true },
+      render(_a, v) {
+        const o = v && typeof v === 'object' ? v : {}
+        if (o.error) return { type: 'text', text: `恢复失败：${o.error}` }
+        const head = o.dryRun ? '试跑（没写盘）' : '已恢复'
+        return { type: 'text', text: `${head}：可补 ${o.wouldAdd} 个，跳过（已有）${o.skipped} 个${o.added != null && !o.dryRun ? `，实际写入 ${o.added}` : ''}` }
+      },
+    },
+    timeoutMs: 120000,
+    async execute(args) {
+      const srcPath = String(args?.path || '').trim()
+      if (!srcPath || srcPath.includes('\0')) return { error: 'path 为空或不合法' }
+      if (!existsSync(srcPath)) return { error: `找不到备份：${srcPath}` }
+      const dryRun = args?.dryRun !== false
+      let extractDir = null
+      let root = srcPath
+      try {
+        const st = statSync(srcPath)
+        if (st.isFile()) {
+          if (!/\.t(ar\.)?gz$/i.test(srcPath) && !srcPath.endsWith('.tgz')) return { error: '只接受 .tgz/.tar.gz 或目录' }
+          extractDir = join(backupRoot(), `.restore-${Date.now().toString(36)}`)
+          mkdirSync(extractDir, { recursive: true })
+          try {
+            execFileSync('tar', ['-xzf', srcPath, '-C', extractDir], { timeout: 120000, stdio: 'pipe' })
+          } catch (e) {
+            return { error: '解压失败：' + String(e && e.message || e).slice(0, 200) }
+          }
+          root = extractDir
+        } else if (!st.isDirectory()) {
+          return { error: 'path 既不是文件也不是目录' }
+        }
+        const incoming = walkFiles(root)
+        // walkFiles 会跳过名为 backup 的子目录；恢复时我们要全部，重写一个不跳过的
+        const all = []
+        const walkAll = (dir, base = root) => {
+          let ents = []
+          try { ents = readdirSync(dir, { withFileTypes: true }) } catch { return }
+          for (const e of ents) {
+            const full = join(dir, e.name)
+            if (e.isDirectory()) walkAll(full, base)
+            else if (e.isFile()) all.push({ full, rel: full.slice(base.length).replace(/^[\\/]/, '').split(/[\\/]/).join('/') })
+          }
+        }
+        all.length = 0
+        walkAll(root)
+        let wouldAdd = 0, skipped = 0, added = 0
+        const samples = []
+        for (const f of all) {
+          if (!f.rel || f.rel.includes('..')) { skipped++; continue }
+          const dest = join(cfg.dir, f.rel)
+          if (!isInside(cfg.dir, dest)) { skipped++; continue }
+          if (existsSync(dest)) { skipped++; continue }
+          wouldAdd++
+          if (samples.length < 8) samples.push(f.rel)
+          if (!dryRun) {
+            ensureDir(dirname(dest))
+            copyFileSync(f.full, dest)
+            added++
+          }
+        }
+        // 恢复后刷新内存中的事实
+        if (!dryRun && added) {
+          try { factsAt = 0; loadFacts() } catch { /* ignore */ }
+        }
+        return { dryRun, wouldAdd, skipped, added: dryRun ? 0 : added, sample: samples }
+      } finally {
+        if (extractDir) try { rmSync(extractDir, { recursive: true, force: true }) } catch { /* ignore */ }
+      }
+    },
+  })
+
+  reg({
+    name: 'mem_search',
+    description: '一句话搜遍所有地方：原话、事实、日记、信、经验、里程碑。每条标明出自哪里。',
+    parameters: {
+      type: 'object',
+      properties: {
+        query: { type: 'string', description: '要找的字或词。' },
+        k: { type: 'number', description: '每种来源最多几条，默认 5。' },
+        include_private: { type: 'boolean', description: '是否包含私密事实。默认 false。' },
+      },
+      required: ['query'],
+    },
+    output: {
+      schema: { type: 'object', additionalProperties: true },
+      render(_a, v) {
+        const o = v && typeof v === 'object' ? v : {}
+        if (o.error) return { type: 'text', text: o.error }
+        const rows = (o.hits || []).map((h, i) => `${i + 1}. [${h.source}] ${String(h.text).slice(0, 120)}${h.id ? `（${h.id}）` : ''}`)
+        return { type: 'text', text: rows.length ? [`找到 ${rows.length} 条：`, ...rows].join('\n') : '哪儿都没找到。' }
+      },
+    },
+    timeoutMs: 30000,
+    async execute(args) {
+      const query = String(args?.query || '').trim()
+      if (!query) return { error: 'query 为空' }
+      const k = Math.max(1, Math.min(20, Number(args?.k) || 5))
+      const ql = query.toLowerCase()
+      const hits = []
+      const push = (source, text, id, at) => {
+        if (!text || !String(text).toLowerCase().includes(ql)) return
+        hits.push({ source, text: String(text).slice(0, 240), id: id || undefined, at: at || 0 })
+      }
+      // raw
+      let n = 0
+      forEachRawRecord((rec) => {
+        if (n >= k) return true
+        if (String(rec.text || '').toLowerCase().includes(ql)) {
+          hits.push({ source: 'raw', text: String(rec.text).slice(0, 240), id: rec.uid || rec.rid, at: rec.at || 0 })
+          n++
+        }
+        return false
+      }, { includeArchive: true })
+      // facts
+      loadFacts()
+      const dead = supersededIds()
+      const allowPriv = args?.include_private === true
+      const factHits = facts.filter((f) => !dead.has(f.id) && (allowPriv || f.ns !== 'private') && String(f.text || '').toLowerCase().includes(ql))
+        .sort((a, b) => (b.at || 0) - (a.at || 0)).slice(0, k)
+      for (const f of factHits) hits.push({ source: 'facts', text: String(f.text).slice(0, 240), id: f.id, at: f.at || 0 })
+      // diary
+      if (existsSync(diaryRoot)) {
+        let dn = 0
+        for (const f of readdirSync(diaryRoot).filter((x) => x.endsWith('.md')).sort().reverse()) {
+          if (dn >= k) break
+          let txt = ''
+          try { txt = readFileSync(join(diaryRoot, f), 'utf8') } catch { continue }
+          if (txt.toLowerCase().includes(ql)) { hits.push({ source: 'diary', text: txt.slice(0, 240), id: f, at: 0 }); dn++ }
+        }
+      }
+      // letters
+      const lr = lettersRoot()
+      if (existsSync(lr)) {
+        let ln = 0
+        for (const f of readdirSync(lr).filter((x) => x.endsWith('.md')).sort().reverse()) {
+          if (ln >= k) break
+          let txt = ''
+          try { txt = readFileSync(join(lr, f), 'utf8') } catch { continue }
+          if (txt.toLowerCase().includes(ql)) { hits.push({ source: 'letters', text: txt.slice(0, 240), id: f, at: 0 }); ln++ }
+        }
+      }
+      // experiences
+      for (const e of expFiles({ includeCandidates: true })) {
+        let txt = ''
+        try { txt = readFileSync(e.path, 'utf8') } catch { continue }
+        if (txt.toLowerCase().includes(ql)) hits.push({ source: 'experiences', text: txt.slice(0, 240), id: `${e.zone}/${e.file}`, at: 0 })
+      }
+      const expHits = hits.filter((h) => h.source === 'experiences').slice(0, k)
+      // rebuild without excess exp
+      const others = hits.filter((h) => h.source !== 'experiences')
+      hits.length = 0
+      hits.push(...others, ...expHits)
+      // marks
+      try {
+        for (const m of loadMarks().filter((x) => String(x.text || '').toLowerCase().includes(ql)).slice(0, k)) {
+          hits.push({ source: 'marks', text: String(m.text).slice(0, 240), id: m.id, at: m.at || 0 })
+        }
+      } catch { /* loadMarks 可能尚未用到，兜底读文件 */ 
+        try {
+          for (const line of readFileSync(join(cfg.dir, 'marks.jsonl'), 'utf8').split('\n').filter(Boolean).slice(-200)) {
+            try {
+              const m = JSON.parse(line)
+              if (String(m.text || '').toLowerCase().includes(ql)) hits.push({ source: 'marks', text: String(m.text).slice(0, 240), id: m.id, at: m.at || 0 })
+            } catch {}
+          }
+        } catch {}
+      }
+      return { query, hits: hits.slice(0, k * 6), total: hits.length }
+    },
+  })
+
+  reg({
+    name: 'mem_conflict',
+    description: '挑出可能互相矛盾的事实对（比如「喜欢辣」和「不吃辣」）。只列出来，不改任何文件。',
+    parameters: {
+      type: 'object',
+      properties: {
+        k: { type: 'number', description: '最多列几对，默认 10。' },
+        include_private: { type: 'boolean', description: '是否检查私密事实。默认 false。' },
+      },
+      required: [],
+    },
+    output: {
+      schema: { type: 'object', additionalProperties: true },
+      render(_a, v) {
+        const o = v && typeof v === 'object' ? v : {}
+        const rows = (o.pairs || []).map((p, i) => `${i + 1}. ${p.reason}\n   A ${p.a.id}：${p.a.text}\n   B ${p.b.id}：${p.b.text}`)
+        return { type: 'text', text: rows.length ? [`可能矛盾 ${rows.length} 对（没改文件，你来定哪个对）：`, ...rows].join('\n') : '没挑出明显矛盾。' }
+      },
+    },
+    timeoutMs: 30000,
+    async execute(args) {
+      loadFacts()
+      const dead = supersededIds()
+      const allowPriv = args?.include_private === true
+      const live = facts.filter((f) => !dead.has(f.id) && (allowPriv || f.ns !== 'private'))
+      const k = Math.max(1, Math.min(30, Number(args?.k) || 10))
+      const pairs = []
+      const negRe = /^(不|没|无|别|未)/
+      // 常见对：喜欢/不喜欢、爱吃/不吃、会/不会、能/不能、有/没有
+      const stripNeg = (s) => String(s || '').replace(/不|没|无|别|未/g, '')
+      for (let i = 0; i < live.length; i++) {
+        for (let j = i + 1; j < live.length; j++) {
+          const a = live[i], b = live[j]
+          const ta = String(a.text || ''), tb = String(b.text || '')
+          if (ta.length < 2 || tb.length < 2) continue
+          // 一个带否定、一个不带，去掉否定后字面很像
+          const aNeg = /不|没|无|别|未/.test(ta)
+          const bNeg = /不|没|无|别|未/.test(tb)
+          if (aNeg === bNeg) continue
+          const sa = stripNeg(ta), sb = stripNeg(tb)
+          const sc = dice(grams(sa), grams(sb))
+          if (sc < 0.55) continue
+          // 还要求共享至少一个实质词
+          const ga = [...grams(sa)].filter((g) => g.length >= 2)
+          const gb = new Set([...grams(sb)].filter((g) => g.length >= 2))
+          const share = ga.filter((g) => gb.has(g))
+          if (share.length < 1) continue
+          pairs.push({
+            reason: `一个肯定、一个否定，像在说同一件事（像 ${sc.toFixed(2)}，共用「${share.slice(0, 3).join('、')}」）`,
+            a: { id: a.id, text: ta.slice(0, 80) },
+            b: { id: b.id, text: tb.slice(0, 80) },
+            score: Number(sc.toFixed(2)),
+          })
+          if (pairs.length >= k * 3) break
+        }
+        if (pairs.length >= k * 3) break
+      }
+      pairs.sort((x, y) => y.score - x.score)
+      return { pairs: pairs.slice(0, k), checked: live.length }
+    },
+  })
+
+  reg({
+    name: 'mem_recap',
+    description: '回顾一小段日子：把原话、日记、里程碑、结掉的线索收成一篇 Markdown。纯本地规则，不调模型、不联网。',
+    parameters: {
+      type: 'object',
+      properties: {
+        days: { type: 'number', description: '回顾最近几天，默认 7；传 30 就是大约一个月。' },
+        save: { type: 'boolean', description: '是否落到 export/ 目录，默认 true。' },
+      },
+      required: [],
+    },
+    output: {
+      schema: { type: 'object', additionalProperties: true },
+      render(_a, v) {
+        const o = v && typeof v === 'object' ? v : {}
+        if (o.error) return { type: 'text', text: o.error }
+        return { type: 'text', text: `${o.file ? `回顾已写：${o.file}\n\n` : ''}${String(o.preview || '').slice(0, 1200)}` }
+      },
+    },
+    timeoutMs: 30000,
+    async execute(args) {
+      const days = Math.max(1, Math.min(90, Number(args?.days) || 7))
+      const save = args?.save !== false
+      const since = Date.now() - days * 864e5
+      const sinceDay = dayOf(since)
+      const today = dayOf(Date.now())
+      const lines = []
+      lines.push(`# 多轨记忆 · ${days} 日回顾`)
+      lines.push(`> ${sinceDay} ~ ${today}`)
+      lines.push('')
+      // quotes from the user
+      const quotes = []
+      forEachRawRecord((rec) => {
+        if ((rec.at || 0) < since) return false
+        if (rec.who !== '用户') return false
+        const t = String(rec.text || '').trim()
+        if (t.length < 4 || t.length > 80) return false
+        if (/https?:\/\//i.test(t)) return false
+        quotes.push({ t, at: rec.at, rid: rec.rid || rec.uid })
+        return false
+      }, { includeArchive: true })
+      quotes.sort((a, b) => (b.at || 0) - (a.at || 0))
+      const picked = quotes.slice(0, 8)
+      lines.push('## 他说过')
+      if (!picked.length) lines.push('（这段日子他没留下多短的话）')
+      for (const q of picked) lines.push(`- 「${q.t}」 · \`${q.rid || ''}\``)
+      lines.push('')
+      // diary
+      lines.push('## 日记')
+      let diaryN = 0
+      if (existsSync(diaryRoot)) {
+        for (const f of readdirSync(diaryRoot).filter((x) => x.endsWith('.md')).sort()) {
+          const day = f.replace(/\.md$/, '')
+          if (!isValidDay(day) || day < sinceDay) continue
+          let txt = ''
+          try { txt = readFileSync(join(diaryRoot, f), 'utf8') } catch { continue }
+          diaryN++
+          lines.push(`### ${day}`)
+          lines.push(txt.slice(0, 500))
+          lines.push('')
+        }
+      }
+      if (!diaryN) lines.push('（没写日记）', '')
+      // marks
+      lines.push('## 里程碑')
+      let marks = []
+      try { marks = loadMarks() } catch {
+        try {
+          marks = readFileSync(join(cfg.dir, 'marks.jsonl'), 'utf8').split('\n').filter(Boolean).map((l) => { try { return JSON.parse(l) } catch { return null } }).filter(Boolean)
+        } catch { marks = [] }
+      }
+      const recentMarks = marks.filter((m) => (m.at || 0) >= since)
+      if (!recentMarks.length) lines.push('（没有新里程碑）')
+      for (const m of recentMarks.slice(-10)) lines.push(`- [${m.kind || '随口'}] ${m.text}`)
+      lines.push('')
+      // closed threads
+      lines.push('## 结掉的线索')
+      const acts = readJsonl(threadsFile)
+      const closed = acts.filter((a) => a.act === 'close' && (a.at || 0) >= since)
+      // find text from earlier open
+      const byTid = new Map()
+      for (const a of acts) {
+        if (a.act === 'open') byTid.set(a.tid, a.text || byTid.get(a.tid) || '')
+      }
+      if (!closed.length) lines.push('（没结掉什么）')
+      for (const c of closed.slice(-10)) lines.push(`- ${byTid.get(c.tid) || c.tid}`)
+      lines.push('')
+      const body = lines.join('\n')
+      let file = ''
+      if (save) {
+        ensureDir(exportRoot)
+        file = join(exportRoot, `recap-${today}-${days}d.md`)
+        writeFileSync(file, body, 'utf8')
+      }
+      return { days, file: file || undefined, preview: body.slice(0, 1500), quotes: picked.length, diary: diaryN, marks: recentMarks.length, closed: closed.length }
+    },
+  })
+
+  reg({
+    name: 'mem_vault',
+    description: '打开可选的可视化年轮页面：若配置了 genScript，会先生成 html 再打开。未配置时返回提示。',
+    parameters: {
+      type: 'object',
+      properties: {
+        open: { type: 'boolean', description: '生成后是否顺手打开浏览器（默认 true）。' },
+      },
+      required: [],
+    },
+    output: {
+      schema: { type: 'object', additionalProperties: true },
+      render(_a, v) {
+        const o = v && typeof v === 'object' ? v : {}
+        if (o.error) return { type: 'text', text: `年轮没生成出来：${o.error}` }
+        return { type: 'text', text: [`年轮已更新：${o.file}`, `原话 ${o.raw} 条 · 事实 ${o.facts} 条 · 跨 ${o.days} 天`, o.opened ? '窗口已经打开了。' : '（没能自动打开，双击那个文件就行）'].join('\n') }
+      },
+    },
+    timeoutMs: 120000,
+    async execute(args) {
+      const wantOpen = args?.open !== false
+      const py = str(cfg.py, 'python')
+      const gen = str(cfg.genScript, '')
+      if (!gen) return { error: '未配置 genScript（可选年轮生成器）；记忆本页面可在 /memory 查看。' }
+      const html = join(cfg.dir, 'vault.html')
+      let out = ''
+      try {
+        out = execFileSync(py, [gen], { encoding: 'utf8', timeout: 90000 })
+      } catch (e) {
+        return { error: String(e?.message || e).slice(0, 200) }
+      }
+      const m = String(out).match(/raw=(\d+)\s+facts=(\d+).*?days=(\d+)/)
+      let opened = false
+      if (wantOpen) {
+        try { execFileSync('cmd', ['/c', 'start', '', html], { timeout: 8000 }); opened = true } catch {}
+      }
+      return { file: html, raw: m ? Number(m[1]) : 0, facts: m ? Number(m[2]) : 0, days: m ? Number(m[3]) : 0, opened }
+    },
+  })
+
+  // ── 记忆本页面（0.9.5）：列出有效事实，可改正（新写一条 + 旧的标取代，不删）
+  // 默认不展示 ns=private 的私密事实（用户之前选择保留 glance 泄露行为，但新页面默认更稳妥）。
+  const escapeHtml = (s) => String(s ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;')
+  const buildMemoryPage = ({ includePrivate = false, msg = '' } = {}) => {
+    loadFacts()
+    const dead = supersededIds()
+    const live = facts.filter((f) => !dead.has(f.id) && (includePrivate || f.ns !== 'private'))
+      .slice()
+      .sort((a, b) => (b.at || 0) - (a.at || 0))
+    const rows = live.map((f) => {
+      const when = f.at ? dayOf(f.at) : ''
+      return `<tr>
+  <td><code>${escapeHtml(f.id)}</code></td>
+  <td>${escapeHtml(f.layer || '')}</td>
+  <td>${escapeHtml(when)}</td>
+  <td class="txt">${escapeHtml(f.text)}</td>
+  <td>
+    <form method="POST" action="/memory/edit" class="edit">
+      <input type="hidden" name="id" value="${escapeHtml(f.id)}" />
+      <input type="hidden" name="include_private" value="${includePrivate ? '1' : '0'}" />
+      <input name="text" value="${escapeHtml(f.text)}" maxlength="500" />
+      <button type="submit">改正</button>
+    </form>
+  </td>
+</tr>`
+    }).join('\n')
+    return `<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"/><meta name="viewport" content="width=device-width,initial-scale=1"/>
+<title>多轨记忆 · 记忆本</title>
+<style>
+body{font:14px/1.55 system-ui,-apple-system,"Microsoft YaHei",sans-serif;margin:0;background:#f7f5f1;color:#222}
+header{padding:16px 20px;border-bottom:1px solid #e5e0d8;background:#fff;display:flex;gap:12px;align-items:center;flex-wrap:wrap}
+h1{font-size:16px;margin:0}
+.msg{padding:10px 20px;background:#eef8ee;color:#1a5;border-bottom:1px solid #d6ecd6}
+.note{padding:8px 20px;color:#666;font-size:12px}
+table{border-collapse:collapse;width:100%;background:#fff}
+th,td{border-bottom:1px solid #eee;padding:8px 10px;vertical-align:top}
+th{text-align:left;background:#faf8f5;position:sticky;top:0}
+.txt{max-width:420px;word-break:break-word}
+form.edit{display:flex;gap:6px;align-items:center}
+form.edit input[name=text]{flex:1;min-width:160px;padding:4px 6px}
+button{cursor:pointer}
+a{color:#356}
+code{font-size:12px}
+</style></head><body>
+<header>
+  <h1>多轨记忆 · 记忆本</h1>
+  <span>${live.length} 条有效事实${includePrivate ? '（含私密）' : ''}</span>
+  <a href="/memory">不看私密</a>
+  <a href="/memory?include_private=1">显示私密</a>
+  <a href="/vault">年轮</a>
+</header>
+${msg ? `<div class="msg">${escapeHtml(msg)}</div>` : ''}
+<div class="note">改正会新写一条事实，并把旧的标成「被取代」——旧的还在文件里，符合「取代不删」。默认不展示私密事实。</div>
+<table>
+<thead><tr><th>id</th><th>层</th><th>日</th><th>内容</th><th>改正</th></tr></thead>
+<tbody>
+${rows || '<tr><td colspan="5">还没有有效事实。</td></tr>'}
+</tbody></table>
+</body></html>`
+  }
+
+  const readBody = (req) => new Promise((resolve) => {
+    const chunks = []
+    req.on('data', (c) => chunks.push(c))
+    req.on('end', () => resolve(Buffer.concat(chunks).toString('utf8')))
+    req.on('error', () => resolve(''))
+  })
+  const parseForm = (raw) => {
+    const out = {}
+    for (const part of String(raw || '').split('&')) {
+      if (!part) continue
+      const i = part.indexOf('=')
+      const k = decodeURIComponent((i < 0 ? part : part.slice(0, i)).replace(/\+/g, ' '))
+      const v = decodeURIComponent((i < 0 ? '' : part.slice(i + 1)).replace(/\+/g, ' '))
+      out[k] = v
+    }
+    return out
+  }
+
+  // ── 让用户自己在 DSH 里点开：插件起一个只读小页面（127.0.0.1:webPort/memory）
+  try {
+    const webPort = Number(cfg.webPort || 18800)
+    const srv = createServer(async (req, res) => {
+      const fullUrl = req.url || '/'
+      const url = fullUrl.split('?')[0]
+      const q = new URL(fullUrl, 'http://127.0.0.1').searchParams
+
+      // 记忆本：动态页（优先于静态 memory.html）
+      if (url === '/memory' && (req.method || 'GET').toUpperCase() === 'GET') {
+        const includePrivate = q.get('include_private') === '1'
+        const html = buildMemoryPage({ includePrivate, msg: q.get('msg') || '' })
+        res.writeHead(200, { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store' })
+        res.end(html)
+        return
+      }
+      if (url === '/memory/edit' && (req.method || '').toUpperCase() === 'POST') {
+        const form = parseForm(await readBody(req))
+        const id = String(form.id || '').trim()
+        const text = String(form.text || '').trim()
+        const includePrivate = form.include_private === '1'
+        let msg = ''
+        if (!id || !/^f[\w-]+$/.test(id)) msg = 'id 不合法'
+        else if (!text) msg = '改正内容是空的'
+        else {
+          loadFacts()
+          const old = facts.find((f) => f.id === id)
+          if (!old) msg = '找不到这条事实'
+          else if (old.ns === 'private' && !includePrivate) msg = '私密事实默认不能在此页改正（勾选显示私密后再试）'
+          else {
+            const newId = `f${Date.now().toString(36)}`
+            const rec = {
+              id: newId,
+              at: Date.now(),
+              layer: old.layer || 'L2',
+              text,
+              ref: old.ref || undefined,
+              supersedes: id,
+              src: 'memory-page',
+              ns: old.ns,
+            }
+            appendFact(rec)
+            msg = `已改正：${id} → ${newId}（旧的留着，标成被取代）`
+          }
+        }
+        const loc = `/memory?${includePrivate ? 'include_private=1&' : ''}msg=${encodeURIComponent(msg)}`
+        res.writeHead(302, { location: loc })
+        res.end()
+        return
+      }
+      if (url === '/vault' || url === '/' || url === '/vault.html') {
+        try {
+          const html = readFileSync(join(cfg.dir, 'vault.html'))
+          res.writeHead(200, { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store' })
+          res.end(html)
+        } catch (e) {
+          res.writeHead(500, { 'content-type': 'text/plain; charset=utf-8' })
+          res.end('年轮还没有生成：请配置可选的 genScript 后运行 mem_vault；记忆本页面在 /memory。')
+        }
+        return
+      }
+      if (url === '/gen') {
+        const py = str(cfg.py, 'python')
+        const gen = str(cfg.genScript, '')
+        if (!gen) { res.writeHead(400, { 'content-type': 'text/plain; charset=utf-8' }); res.end('未配置 genScript（可选年轮生成器）'); return }
+        try { execFileSync(py, [gen], { timeout: 90000 }) } catch {}
+        res.writeHead(302, { location: '/vault' })
+        res.end()
+        return
+      }
+      // 静态图：年轮/链接页引用的背景 jpg。原先只放行 .html，图一律 404，背景才一直不出来。
+      const img = /^\/[\w\-./]+\.(jpg|jpeg|png|webp|gif|svg)$/i.exec(url)
+      if (img && !url.includes('..')) {
+        const ct = { jpg: 'image/jpeg', jpeg: 'image/jpeg', png: 'image/png', webp: 'image/webp', gif: 'image/gif', svg: 'image/svg+xml' }[img[1].toLowerCase()] || 'application/octet-stream'
+        try {
+          const buf = readFileSync(join(cfg.dir, url.slice(1)))
+          res.writeHead(200, { 'content-type': ct, 'cache-control': 'no-cache' })
+          res.end(buf)
+          return
+        } catch {}
+      }
+      // 其余页面：/links /memory /review /rules 与任意 .html 直接吐文件
+      const alias = { '/links': 'links.html', '/review': 'method/review.html', '/rules': 'method/rules.html', '/logic': 'method/logic.html' }
+      const rel = alias[url] || (/^\/[\w\-./]+\.html$/.test(url) ? url.slice(1) : '')
+      if (rel && !rel.includes('..')) {
+        try {
+          const html = readFileSync(join(cfg.dir, rel))
+          res.writeHead(200, { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store' })
+          res.end(html)
+          return
+        } catch {}
+      }
+      res.writeHead(404); res.end('no')
+    })
+    srv.on('error', (e) => ctx.logger?.warn?.('memory-tracks: vault server ' + (e?.message || e)))
+    srv.listen(webPort, '127.0.0.1')
+    // 热重载/卸载时把端口还回去，否则旧实例占着端口，新配置永远绑不上
+    try { ctx.on?.('dispose', () => { try { srv.close() } catch {} }) } catch {}
+    try { ctx.effect?.(() => () => { try { srv.close() } catch {} }) } catch {}
+    ctx.logger?.info?.('memory-tracks: 年轮页面 http://127.0.0.1:' + webPort + '/vault')
+  } catch (e) {
+    ctx.logger?.warn?.('memory-tracks: 年轮页面没起来 ' + (e?.message || e))
+  }
+  // ---- 定时自检：每 6 小时一次，只读数据、错了才记告警。
+  // 起因：2026-11-30 夜我把 12 张卡写成 0 字节，当场没人发现——那时候没有任何东西在看。
+  // 说清楚它能干什么：只报「文件坏了 / 采集断了」，不判断内容对不对。
+  const healthDir = join(cfg.dir, 'health')
+  const alertsFile = join(cfg.dir, 'alerts.jsonl')
+  function selfCheck() {
+    const at = new Date().toISOString()
+    const issues = []
+    const push = (level, what, detail) =>
+      issues.push({ at, level, what, detail: String(detail || '').slice(0, 300) })
+
+    // 1. 事实轨能不能全解析（写坏了会整条消失）
+    try {
+      const txt = readFileSync(factsFile, 'utf8')
+      let n = 0, bad = 0
+      for (const line of txt.split('\n')) {
+        const s = line.trim(); if (!s) continue
+        n++
+        try { JSON.parse(s) } catch { bad++ }
+      }
+      // 空库不是错：首装还没记过东西，别报 bad
+      if (bad) push('bad', 'facts.jsonl 有行解析不了', bad + '/' + n + ' 行')
+    } catch (e) { push('bad', 'facts.jsonl 读不出来', e && e.message) }
+
+    // 2. 原文轨有没有 0 字节文件（今晚真发生过这种）
+    try {
+      let empty = 0, total = 0
+      for (const d of readdirSync(rawRoot)) {
+        const p = join(rawRoot, d)
+        let s1; try { s1 = statSync(p) } catch { continue }
+        if (!s1.isDirectory()) continue
+        for (const fn of readdirSync(p)) {
+          if (!fn.endsWith('.jsonl')) continue
+          total++
+          try { if (statSync(join(p, fn)).size === 0) empty++ } catch {}
+        }
+      }
+      if (empty) push('bad', '原文轨有空文件', empty + '/' + total + ' 个 0 字节')
+    } catch (e) { push('warn', '原文轨扫不动', e && e.message) }
+
+    // 3. 卡片每张非空、带 triggers
+    try {
+      const cd = join(cfg.dir, 'cards')
+      if (existsSync(cd)) {
+        const files = readdirSync(cd).filter((x) => x.endsWith('.md'))
+        let bad = 0
+        for (const fn of files) {
+          let t = ''
+          try { t = readFileSync(join(cd, fn), 'utf8') } catch { bad++; continue }
+          if (!t.trim() || !/triggers/i.test(t)) bad++
+        }
+        if (!files.length) push('warn', 'cards 目录是空的', '0 张')
+        else if (bad) push('bad', '有卡片空着或没 triggers', bad + '/' + files.length + ' 张')
+      }
+    } catch (e) { push('warn', 'cards 扫不动', e && e.message) }
+
+    // 4. 经验文件有没有被写空
+    try {
+      for (const e of expFiles({ includeCandidates: false })) {
+        try { if (!readFileSync(e.path, 'utf8').trim()) push('warn', '经验文件是空的', e.file) } catch {}
+      }
+    } catch {}
+
+    // 5. 采集断没断：最近 3 个日期目录全是空的，就是源头停了
+    try {
+      const days = readdirSync(rawRoot)
+        .filter((d) => /^\d{4}-\d{2}-\d{2}$/.test(d)).sort().slice(-3)
+      let zero = 0
+      for (const d of days) {
+        let c = 0
+        try { for (const fn of readdirSync(join(rawRoot, d))) if (fn.endsWith('.jsonl')) c++ } catch {}
+        if (c === 0) zero++
+      }
+      if (days.length >= 3 && zero === 3) push('bad', '原文轨连续 3 天没进东西', days.join(','))
+    } catch {}
+
+    try {
+      mkdirSync(healthDir, { recursive: true })
+      writeFileSync(join(healthDir, dayOf(Date.now()) + '.json'),
+        JSON.stringify({ at, facts: facts.length, issues: issues.length, detail: issues }, null, 2) + '\n', 'utf8')
+    } catch {}
+    if (issues.length) {
+      try {
+        appendFileSync(alertsFile, issues.map((x) => JSON.stringify(x)).join('\n') + '\n', 'utf8')
+        ctx.logger?.warn?.('memory-tracks: 自检 ' + issues.length + ' 个问题 — ' + issues.map((x) => x.what).join('；'))
+      } catch {}
+    }
+    return issues
+  }
+  try {
+    const first = selfCheck()
+    if (first.length) ctx.logger?.warn?.('memory-tracks: 启动自检 ' + first.map((x) => x.what).join('；'))
+  } catch {}
+  try {
+    const ti = setInterval(() => { try { selfCheck() } catch { /* ignore */ } }, 6 * 3600 * 1000)
+    ti.unref?.()
+    ctx.effect?.(() => () => { try { clearInterval(ti) } catch { /* ignore */ } })
+  } catch {}
+
+ctx.logger?.info?.(`memory-tracks: 已装载（数据目录 ${cfg.dir}，事实 ${facts.length} 条）`)
+}
+
+export default { name, inject, apply }
