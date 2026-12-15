@@ -24,7 +24,7 @@ There are 36 tools, including: `mem_note` (record), `mem_recall` (literal search
 
 - It never takes over the host compaction engine.
 - Local-first: by default it only reads and writes local files.
-- Optional semantic recall uses `@huggingface/transformers` with the local model `Xenova/bge-small-zh-v1.5` (MIT); the model is downloaded on first use and inference runs locally. If unavailable, recall falls back to literal matching.
+- Semantic recall uses `@huggingface/transformers` (a regular dependency) with the bundled model `Xenova/bge-small-zh-v1.5` (MIT); inference runs locally and nothing is downloaded. If the model is missing or unavailable, recall falls back to literal matching.
 - Optional auto-distillation is disabled by default; when enabled with your own API key it calls the configured model endpoint.
 - No built-in credentials; keys come from environment variables or a local file you control.
 
