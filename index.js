@@ -1629,6 +1629,7 @@ function cleanDebtText(raw) {
       properties: {
         text: { type: 'string', description: '用户刚说的那句原话，原样传，别改写。' },
         k: { type: 'number', description: '返回几条，默认 3，最多 6。' },
+        include_private: { type: 'boolean', description: '连私密事实（ns=private）一起看。默认不看。' },
       },
       required: ['text'],
     },
@@ -1703,7 +1704,7 @@ function cleanDebtText(raw) {
         }
       } catch { /* 卡片坏了不影响检索 */ }
       const rows = facts
-        .filter((f) => !dead.has(f.id))
+        .filter((f) => !dead.has(f.id) && (args?.include_private === true || f.ns !== 'private'))
         .map((f) => {
           const t = String(f.text || '')
           const gcs = new Set(keep(grams(t)))
