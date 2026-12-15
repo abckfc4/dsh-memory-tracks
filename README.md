@@ -113,3 +113,7 @@ node tests/selftest.mjs
 ## License
 
 MIT · Copyright (c) 2026 dsh-memory-tracks contributors
+
+## 姊妹项目
+
+[dsh-think-guard](https://github.com/abckfc4/dsh-think-guard) —— 思考去重守卫：模型推理陷入重复循环时掐断并重试。
