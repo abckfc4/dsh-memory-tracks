@@ -8,7 +8,13 @@ DSH 的上下文压缩会把一段对话折成摘要。折完之后，模型手�
 
 ## 安装
 
-把目录作为 bundle 安装：
+先克隆仓库：
+
+```bash
+git clone https://github.com/abckfc4/dsh-memory-tracks.git
+```
+
+再把目录作为 bundle 安装：
 
 ```bash
 dsh plugin install /path/to/dsh-memory-tracks
