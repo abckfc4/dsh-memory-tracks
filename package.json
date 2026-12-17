@@ -33,6 +33,14 @@
     "knowledge-base"
   ],
   "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/abckfc4/dsh-memory-tracks.git"
+  },
+  "bugs": {
+    "url": "https://github.com/abckfc4/dsh-memory-tracks/issues"
+  },
+  "homepage": "https://github.com/abckfc4/dsh-memory-tracks#readme",
   "engines": {
     "node": ">=22",
     "dsh": ">=0.2.1-rc.1"

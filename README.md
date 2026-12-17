@@ -14,10 +14,16 @@ DSH 的上下文压缩会把一段对话折成摘要。折完之后，模型手�
 git clone https://github.com/abckfc4/dsh-memory-tracks.git
 ```
 
-再把目录作为 bundle 安装：
+直接通过 GitHub 作为 bundle 安装：
 
 ```bash
-dsh plugin install /path/to/dsh-memory-tracks
+dsh plugin --profile desktop add github:abckfc4/dsh-memory-tracks
+```
+
+也可以克隆到本地后安装目录：
+
+```bash
+dsh plugin --profile desktop add /path/to/dsh-memory-tracks
 ```
 
 或在 DSH 的 `plugin_manager` 里用 `install_bundle` 指向这个目录。装完重启一次宿主。
@@ -122,4 +128,4 @@ MIT · Copyright (c) 2026 dsh-memory-tracks contributors
 
 ## 姊妹项目
 
-[dsh-think-guard](https://github.com/abckfc4/dsh-think-guard) —— 思考去重守卫：模型推理陷入重复循环时掐断并重试。
+[dsh-think-loop-guard](https://github.com/abckfc4/dsh-think-loop-guard) —— 思考去重守卫：模型推理陷入重复循环时掐断并重试。
