@@ -104,6 +104,12 @@ function resolveConfig(raw) {
     autoRecallLitWeight: Math.min(1, Math.max(0, Number(o.autoRecallLitWeight ?? 0.4))),
     autoRecallSemWeight: Math.min(1, Math.max(0, Number(o.autoRecallSemWeight ?? 0.6))),
     autoRecallModelCache: str(o.autoRecallModelCache, ''),
+    // ---- 反思（0.9.11）：本地规则报告 + 游标留档 + 空闲调度
+    reflectAuto: o.reflectAuto !== false,
+    reflectIdleMinutes: Math.max(0.001, Number(o.reflectIdleMinutes ?? 15)),
+    reflectMaxPerDay: Math.max(1, Math.min(5, Number(o.reflectMaxPerDay ?? 2))),
+    reflectRecentDays: Math.max(1, Math.min(14, Number(o.reflectRecentDays ?? 3))),
+    reflectBatchSize: Math.max(1, Math.min(500, Number(o.reflectBatchSize ?? 200))),
   }
 }
 
@@ -856,6 +862,7 @@ function cleanDebtText(raw) {
   ctx.on('session/event', (session, event) => {
     try {
       if (!event || typeof event.type !== 'string') return
+      try { noteReflectionActivity() } catch {}
       // 工具调用：改完文件自动验语法（放在最前，tool 事件不写原文轨）
       if (event.type === 'tool/call') {
         const nm = String(event.data && event.data.name || '')
@@ -1300,7 +1307,8 @@ function cleanDebtText(raw) {
 
 
   // 宿主把 render 的返回值当 content block 数组用（内部 .some/.map），所以统一兜成数组。
-  const reg = (def) => {
+  const localTools = new Map()
+  const reg = (def, opts = {}) => {
     // 宿主按 lossless JSON 校验返回值：undefined 字段会让整次调用失败，统一过一遍 JSON。
     const ex = def?.execute
     if (typeof ex === 'function') {
@@ -1318,7 +1326,8 @@ function cleanDebtText(raw) {
         return [{ type: 'text', text: String(out ?? '') }]
       }
     }
-    ctx.tools.register(def)
+    localTools.set(def.name, def)
+    if (!opts || opts.internal !== true) ctx.tools.register(def)
   }
   // ---- mem_chain：顺着链接走（原话 ↔ 事实 ↔ 方法卡 ↔ 规律 ↔ 原则）
   const blFile = join(cfg.dir, 'backlinks.json')
@@ -1994,7 +2003,7 @@ function cleanDebtText(raw) {
       try { rj = JSON.parse(readFileSync(rf, 'utf8')) } catch { return { error: '读不到 rules.json：' + rf } }
       const rs = Array.isArray(rj.rules) ? rj.rules : []
       const hit = rs.find((r) => String(r.name || '') === want) || rs.find((r) => String(r.name || '').includes(want))
-      if (!hit) return { error: `没有这条规律：「${want}」——用 mem_health 看现有 25 条的名字` }
+      if (!hit) return { error: `没有这条规律：「${want}」——用 mem_reflect(action=report) 或 mem_distill(action=review) 查看现有规律` }
       const now = Date.now()
       hit.seen = ev.slice(0, 300)
       hit.seenAt = now
@@ -2566,19 +2575,31 @@ function cleanDebtText(raw) {
 
   reg({
     name: 'mem_distill',
-    description: '把事实轨压成可执行规则（遇到 X 就 Y），带证据、只读 audit=ok 的事实。不传 theme 就挑事实最多的主题。',
+    description: '把事实轨压成可执行规则：action=run（默认，带证据只读 audit=ok 事实）、review（列候选，给 slug 则升格）、undo（撤销今天自动归纳的规则，给 slug 删一条）。',
     parameters: {
       type: 'object',
       properties: {
-        theme: { type: 'string', description: '主题名，可选：端口与入口/插件与配置/记忆与台账/画图与提示词/进程与服务/网络与代理/浏览器自动化/语音与声音/编码与文件/雨课堂与刷课' },
-        max: { type: 'number', description: '最多写几条，默认 3。' },
+        action: { type: 'string', enum: ['run', 'review', 'undo'], description: '默认 run。' },
+        theme: { type: 'string', description: 'run 用：主题名，可选：端口与入口/插件与配置/记忆与台账/画图与提示词/进程与服务/网络与代理/浏览器自动化/语音与声音/编码与文件/雨课堂与刷课' },
+        max: { type: 'number', description: 'run 最多写几条，默认 3。' },
+        slug: { type: 'string', description: 'review 传给 slug 则升格；undo 传给 slug 只撤这一条。' },
       },
       required: [],
     },
     output: {
       schema: { type: 'object', additionalProperties: true },
-      render(_a, v) {
+      render(a, v) {
         const o = v && typeof v === 'object' ? v : {}
+        const action = String(a?.action || o.action || 'run')
+        if (action === 'review') {
+          if (o.promoted) return { type: 'text', text: `已升格：${o.promoted}（以后命中触发词就会进上下文）` }
+          if (o.error) return { type: 'text', text: o.error }
+          const rows = (o.items || []).map((it, i) => `${i + 1}. [${it.slug}] ${it.body}\n   触发：${it.when.join('、')}${it.evidence && it.evidence.length ? '\n   依据：' + it.evidence.join(', ') : ''}`)
+          return { type: 'text', text: rows.length ? [`候选规则 ${rows.length} 条（升格要给我 slug）：`, ...rows].join('\n') : '没有候选规则。' }
+        }
+        if (action === 'undo') {
+          return { type: 'text', text: `撤销了 ${o.removed || 0} 条${(o.files || []).length ? '：' + o.files.join('、') : ''}` }
+        }
         if (o.ok === false) return { type: 'text', text: `没归成：${o.reason || '未知'}` }
         const rows = (o.items || []).map((it, i) => `${i + 1}. ${it.do}\n   触发：${it.when.join('、')}\n   依据：${it.evidence.join(', ')}`)
         return { type: 'text', text: [`主题「${o.theme}」读了 ${o.picked} 条事实，写出 ${o.written} 条规则：`, ...rows].join('\n') }
@@ -2587,6 +2608,10 @@ function cleanDebtText(raw) {
     timeoutMs: 120000,
     async execute(args) {
       try {
+        const action = String(args?.action || 'run')
+        if (action === 'review') return await localTools.get('mem_distill_review').execute({ slug: args?.slug })
+        if (action === 'undo') return await localTools.get('mem_distill_undo').execute({ slug: args?.slug })
+        if (action !== 'run') return { ok: false, reason: `未知 action：${action}（run / review / undo）` }
         return await distillOnce({ theme: String(args?.theme || '').trim(), max: Math.max(1, Math.min(6, Number(args?.max ?? 3))) })
       } catch (e) {
         return { ok: false, reason: (e && e.message) || String(e) }
@@ -2624,7 +2649,7 @@ function cleanDebtText(raw) {
       }
       return { removed: files.length, files }
     },
-  })
+  }, { internal: true })
 
   reg({
     name: 'mem_distill_review',
@@ -2666,7 +2691,7 @@ function cleanDebtText(raw) {
       }
       return { items }
     },
-  })
+  }, { internal: true })
 
   // ---- 情绪轨：本地状态机。零模型调用、零联网、零增长型花销。
   //      半衰期回落到日常值 ← dsh-longing；事件冲击与「账本」思路 ← dsh-emotion-state。
@@ -3151,7 +3176,7 @@ function cleanDebtText(raw) {
     async execute(args) {
       return dream({ dryRun: args?.dryRun !== false })
     },
-  })
+  }, { internal: true })
 
   // ---- 体检度量：自己的记忆自己量（← 我给自己定的死规矩：说好之前先有证据）
   reg({
@@ -3323,7 +3348,7 @@ function cleanDebtText(raw) {
         rules: ruleStat,
       }
     },
-  })
+  }, { internal: true })
 
     // ---- 里程碑：永不衰减。跟账本不一样，这个记的是「值得留着的那天」。
   const marksFile = () => join(cfg.dir, 'marks.jsonl')
@@ -3881,7 +3906,7 @@ function cleanDebtText(raw) {
       pairs.sort((x, y) => y.score - x.score)
       return { pairs: pairs.slice(0, k), checked: live.length }
     },
-  })
+  }, { internal: true })
 
   reg({
     name: 'mem_recap',
@@ -3979,7 +4004,403 @@ function cleanDebtText(raw) {
       }
       return { days, file: file || undefined, preview: body.slice(0, 1500), quotes: picked.length, diary: diaryN, marks: recentMarks.length, closed: closed.length }
     },
+  }, { internal: true })
+
+    // ---- v0.9.11：反思（mem_reflect）——只读报告、游标留档、证据链、空闲调度、显式 commit
+  // 默认由本地规则生成；不调用模型，不自动合并/归档事实。
+  const reflectionsDir = join(cfg.dir, 'reflections')
+  const reflectStateFile = join(reflectionsDir, 'state.json')
+  const reflectLogFile = join(reflectionsDir, 'runs.jsonl')
+  const reflectKey = (r) => `${String(Math.max(0, Number(r?.at) || 0)).padStart(13, '0')}:${String(r?.uid || r?.rid || '')}`
+  const cmpReflectRaw = (a, b) => {
+    const ka = reflectKey(a), kb = reflectKey(b)
+    return ka < kb ? -1 : ka > kb ? 1 : 0
+  }
+  const readReflectState = () => {
+    let s = null
+    try { s = JSON.parse(readFileSync(reflectStateFile, 'utf8')) } catch { s = null }
+    const out = (s && typeof s === 'object') ? { ...s } : {}
+    out.version = 1
+    out.initialized = out.initialized === true
+    const tail = (out.tail && typeof out.tail === 'object') ? { ...out.tail } : {}
+    tail.throughKey = typeof tail.throughKey === 'string' ? tail.throughKey : null
+    tail.throughAt = typeof tail.throughAt === 'number' ? tail.throughAt : null
+    out.tail = tail
+    out.tailStartKey = typeof out.tailStartKey === 'string' ? out.tailStartKey : null
+    const bf = (out.backfill && typeof out.backfill === 'object') ? { ...out.backfill } : {}
+    bf.lastKey = typeof bf.lastKey === 'string' ? bf.lastKey : null
+    bf.done = bf.done === true
+    out.backfill = bf
+    out.days = (out.days && typeof out.days === 'object') ? { ...out.days } : {}
+    return out
+  }
+  const allRawForReflect = () => {
+    const out = []
+    const seen = new Set()
+    forEachRawRecord((rec) => {
+      if (!rec || !rec.text) return false
+      const k = String(rec.uid || rec.rid || reflectKey(rec))
+      if (seen.has(k)) return false
+      seen.add(k)
+      out.push(rec)
+      return false
+    }, { includeArchive: true })
+    out.sort(cmpReflectRaw)
+    return out
+  }
+  const reflectDayBucket = (state, now = Date.now()) => {
+    const day = dayOf(now)
+    const d = (state.days && state.days[day] && typeof state.days[day] === 'object') ? state.days[day] : { completed: 0 }
+    d.completed = Math.max(0, Number(d.completed) || 0)
+    return { day, d }
+  }
+  const reflectStamp = (ms) => {
+    const d = new Date(ms)
+    return `${dayOf(ms)}-${p2(d.getHours())}${p2(d.getMinutes())}${p2(d.getSeconds())}`
+  }
+  const reflectIso = (ms) => {
+    if (!ms) return ''
+    try { return new Date(ms).toISOString() } catch { return '' }
+  }
+  const reflectEligibleContent = (r) => r && r.ns !== 'private' && r.ns !== 'isolated'
+  async function runReflectReport(args = {}, signal = null) {
+    if (signal?.aborted) return { ok: false, cancelled: true, error: '反思被用户活动打断，未写游标' }
+    const state = readReflectState()
+    const now = Date.now()
+    const { day, d: dayInfo } = reflectDayBucket(state, now)
+    if (dayInfo.completed >= cfg.reflectMaxPerDay) {
+      return { ok: false, error: `今日反思已达上限（${dayInfo.completed}/${cfg.reflectMaxPerDay}）`, status: 'limit', completedToday: dayInfo.completed }
+    }
+    const all = allRawForReflect()
+    const batch = Math.max(1, Number(cfg.reflectBatchSize) || 200)
+    const modeAsked = String(args?.mode || 'auto')
+    const mode = ['auto', 'recent', 'backfill'].includes(modeAsked) ? modeAsked : 'auto'
+    let chosen = ''
+    let windowRecords = []
+    if (!state.initialized) {
+      const cutoff = now - cfg.reflectRecentDays * 864e5
+      let recent = all.filter((r) => (Number(r.at) || 0) >= cutoff)
+      if (recent.length > batch) recent = recent.slice(-batch)
+      // 近期没有新话但库里有旧话时，先拿最近一批作为尾部锚点；剩下的再由头部回填。
+      if (!recent.length && all.length) recent = all.slice(-Math.min(batch, all.length))
+      if (recent.length) { chosen = 'recent'; windowRecords = recent }
+    } else if (mode === 'backfill') {
+      const boundary = state.tailStartKey || ''
+      if (!state.backfill.done) {
+        const cand = all.filter((r) => {
+          const k = reflectKey(r)
+          return (!state.backfill.lastKey || k > state.backfill.lastKey) && (!boundary || k < boundary)
+        })
+        if (cand.length) { chosen = 'backfill'; windowRecords = cand.slice(0, batch) }
+      }
+    } else {
+      // 尾部增量：上次尾部游标之后的新原话，按时间从旧到新取一个批次。
+      const tailCandidates = all.filter((r) => !state.tail.throughKey || reflectKey(r) > state.tail.throughKey)
+      if (tailCandidates.length) {
+        chosen = 'recent'
+        windowRecords = tailCandidates.slice(0, batch)
+      } else if (mode === 'auto' && !state.backfill.done) {
+        const boundary = state.tailStartKey || ''
+        const cand = all.filter((r) => {
+          const k = reflectKey(r)
+          return (!state.backfill.lastKey || k > state.backfill.lastKey) && (!boundary || k < boundary)
+        })
+        if (cand.length) { chosen = 'backfill'; windowRecords = cand.slice(0, batch) }
+      }
+    }
+    if (!windowRecords.length) {
+      return { ok: true, action: 'report', status: 'nothing', message: state.initialized ? '没有新的原话需要反思；历史回填也已处理完。' : '还没有原话可以反思。', state }
+    }
+    if (signal?.aborted) return { ok: false, cancelled: true, error: '反思被用户活动打断，未写游标' }
+    const first = windowRecords[0]
+    const last = windowRecords[windowRecords.length - 1]
+    const fromKey = reflectKey(first)
+    const toKey = reflectKey(last)
+    const content = windowRecords.filter(reflectEligibleContent)
+    const privateSkipped = windowRecords.length - content.length
+    const userCount = content.filter((r) => r.who === '用户').length
+    const assistantCount = content.filter((r) => r.who === '助手').length
+    const sessionsCount = new Set(content.map((r) => r.sid).filter(Boolean)).size
+    const highlights = content.filter((r) => r.who === '用户')
+      .filter((r) => !/^https?:\/\//i.test(String(r.text || '').trim()))
+      .slice(-6)
+      .map((r) => ({ rid: r.uid || r.rid || '', at: r.at || 0, text: clip(String(r.text || '').replace(/\s+/g, ' '), 120) }))
+    loadFacts()
+    const firstAt = Number(first.at) || 0
+    const lastAt = Number(last.at) || 0
+    const newFacts = facts.filter((f) => f && f.ns !== 'private' && Number(f.at) >= firstAt && Number(f.at) <= lastAt).slice(-10)
+      .map((f) => ({ id: f.id, text: clip(String(f.text || ''), 120), ref: f.ref || '', at: f.at || 0 }))
+    const health = await localTools.get('mem_health').execute({ sample: 10 })
+    if (signal?.aborted) return { ok: false, cancelled: true, error: '反思被用户活动打断，未写游标' }
+    const confRes = await localTools.get('mem_conflict').execute({ k: 5, include_private: false })
+    if (signal?.aborted) return { ok: false, cancelled: true, error: '反思被用户活动打断，未写游标' }
+    const factById = new Map(facts.map((f) => [f.id, f]))
+    const conflicts = (confRes.pairs || []).map((p) => {
+      const fa = factById.get(p.a.id), fb = factById.get(p.b.id)
+      return {
+        reason: p.reason, score: p.score,
+        a: { ...p.a, ref: fa?.ref || '', at: fa?.at || 0 },
+        b: { ...p.b, ref: fb?.ref || '', at: fb?.at || 0 },
+        note: (fa?.at && fb?.at && fa.at !== fb.at) ? '时间不同：可能只是后来改主意了；待确认，不自动写回' : '待确认，不自动写回',
+      }
+    })
+    const dreamRes = dream({ dryRun: true })
+    const mergeSuggestions = (dreamRes.sample || []).map((p) => {
+      const kf = factById.get(p.keep), df = factById.get(p.drop)
+      return { ...p, keepRef: kf?.ref || '', dropRef: df?.ref || '', keepAt: kf?.at || 0, dropAt: df?.at || 0 }
+    })
+    const runId = `r-${now.toString(36)}-${Math.random().toString(36).slice(2, 7)}`
+    const dryRun = args?.dryRun === true
+    const generatedAt = new Date(now).toISOString()
+    const lines = []
+    lines.push(`# 记忆反思 · ${day} ${String(new Date(now).getHours()).padStart(2, '0')}:${String(new Date(now).getMinutes()).padStart(2, '0')}`)
+    lines.push('')
+    lines.push(`- run_id: \`${runId}\``)
+    lines.push(`- mode: \`${chosen}\``)
+    lines.push(`- window: ${reflectIso(firstAt)} ~ ${reflectIso(lastAt)}（${windowRecords.length} 条原话；用户 ${userCount} / 助手 ${assistantCount}；${sessionsCount} 个会话；私密跳过 ${privateSkipped}）`)
+    lines.push(`- cursor: \`${fromKey}\` → \`${toKey}\``)
+    lines.push(`- health: 事实 ${health.live}/${health.facts} 有效，孤儿 ${health.orphans}，可回读 ${health.readable}，原文 ${health.raw} 条`)
+    lines.push(`- conflicts: ${conflicts.length} 对（只列待确认）`)
+    lines.push(`- merge_suggestions: ${mergeSuggestions.length} 组（只提示，不自动写回）`)
+    lines.push('')
+    lines.push('## 本次原话片段（证据）')
+    if (!highlights.length) lines.push('（这段没有可列的用户原话）')
+    for (const h of highlights) lines.push(`- 「${h.text}」 · \`${h.rid}\``)
+    lines.push('')
+    lines.push('## 这段时间新增的事实')
+    if (!newFacts.length) lines.push('（没有新增事实）')
+    for (const f of newFacts) lines.push(`- ${f.id}：${f.text}${f.ref ? ` · ref \`${f.ref}\`` : ''}`)
+    lines.push('')
+    lines.push('## 可能矛盾（只列，不写回）')
+    if (!conflicts.length) lines.push('（没挑出明显矛盾）')
+    for (const p of conflicts) {
+      lines.push(`- ${p.a.id}（${p.a.ref || '无 ref'}）「${p.a.text}」 ↔ ${p.b.id}（${p.b.ref || '无 ref'}）「${p.b.text}」 — ${p.reason}；${p.note}`)
+    }
+    lines.push('')
+    lines.push('## 合并建议（只提示）')
+    if (!mergeSuggestions.length) lines.push('（没有明显的重复合并建议）')
+    for (const p of mergeSuggestions) lines.push(`- 留 ${p.keep}（${p.keepRef || '无 ref'}），旧 ${p.drop}（${p.dropRef || '无 ref'}）挂被取代 — 相似 ${p.score}：「${p.text}」`)
+    lines.push('')
+    const body = lines.join('\n')
+    let reportFile = null
+    if (!dryRun) {
+      ensureDir(reflectionsDir)
+      reportFile = join(reflectionsDir, `${reflectStamp(now)}-${runId}.md`)
+      atomicWrite(reportFile, body + '\n')
+      if (chosen === 'recent') {
+        state.initialized = true
+        if (!state.tailStartKey) state.tailStartKey = fromKey
+        state.tail.throughKey = toKey
+        state.tail.throughAt = lastAt
+      } else {
+        state.backfill.lastKey = toKey
+        const boundary = state.tailStartKey || ''
+        const remaining = all.some((r) => {
+          const k = reflectKey(r)
+          return k > toKey && (!boundary || k < boundary)
+        })
+        if (!remaining) state.backfill.done = true
+      }
+      if (!state.initialized) state.initialized = true
+      dayInfo.completed += 1
+      dayInfo.lastRunAt = now
+      state.days[day] = dayInfo
+      state.lastRun = { runId, at: now, mode: chosen, file: basename(reportFile), window: { fromKey, toKey, count: windowRecords.length } }
+      atomicWrite(reflectStateFile, JSON.stringify(state, null, 2) + '\n')
+      try { appendJsonl(reflectLogFile, { at: now, runId, mode: chosen, file: basename(reportFile), fromKey, toKey, count: windowRecords.length, privateSkipped, userCount, assistantCount, conflicts: conflicts.length, mergeSuggestions: mergeSuggestions.length }) } catch {}
+    }
+    if (signal?.aborted) return { ok: false, cancelled: true, error: '反思被用户活动打断，未写游标' }
+    return {
+      ...health,
+      ok: true, action: 'report', status: 'done', runId, mode: chosen,
+      window: { fromKey, toKey, fromAt: firstAt, toAt: lastAt, count: windowRecords.length, user: userCount, assistant: assistantCount, privateSkipped },
+      health,
+      conflicts, conflictCount: conflicts.length,
+      mergeSuggestions,
+      newFacts, highlights,
+      generatedAt, file: reportFile || '', body,
+      state: dryRun ? state : readReflectState(),
+      next: {
+        today: day, completedToday: dryRun ? dayInfo.completed : readReflectState().days[day]?.completed || 0,
+        tailThroughKey: dryRun ? state.tail.throughKey : readReflectState().tail.throughKey,
+        backfillDone: dryRun ? state.backfill.done : readReflectState().backfill.done,
+      },
+    }
+  }
+
+  reg({
+    name: 'mem_reflect',
+    description: '反思与核对记忆：report（默认，只读汇总 health/冲突/合并建议/近期回顾，留报告和游标）、merge（合并重复，默认试跑）、recap（周期回顾 Markdown）、commit（显式确认后挂 supersedes，不改文件就传 dryRun:true）。默认本地规则、不调模型。',
+    parameters: {
+      type: 'object',
+      properties: {
+        action: { type: 'string', enum: ['report', 'merge', 'recap', 'commit'], description: '默认 report。' },
+        mode: { type: 'string', enum: ['auto', 'recent', 'backfill'], description: 'report 用：auto 先尾部增量再历史回填；recent 只追尾部；backfill 只追历史。' },
+        dryRun: { type: 'boolean', description: 'report/merge/commit：只报告，不写游标、不写事实。' },
+        sample: { type: 'number', description: 'report 里的健康抽检条数，默认 10。' },
+        k: { type: 'number', description: 'report 最多列几对冲突，默认 5。' },
+        days: { type: 'number', description: 'recap 回顾最近几天，默认 7。' },
+        save: { type: 'boolean', description: 'recap 是否写到 export/，默认 true。' },
+        decisions: {
+          type: 'array',
+          description: 'commit 用：每条 {keep: 新事实id, drop: 旧事实id, reason?}；只给明确确认过的，不会自动采纳建议。',
+          items: { type: 'object', additionalProperties: true },
+        },
+      },
+      required: [],
+    },
+    output: {
+      schema: { type: 'object', additionalProperties: true },
+      render(a, v) {
+        const o = v && typeof v === 'object' ? v : {}
+        const action = String(a?.action || o.action || 'report')
+        if (action === 'merge') {
+          if (o.ok === false) return { type: 'text', text: `没合并成：${o.reason || o.error || '未知'}` }
+          const head = o.dryRun ? `试跑：会合并 ${o.pairs} 组（有效 ${o.live} 条）` : `已整理：合并 ${o.pairs} 组（有效 ${o.live} 条）`
+          const body = (o.sample || []).map((p) => `  · 留 ${p.keep}，旧 ${p.drop} 挂过去（${p.score}）「${p.text}」`).join('\n')
+          return { type: 'text', text: [head, body].filter(Boolean).join('\n') }
+        }
+        if (action === 'recap') {
+          if (o.error) return { type: 'text', text: o.error }
+          return { type: 'text', text: `${o.file ? `回顾已写：${o.file}\n\n` : ''}${String(o.preview || '').slice(0, 1200)}` }
+        }
+        if (action === 'commit') {
+          if (o.ok === false) return { type: 'text', text: `提交失败：${o.error || '未知'}` }
+          return { type: 'text', text: `已提交 ${o.applied || 0} 组取代关系${o.skipped ? `，跳过 ${o.skipped} 组（已处理过或冲突）` : ''}。` }
+        }
+        if (o.status === 'nothing') return { type: 'text', text: o.message || '没有新的原话需要反思。' }
+        if (o.ok === false) return { type: 'text', text: `反思没做完：${o.error || '未知'}` }
+        return {
+          type: 'text',
+          text: [
+            `反思完成：${o.runId}（${o.mode}）`,
+            o.file ? `报告：${o.file}` : '（dry-run，未落盘）',
+            `窗口：${o.window?.fromKey || ''} → ${o.window?.toKey || ''}，共 ${o.window?.count || 0} 条（用户 ${o.window?.user || 0} / 助手 ${o.window?.assistant || 0}，私密跳过 ${o.window?.privateSkipped || 0}）`,
+            `事实：有效 ${o.health?.live ?? '—'}/${o.health?.facts ?? '—'}，冲突 ${o.conflictCount || 0} 对，合并建议 ${(o.mergeSuggestions || []).length} 组`,
+            o.next ? `今日已完成：${o.next.completedToday} 次；回填完成：${o.next.backfillDone ? '是' : '否'}` : '',
+          ].filter(Boolean).join('\n'),
+        }
+      },
+    },
+    timeoutMs: 120000,
+    async execute(args = {}) {
+      try {
+        const action = String(args?.action || 'report')
+        if (action === 'report') return await runReflectReport(args, null)
+        if (action === 'merge') return await localTools.get('mem_dream').execute({ dryRun: args?.dryRun !== false })
+        if (action === 'recap') return await localTools.get('mem_recap').execute({ days: args?.days, save: args?.save })
+        if (action === 'commit') {
+          if (args?.dryRun === true) {
+            const d = Array.isArray(args?.decisions) ? args.decisions : []
+            return { ok: true, action: 'commit', dryRun: true, wouldApply: d.length, applied: 0, skipped: 0 }
+          }
+          const decisions = Array.isArray(args?.decisions) ? args.decisions : []
+          loadFacts()
+          const byId = new Map(facts.map((f) => [f.id, f]))
+          const updates = []
+          for (let i = 0; i < decisions.length; i++) {
+            const d = decisions[i] || {}
+            const keep = String(d.keep ?? d.new ?? '').trim()
+            const drop = String(d.drop ?? d.old ?? '').trim()
+            if (!keep || !drop || keep === drop) return { ok: false, error: `decisions[${i}] 需要不同的 keep / drop 事实 id` }
+            if (!byId.has(keep) || !byId.has(drop)) return { ok: false, error: `decisions[${i}] 找不到事实 id：${!byId.has(keep) ? keep : drop}` }
+            if (updates.some((u) => u.keep === keep)) return { ok: false, error: `decisions[${i}] 同一条 keep 重复出现：${keep}` }
+            updates.push({ keep, drop, reason: String(d.reason || '').slice(0, 200) })
+          }
+          if (!updates.length) return { ok: false, error: 'commit 需要 decisions：[{keep,drop,reason?}]（显式确认过的取代关系）' }
+          const at = Date.now()
+          const patch = new Map(updates.map((u) => [u.keep, u]))
+          let applied = 0, skipped = 0
+          const out = facts.map((f) => {
+            const u = patch.get(f.id)
+            if (!u) return f
+            if (f.supersedes) { skipped++; return f }
+            applied++
+            return { ...f, supersedes: u.drop, tidiedBy: 'reflect-commit', tidiedAt: at, ...(u.reason ? { commitReason: u.reason } : {}) }
+          })
+          if (applied) {
+            saveFacts(out, factsCorrupt)
+            facts = out
+            factsAt = 0
+          }
+          return { ok: true, action: 'commit', applied, skipped, total: updates.length, file: factsFile }
+        }
+        return { ok: false, error: `未知 action：${action}（支持 report / merge / recap / commit）` }
+      } catch (e) {
+        return { ok: false, error: (e && e.message) || String(e) }
+      }
+    },
   })
+
+  // ---- 空闲调度：只在用户闲着约 15 分钟后启动；用户一活动就取消进行中的反思并重排。
+  let reflectAutoTimer = null
+  let reflectRunning = false
+  let reflectActiveController = null
+  let reflectLastActivityAt = Date.now()
+  let reflectInterruptCount = 0
+  let reflectSchedulerInstalled = false
+  function clearReflectAutoTimer() {
+    if (reflectAutoTimer) {
+      try { clearTimeout(reflectAutoTimer) } catch {}
+      reflectAutoTimer = null
+    }
+  }
+  function scheduleReflectAuto(delayMs) {
+    if (!cfg.reflectAuto || !reflectSchedulerInstalled) return
+    clearReflectAutoTimer()
+    const st = readReflectState()
+    const { d } = reflectDayBucket(st, Date.now())
+    if (d.completed >= cfg.reflectMaxPerDay) return
+    const delay = Math.max(1000, Number(delayMs) || cfg.reflectIdleMinutes * 60e3)
+    reflectAutoTimer = setTimeout(() => {
+      reflectAutoTimer = null
+      void runReflectAuto()
+    }, delay)
+    try { reflectAutoTimer.unref?.() } catch {}
+  }
+  function noteReflectionActivity() {
+    reflectLastActivityAt = Date.now()
+    clearReflectAutoTimer()
+    if (reflectActiveController) {
+      try { reflectActiveController.abort() } catch {}
+    }
+    const backoff = 1 + Math.min(3, reflectInterruptCount)
+    scheduleReflectAuto(cfg.reflectIdleMinutes * 60e3 * backoff)
+  }
+  async function runReflectAuto() {
+    if (!cfg.reflectAuto || reflectRunning) return
+    const idleMs = Date.now() - reflectLastActivityAt
+    if (idleMs < cfg.reflectIdleMinutes * 60e3) {
+      scheduleReflectAuto(cfg.reflectIdleMinutes * 60e3 - idleMs)
+      return
+    }
+    reflectRunning = true
+    const ctl = new AbortController()
+    reflectActiveController = ctl
+    let res = null
+    try {
+      res = await runReflectReport({ mode: 'auto', dryRun: false }, ctl.signal)
+      if (res && res.cancelled) reflectInterruptCount = Math.min(8, reflectInterruptCount + 1)
+      else if (res && res.ok && res.status === 'done') reflectInterruptCount = 0
+      if (res && res.status === 'done') ctx.logger?.info?.(`memory-tracks: 自动反思完成 ${res.runId}（${res.mode}，${res.window?.count || 0} 条）`)
+      else if (res && res.cancelled) ctx.logger?.info?.('memory-tracks: 反思被用户活动打断，未写游标')
+    } catch (e) {
+      ctx.logger?.warn?.('memory-tracks: 自动反思失败 ' + ((e && e.message) || e))
+    } finally {
+      reflectRunning = false
+      reflectActiveController = null
+      if (!reflectAutoTimer && res && res.status === 'done') {
+        const backoff = 1 + Math.min(3, reflectInterruptCount)
+        scheduleReflectAuto(cfg.reflectIdleMinutes * 60e3 * backoff)
+      }
+    }
+  }
+  if (cfg.reflectAuto) {
+    reflectSchedulerInstalled = true
+    scheduleReflectAuto(cfg.reflectIdleMinutes * 60e3)
+    try { ctx.on?.('dispose', () => { clearReflectAutoTimer(); if (reflectActiveController) { try { reflectActiveController.abort() } catch {} } }) } catch {}
+    try { ctx.effect?.(() => () => { clearReflectAutoTimer(); if (reflectActiveController) { try { reflectActiveController.abort() } catch {} } }) } catch {}
+  }
 
   reg({
     name: 'mem_vault',

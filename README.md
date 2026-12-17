@@ -44,7 +44,7 @@ dsh plugin --profile desktop add /path/to/dsh-memory-tracks
 
 `rid` 是回读原话的钥匙；`ref` 指向支撑一条事实的那句原话；`supersedes` 指向旧版本。**取代不删**，旧条留在文件里但不再生效。
 
-## 工具（36 个）
+## 工具（31 个）
 
 | 工具 | 作用 |
 |---|---|
@@ -64,10 +64,8 @@ dsh plugin --profile desktop add /path/to/dsh-memory-tracks
 | `mem_export` | 事实、线索、日记、经验打成可读 Markdown 包 |
 | `mem_letter` | 写信 / 翻信件抽屉（write / list / read） |
 | `mem_poem` | 用某天原话拼一首打油诗，只摘不改字，每行带 `rid` |
-| `mem_dream` | 同层近似重复的两条：保留新的、旧的挂「被取代」；默认只试跑 |
-| `mem_distill` | 可选：把事实轨（只读 audit=ok）按主题归纳成候选规则 |
-| `mem_distill_review` / `mem_distill_undo` | 审核候选规则 / 撤销自动归纳 |
-| `mem_health` | 召回自测 recall@5、孤儿比例、取代链、体积 |
+| `mem_distill` | 统一入口：`action=run` 归纳候选规则（需显式开启外部模型），`action=review` 审核，`action=undo` 撤销 |
+| `mem_reflect` | 统一入口：`action=report` 反思报告/体检/矛盾/合并建议（默认只读），`merge` 去重合并，`recap` 阶段回顾，`commit` 仅在显式 `decisions` 下写入取代关系 |
 | `mem_mood` | 八维情绪状态（带半衰期），返回「此刻该怎么说」 |
 | `mem_mark` | 钉一个里程碑 |
 | `mem_days` | 起始日、天数、原话/事实/里程碑/日记/经验计数 |
@@ -77,9 +75,21 @@ dsh plugin --profile desktop add /path/to/dsh-memory-tracks
 | `mem_anniv` | 从里程碑里认 MM-DD 纪念日，算还有几天 |
 | `mem_backup` / `mem_restore` | 整目录备份 / 只补不覆盖的恢复 |
 | `mem_search` | 一句话搜遍原话、事实、日记、信、经验、里程碑 |
-| `mem_conflict` | 挑出可能互相矛盾的事实对（只读） |
-| `mem_recap` | 最近几天的回顾小报（本地规则） |
 | `mem_vault` | 打开本地只读记忆本页面（默认 `http://127.0.0.1:18800/memory`） |
+
+旧的拆分工具名（`mem_dream`、`mem_health`、`mem_conflict`、`mem_recap`、`mem_distill_review`、`mem_distill_undo`）已不再对外注册，统一收进 `mem_reflect` 和 `mem_distill`。
+
+### 反思：从尾部拆起，再回填历史
+
+`mem_reflect` 默认只读、只跑本地规则：
+
+- **第一次**取最近 `reflectRecentDays` 天（默认 3 天）的尾部原话，留下 `tail` 和 `tailStartKey`；之后新原话只从 `tail` 后面增量取。
+- **历史回填**在没有新尾部时，从最早还没反思过的原话开始按时间追，追到 `tailStartKey` 为止，不重复已做过的尾部。
+- 游标、每日完成次数、上次运行记录存在 `reflections/state.json`；每次报告存到 `reflections/<时间>-<runId>.md`。`dryRun: true` 不写任何反思痕迹。
+- 私密记录（`ns=private` / `ns=isolated`）不进摘要；健康、冲突、合并建议里的每条都带事实 id，`highlights` 只放用户原话和 `rid`/时间，方便回原文核对。
+- 默认每天最多完成 2 次（1 次尾部增量 + 1 次历史回填），每次最多 200 条；没有新料会返回 `status: "nothing"`；到上限返回 `status: "limit"`，不写游标。
+- 自动触发只在空闲 `reflectIdleMinutes` 分钟后跑（默认 15 分钟），用户活动会中止当前批次并重排；被中止的一轮不写游标、不占次数，连续被打断会自动退避。`reflectAuto: false` 可关闭。
+- `merge` 默认试跑；`commit` 必须由调用方明确给出 `decisions: [{ keep, drop, reason? }]`，才会给保留的旧事实挂 `supersedes` 和 `tidiedBy: "reflect-commit"`，不会为了“整理”自动改事实。
 
 ## 配置
 
@@ -99,6 +109,11 @@ dsh plugin --profile desktop add /path/to/dsh-memory-tracks
     autoRecallDtype: fp32           # fp32（默认）或 q8
     autoDistill: false              # 可选：自动归纳候选（默认关）
     distillDaily: false             # 可选：每日自动归纳（默认关）
+    reflectAuto: true               # 反思空闲自动跑（默认开；只读本地规则）
+    reflectIdleMinutes: 15          # 空闲多久后触发一次反思
+    reflectMaxPerDay: 2             # 每天最多完成的反思次数（1-5）
+    reflectRecentDays: 3            # 第一次反思先看最近几天
+    reflectBatchSize: 200           # 每次最多处理的原文条数
     # distillKeyPath: ~/.config/dsh/memory-tracks.key   # 也可用环境变量 DASHSCOPE_API_KEY
     # distillModel: qwen-plus
 ```
@@ -111,9 +126,10 @@ dsh plugin --profile desktop add /path/to/dsh-memory-tracks
 
 ```bash
 node tests/selftest.mjs
+node tests/reflect.test.mjs
 ```
 
-用假 ctx 起一遍真实调用序列，覆盖注册、注入、落盘、欠账、原文取回、事实取代、导入导出、归档、情绪、里程碑、晚安曲、冰箱贴、纪念日、备份恢复等断言。
+用假 ctx 起一遍真实调用序列，覆盖注册、注入、落盘、欠账、原文取回、事实取代、导入导出、归档、情绪、里程碑、晚安曲、冰箱贴、纪念日、备份恢复等断言；`reflect.test.mjs` 专项覆盖尾部/历史回填游标、每日上限、私密跳过、留档、显式 commit 和空闲 timer。
 
 ## 边界
 

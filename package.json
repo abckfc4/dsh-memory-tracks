@@ -1,7 +1,7 @@
 {
   "name": "dsh-memory-tracks",
-  "version": "0.9.10",
-  "description": "多轨记忆：本地原文轨、事实轨、线索、日记与经验库；支持字面检索与可选的本地语义检索。",
+  "version": "1.0.0",
+  "description": "多轨记忆：本地原文轨、事实轨、线索、日记、经验库与反思报告；支持字面检索与可选的本地语义检索。",
   "type": "module",
   "main": "index.js",
   "exports": {
@@ -30,7 +30,8 @@
     "memory",
     "raw-archive",
     "recall",
-    "knowledge-base"
+    "knowledge-base",
+    "reflection"
   ],
   "license": "MIT",
   "repository": {

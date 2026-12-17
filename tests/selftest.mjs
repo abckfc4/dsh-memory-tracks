@@ -31,7 +31,7 @@ const ctx = {
   tools: { register(def) { tools.set(def.name, def) } },
 }
 
-apply(ctx, { dir: tmp })
+apply(ctx, { dir: tmp, reflectAuto: false })
 
 // 归档用的旧目录要在第一次 assistant 事件之前就位（归档有每小时守卫，只在这轮里跑一次）
 const oldDir = join(tmp, 'raw', '2026-01-05')
@@ -47,8 +47,9 @@ const fire = (type, text, kind) => sessionEventHandler({ id: 'sess-test-1' }, {
 })
 
 // ── 基础：注册与注入
-const EXPECTED = ['mem_note', 'mem_recall', 'mem_read', 'mem_status', 'mem_intend', 'mem_diary', 'mem_exp', 'mem_timeline', 'mem_import', 'mem_export', 'mem_health', 'mem_mood', 'mem_mark', 'mem_days', 'mem_greet', 'mem_night', 'mem_fridge', 'mem_anniv', 'mem_dream', 'mem_letter', 'mem_poem']
+const EXPECTED = ['mem_note', 'mem_recall', 'mem_read', 'mem_status', 'mem_intend', 'mem_diary', 'mem_exp', 'mem_timeline', 'mem_import', 'mem_export', 'mem_reflect', 'mem_mood', 'mem_mark', 'mem_days', 'mem_greet', 'mem_night', 'mem_fridge', 'mem_anniv', 'mem_distill', 'mem_letter', 'mem_poem']
 ok(EXPECTED.every((n) => tools.has(n)), `21 个工具全部注册（缺 ${EXPECTED.filter((n) => !tools.has(n)).join(',') || '无'}）`)
+ok(!['mem_health', 'mem_dream', 'mem_conflict', 'mem_recap', 'mem_distill_review', 'mem_distill_undo'].some((n) => tools.has(n)), '旧的拆分工具名不再暴露，统一收进 mem_reflect / mem_distill')
 ok(injected.length === 1, '注入卡已注册')
 ok(card().includes('多轨记忆'), '注入卡有内容')
 
@@ -163,7 +164,7 @@ const md = readFileSync(exp.file, 'utf8')
 ok(md.includes('## 事实') && md.includes('## 日记') && md.includes('## 经验'), '导出包里事实/日记/经验都在')
 
 // ── 体检度量
-const h = await tools.get('mem_health').execute({ sample: 10 })
+const h = await tools.get('mem_reflect').execute({ action: 'report', dryRun: true, sample: 10, k: 5 })
 ok(h.tested === 1 && h.recall === 1, `召回自测：测 ${h.tested} 条，recall@5=${h.recall}`)
 ok(h.orphanRatio >= 0 && h.orphanRatio <= 1, `孤儿事实比例可算（${h.orphans}/${h.live}）`)
 ok(typeof h.maxChain === 'number' && h.raw >= 3, '取代链与原文条数可算')
