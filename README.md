@@ -145,3 +145,7 @@ MIT · Copyright (c) 2026 dsh-memory-tracks contributors
 ## 姊妹项目
 
 [dsh-think-loop-guard](https://github.com/abckfc4/dsh-think-loop-guard) —— 思考去重守卫：模型推理陷入重复循环时掐断并重试。
+
+---
+
+本项目授权 [DSH Plugin](https://dsh-plugin.org/) 收录本仓库，并在该站展示插件信息。
