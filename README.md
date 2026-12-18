@@ -6,6 +6,19 @@ DSH 的上下文压缩会把一段对话折成摘要。折完之后，模型手�
 
 插件不接管宿主的压缩引擎。核心是基于本地文件（JSONL / Markdown）的原文轨、事实轨、线索、日记、经验与里程碑；语义检索和自动归纳是可选能力，默认不调用外部模型。
 
+**English TL;DR** — Local-first durable memory for DeepSeek Harness: raw transcripts stay on disk and can be recalled verbatim, facts carry a `ref` back to the source quote, and `mem_reflect` produces evidence-backed review reports with persisted cursors. 31 tools · no external model required · MIT.
+
+<p align="center">
+  <a href="https://github.com/abckfc4/dsh-memory-tracks/releases/tag/v1.0.0"><img alt="GitHub release" src="https://img.shields.io/github/v/release/abckfc4/dsh-memory-tracks"></a>
+  <a href="LICENSE"><img alt="License: MIT" src="https://img.shields.io/badge/license-MIT-blue.svg"></a>
+  <img alt="Node >= 22" src="https://img.shields.io/badge/node-%3E%3D22-3c873a">
+  <img alt="DSH plugin" src="https://img.shields.io/badge/DSH-plugin-8b5cf6">
+</p>
+
+<p align="center">
+  <img src="docs/demo.gif" alt="dsh-memory-tracks: raw quotes, facts with refs, and reflection reports" width="100%">
+</p>
+
 ## 安装
 
 先克隆仓库：
