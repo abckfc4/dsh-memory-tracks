@@ -1,6 +1,6 @@
 {
   "name": "dsh-memory-tracks",
-  "version": "1.0.1",
+  "version": "1.0.2",
   "description": "多轨记忆：本地原文轨、事实轨、线索、日记、经验库与反思报告；支持字面检索与可选的本地语义检索。",
   "type": "module",
   "main": "index.js",

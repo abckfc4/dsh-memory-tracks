@@ -24,7 +24,7 @@
 
 记录与整理：`mem_intend`（未结线索）、`mem_diary`（日记）、`mem_exp`（经验）、`mem_timeline`（按天原文）、`mem_import`（导入）、`mem_export`（导出）、`mem_letter`（信）、`mem_poem`（拼诗）、`mem_distill`（`action=run/review/undo`，可选候选规则归纳）、`mem_reflect`（`action=report/merge/recap/commit`：体检 + 重复合并 + 阶段回顾 + 显式提交取代关系）、`mem_backup` / `mem_restore`（备份恢复）、`mem_search`（全库搜）、`mem_vault`（本地记忆本页面）。旧拆分工具 `mem_dream`、`mem_health`、`mem_conflict`、`mem_recap`、`mem_distill_review`、`mem_distill_undo` 已收进这两个统一入口，不再单独注册。
 
-反思默认只读本地：首次取最近 3 天尾部，之后在无新尾部时从最早未反思原话回填到尾部起点；`reflections/state.json` 留 `tail`、`tailStartKey`、`backfill` 游标与每日计数，每次报告写入 `reflections/<时间>-<runId>.md`。每天默认最多 2 次（1 次尾部 + 1 次历史回填）、每次约 200 条；空闲 15 分钟才启动，用户活动会中止批次且不写游标，连续打断自动退避。私密记录跳过摘要，结果带事实 id/ref，`commit` 必须有显式 `decisions` 才写 `supersedes`。
+反思默认只跑本地规则（`report` 会写报告与游标，`dryRun:true` 才完全不落盘）：首次取最近 3 天尾部，之后在无新尾部时从最早未反思原话回填到尾部起点；`reflections/state.json` 留 `tail`、`tailStartKey`、`backfill` 游标与每日计数，每次报告写入 `reflections/<时间>-<runId>.md`。每天默认最多 2 次（1 次尾部 + 1 次历史回填）、每次约 200 条；空闲 15 分钟才启动，用户活动会中止批次且不写游标，连续打断自动退避。私密记录跳过摘要，结果带事实 id/ref，`commit` 必须有显式 `decisions` 才写 `supersedes`。
 
 情绪与日常：`mem_mood`（八维情绪）、`mem_mark`（里程碑）、`mem_days`（日子计数）、`mem_greet`（问候）、`mem_night`（晚安曲）、`mem_fridge`（旧话）、`mem_anniv`（纪念日）。
 

@@ -1,5 +1,14 @@
 # Changelog
 
+## 1.0.2
+
+- 修复 `mem_import` 多批导入时 `rid` 冲突与缺 `uid` 导致的反思去重丢原话。
+- 修复 `dream` / `merge` 多条近似事实的取代边覆盖，报告与实际写入保持一致；`mem_note` 自动合并只指向有效事实。
+- `mem_reflect commit` 与 `dryRun` 共用图校验：拒绝成环、已失效 keep、一 drop 多 keep、跨命名空间合并；重复提交保持幂等。
+- 私密 / 隔离命名空间不再进入 `recap`、健康弱项、合并建议或 `merge`。
+- 反思报告支持 sample/k 透传、同进程单飞并发保护、迟到记录补漏窗口、`state.json` 损坏告警备份，以及首次 `mode=backfill`。
+- 补齐 H1–H5、M1–M5 回归测试；README / DETAIL 对齐 `report` 写盘语义与 pnpm 安装说明。
+
 ## 1.0.1
 
 - 文档补充 pnpm 11 首次安装的 `ERR_PNPM_IGNORED_BUILDS` 说明（`allowBuilds` 需放行 `onnxruntime-node` / `protobufjs`）；同步 `allowScripts` 到 `@huggingface/transformers` 实际使用的 `onnxruntime-node@1.30.0` / `sharp@0.35.6` / `protobufjs@7.6.6`。

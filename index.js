@@ -429,29 +429,58 @@ export function apply(ctx, rawConfig) {
 
   // ---- dream：闲下来自己整理一遍（纯本地规则，不调模型、不联网）
   // 同一层里几乎说同一件事的两条 → 保留新的，旧的挂 supersedes 指过去（不删）。
-  const dream = ({ dryRun = false } = {}) => {
+  // 修复：先把近似事实并查集聚簇，簇内按时间从旧到新串成一条取代链。
+  // 这样每条 keep 只挂一个 drop、每个 drop 只被一个 keep 指向，报告里的 pairs 与真实写入完全一致；
+  // 默认不把 private / isolated 事实纳入合并（除非显式 includePrivate），且不跨命名空间合并。
+  const dream = ({ dryRun = false, includePrivate = false } = {}) => {
     loadFacts()
     const dead = supersededIds()
     const live = facts.filter((f) => !dead.has(f.id))
-    const gs = live.map((f) => ({ f, g: grams(f.text) }))
-    const dropped = new Set()
-    const pairs = []
+    const eligible = (f) => includePrivate || (f.ns !== 'private' && f.ns !== 'isolated')
+    const gs = live.filter(eligible).map((f) => ({ f, g: grams(f.text) }))
+    const parent = gs.map((_, i) => i)
+    const find = (i) => {
+      let x = i
+      while (parent[x] !== x) { parent[x] = parent[parent[x]]; x = parent[x] }
+      return x
+    }
+    const union = (a, b) => {
+      const ra = find(a), rb = find(b)
+      if (ra !== rb) parent[ra] = rb
+    }
     for (let i = 0; i < gs.length; i++) {
-      if (dropped.has(gs[i].f.id)) continue
       for (let j = i + 1; j < gs.length; j++) {
         const a = gs[i], b = gs[j]
-        if (dropped.has(b.f.id)) continue
         if (a.f.layer !== b.f.layer) continue
-        const sc = dice(a.g, b.g)
-        if (sc < 0.75) continue
-        const older = a.f.at <= b.f.at ? a.f : b.f
-        const keep = older === a.f ? b.f : a.f
-        if (keep.supersedes) continue          // 已经有一条明确的取代关系，别插嘴
-        pairs.push({ keep: keep.id, drop: older.id, score: Number(sc.toFixed(2)), text: String(keep.text).slice(0, 30) })
-        dropped.add(older.id)
+        if ((a.f.ns || '') !== (b.f.ns || '')) continue
+        if (dice(a.g, b.g) < 0.75) continue
+        union(i, j)
+      }
+    }
+    const clusters = new Map()
+    for (let i = 0; i < gs.length; i++) {
+      const r = find(i)
+      if (!clusters.has(r)) clusters.set(r, [])
+      clusters.get(r).push(gs[i])
+    }
+    const pairs = []
+    for (const members of clusters.values()) {
+      if (members.length < 2) continue
+      // 簇里任何一条已经有明确的取代关系，就整簇不插嘴（避免和人工 commit 打架）
+      if (members.some((x) => x.f.supersedes)) continue
+      members.sort((a, b) => (Number(a.f.at) || 0) - (Number(b.f.at) || 0) || String(a.f.id).localeCompare(String(b.f.id)))
+      for (let k = 1; k < members.length; k++) {
+        const drop = members[k - 1], keep = members[k]
+        pairs.push({
+          keep: keep.f.id,
+          drop: drop.f.id,
+          score: Number(dice(keep.g, drop.g).toFixed(2)),
+          text: String(keep.f.text).slice(0, 30),
+        })
       }
     }
     if (!dryRun && pairs.length) {
+      // 每个 keep 只会出现一次（链上相邻对），直接按 keep 建映射即可，不会再互相覆盖。
       const map = new Map(pairs.map((p) => [p.keep, p.drop]))
       const out = facts.map((f) => (map.has(f.id) ? { ...f, supersedes: map.get(f.id), tidiedBy: 'dream', tidiedAt: Date.now() } : f))
       saveFacts(out, factsCorrupt)
@@ -1479,8 +1508,12 @@ function cleanDebtText(raw) {
       if (!text) return { ok: false, reason: 'text 为空' }
       const layer = str(args?.layer, 'L2').toUpperCase()
       const g = grams(text)
+      // 修复：只在「仍然有效」的事实里找重复/近似项。
+      // 已被取代的死条既不该拒绝新事实，也不该成为自动合并的目标（否则会多父分叉 / 死条接管）。
+      const deadNow = supersededIds()
+      const liveFacts = facts.filter((f) => !deadNow.has(f.id))
       let near = null
-      for (const f of facts.slice(-400)) {
+      for (const f of liveFacts.slice(-400)) {
         const sc = dice(g, grams(f.text))
         if (sc >= 0.92) return { ok: false, reason: `和已有 ${f.id} 几乎逐字重复`, closest: { id: f.id, score: sc.toFixed(2) } }
         if (sc >= 0.45 && (!near || sc > near.score)) near = { id: f.id, score: Number(sc.toFixed(2)) }
@@ -1488,7 +1521,13 @@ function cleanDebtText(raw) {
       const id = `f${Date.now().toString(36)}`
       const manual = str(args?.supersedes, '')
       // 同主题自动合并：够像就把旧条标成被取代——不删、留痕，recall 默认不再返旧条。
-      const auto = !manual && near && near.score >= cfg.mergeAt ? near.id : ''
+      // 自动合并额外要求：目标必须有效、未被别人指向、且与新条同命名空间；否则不自动挂，只给 near 提示。
+      let auto = ''
+      if (!manual && near && near.score >= cfg.mergeAt) {
+        const target = liveFacts.find((f) => f.id === near.id)
+        const targetDead = deadNow.has(near.id) || facts.some((f) => f.supersedes === near.id)
+        if (target && !targetDead && !target.ns) auto = near.id
+      }
       const rec = {
         id, at: Date.now(), layer, text,
         ref: str(args?.ref, '') || undefined,
@@ -2937,6 +2976,11 @@ function cleanDebtText(raw) {
       }
       const defSid = str(args?.sid, 'imported')
       const seen = new Set(loadRawAll().map((r) => `${r.at}|${String(r.text).slice(0, 40)}`))
+      // 修复：rid 不能每批从 #i1 重数（多批导入会撞 rid，反思按 uid||rid 去重时把后来那批吞掉）。
+      // 用「当前毫秒 + 批内序号 + 随机」做单调且全局唯一的 rid，并给每条补 uid。
+      // 同时收集已有 rid，万一撞号就顺延。
+      const usedRids = new Set(loadRawAll().map((r) => String(r.rid || '')))
+      const batchTag = Date.now().toString(36)
       let written = 0
       let skipped = badLines
       const dry = args?.dryRun === true
@@ -2953,13 +2997,16 @@ function cleanDebtText(raw) {
         const dir = join(rawRoot, day)
         ensureDir(dir)
         const rec = {
-          rid: `${sid.slice(0, 8)}#i${written + 1}`,
+          rid: `${sid.slice(0, 8)}#i${batchTag}-${written + 1}`,
+          uid: mintUid(),
           at: at || Date.now(),
           sid,
           who: String(r.who || r.role || '用户'),
           text,
           kind: 'import',
         }
+        while (usedRids.has(rec.rid)) rec.rid = `${sid.slice(0, 8)}#i${batchTag}-${written + 1}-${Math.random().toString(36).slice(2, 5)}`
+        usedRids.add(rec.rid)
         appendFileSync(join(dir, `${sid.replace(/[^\w.-]/g, '_').slice(0, 40)}.jsonl`), JSON.stringify(rec) + '\n', 'utf8')
         written++
       }
@@ -3156,7 +3203,10 @@ function cleanDebtText(raw) {
     description: '闲下来整理一遍记忆（本地规则，不调模型）：同一层里几乎重复的两条，保留新的、旧的挂「被取代」。默认只试跑，dryRun:false 才真改文件。',
     parameters: {
       type: 'object',
-      properties: { dryRun: { type: 'boolean', description: 'true=只报告会合并哪几组（默认）。false=真写。' } },
+      properties: {
+        dryRun: { type: 'boolean', description: 'true=只报告会合并哪几组（默认）。false=真写。' },
+        includePrivate: { type: 'boolean', description: '是否允许合并 private / isolated 事实（默认 false）。' },
+      },
       required: [],
     },
     output: {
@@ -3184,7 +3234,10 @@ function cleanDebtText(raw) {
     description: '量一下记忆到底行不行：拿带 ref 的事实去原文轨反查，算召回率；再报孤儿比例、取代链、体积。',
     parameters: {
       type: 'object',
-      properties: { sample: { type: 'number', description: '抽样多少条事实来测，默认 20。' } },
+      properties: {
+        sample: { type: 'number', description: '抽样多少条事实来测，默认 20。' },
+        include_private: { type: 'boolean', description: '是否把 private / isolated 事实也纳入抽检（默认 false，不外露）。' },
+      },
       required: [],
     },
     output: {
@@ -3221,7 +3274,9 @@ function cleanDebtText(raw) {
       const live = facts.filter((f) => !dead.has(f.id))
       const raw = loadRawAll()
       const rawById = new Map(raw.map((r) => [r.rid, r]))
-      const withRef = live.filter((f) => f.ref)
+      // 默认不把私密/隔离事实放进抽检池（否则 weak / worst 会把私密全文写进反思报告）
+      const allowPriv = args?.include_private === true
+      const withRef = live.filter((f) => f.ref && (allowPriv || (f.ns !== 'private' && f.ns !== 'isolated')))
       // ref 有两种正经形态：块编号 R####（拆句块）和原文轨 rid（sid#iNNN）。其它都算读不回来。
       const resolveRef = (ref) => {
         const s = String(ref || '')
@@ -3942,6 +3997,7 @@ function cleanDebtText(raw) {
       const quotes = []
       forEachRawRecord((rec) => {
         if ((rec.at || 0) < since) return false
+        if (rec.ns === 'private' || rec.ns === 'isolated') return false
         if (rec.who !== '用户') return false
         const t = String(rec.text || '').trim()
         if (t.length < 4 || t.length > 80) return false
@@ -4018,7 +4074,25 @@ function cleanDebtText(raw) {
   }
   const readReflectState = () => {
     let s = null
-    try { s = JSON.parse(readFileSync(reflectStateFile, 'utf8')) } catch { s = null }
+    let corrupt = false
+    let exists = false
+    try {
+      const raw = readFileSync(reflectStateFile, 'utf8')
+      exists = true
+      s = JSON.parse(raw)
+      if (!s || typeof s !== 'object' || Array.isArray(s)) { corrupt = true; s = null }
+    } catch (e) {
+      if (exists || (e && e.code !== 'ENOENT')) corrupt = true
+      s = null
+    }
+    // 修复：state.json 读坏不再静默清零游标。先把坏文件改名留证，再重置并告警。
+    if (corrupt && exists) {
+      try {
+        const bak = `${reflectStateFile}.corrupt-${Date.now().toString(36)}`
+        renameSync(reflectStateFile, bak)
+        appendAlert('bad', '反思游标 state.json 损坏，已备份后重置', `${basename(reflectStateFile)} -> ${basename(bak)}`)
+      } catch { /* 备份失败也要继续，至少不静默 */ }
+    }
     const out = (s && typeof s === 'object') ? { ...s } : {}
     out.version = 1
     out.initialized = out.initialized === true
@@ -4032,6 +4106,8 @@ function cleanDebtText(raw) {
     bf.done = bf.done === true
     out.backfill = bf
     out.days = (out.days && typeof out.days === 'object') ? { ...out.days } : {}
+    // 已处理过的记录键（按天分桶），用于「时间洞补漏」
+    out.seen = (out.seen && typeof out.seen === 'object') ? { ...out.seen } : {}
     return out
   }
   const allRawForReflect = () => {
@@ -4063,7 +4139,44 @@ function cleanDebtText(raw) {
     try { return new Date(ms).toISOString() } catch { return '' }
   }
   const reflectEligibleContent = (r) => r && r.ns !== 'private' && r.ns !== 'isolated'
+  // 报告/合并默认把 private / isolated 的事实也挡在摘要之外（读得到但不外露）
+  const reflectFactVisible = (f) => f && f.ns !== 'private' && f.ns !== 'isolated'
+  // 记录「已处理过的记录键」；用于补漏落在 [tailStartKey, throughKey] 区间里的迟到记录
+  // （按 key 精确记录，而不是按区间：区间内新到的记录本来就该被补漏捡起来）
+  const reflectSeenAdd = (state, keys) => {
+    if (!state.seen || typeof state.seen !== 'object') state.seen = {}
+    const day = dayOf(Date.now())
+    const slot = new Set((state.seen[day] && Array.isArray(state.seen[day])) ? state.seen[day] : [])
+    for (const k of keys) slot.add(k)
+    // 只保留最近 31 天，单日最多留 20000 个键，避免 state 无限膨胀
+    const keepDays = [...new Set([...Object.keys(state.seen), day])].sort().slice(-31)
+    const next = {}
+    for (const d of keepDays) next[d] = d === day ? [...slot].slice(-20000) : state.seen[d]
+    state.seen = next
+  }
+  const reflectSeenHas = (state, key) => {
+    const days = (state.seen && typeof state.seen === 'object') ? Object.values(state.seen) : []
+    for (const slots of days) {
+      if (!Array.isArray(slots)) continue
+      if (slots.includes(key)) return true
+    }
+    return false
+  }
+  // 同一进程内只允许一个反思在跑（手动与自动共用），避免同一窗口被写两次、每日计数被少计
+  let reflectInflight = null
   async function runReflectReport(args = {}, signal = null) {
+    if (reflectInflight) {
+      if (signal?.aborted) return { ok: false, cancelled: true, error: '反思被用户活动打断，未写游标' }
+      return { ok: false, busy: true, status: 'busy', error: '已有一次反思正在进行，稍后再试' }
+    }
+    reflectInflight = { startedAt: Date.now() }
+    try {
+      return await runReflectReportInner(args, signal)
+    } finally {
+      reflectInflight = null
+    }
+  }
+  async function runReflectReportInner(args = {}, signal = null) {
     if (signal?.aborted) return { ok: false, cancelled: true, error: '反思被用户活动打断，未写游标' }
     const state = readReflectState()
     const now = Date.now()
@@ -4078,12 +4191,28 @@ function cleanDebtText(raw) {
     let chosen = ''
     let windowRecords = []
     if (!state.initialized) {
-      const cutoff = now - cfg.reflectRecentDays * 864e5
-      let recent = all.filter((r) => (Number(r.at) || 0) >= cutoff)
-      if (recent.length > batch) recent = recent.slice(-batch)
-      // 近期没有新话但库里有旧话时，先拿最近一批作为尾部锚点；剩下的再由头部回填。
-      if (!recent.length && all.length) recent = all.slice(-Math.min(batch, all.length))
-      if (recent.length) { chosen = 'recent'; windowRecords = recent }
+      // 修复：首次运行也尊重显式 mode=backfill（以前无论传什么都被当成 recent）
+      if (mode === 'backfill') {
+        const recentBoundary = (() => {
+          const cutoff = now - cfg.reflectRecentDays * 864e5
+          const recent = all.filter((r) => (Number(r.at) || 0) >= cutoff)
+          return recent.length ? reflectKey(recent[0]) : ''
+        })()
+        const cand = all.filter((r) => !recentBoundary || reflectKey(r) < recentBoundary)
+        if (cand.length) {
+          chosen = 'backfill'
+          windowRecords = cand.slice(0, batch)
+          // 首次回填时把尾部起点锚在「近期窗口的第一条」，等尾部增量来时会从这里接着走
+          state.tailStartKey = recentBoundary || reflectKey(all[all.length - 1])
+        }
+      } else {
+        const cutoff = now - cfg.reflectRecentDays * 864e5
+        let recent = all.filter((r) => (Number(r.at) || 0) >= cutoff)
+        if (recent.length > batch) recent = recent.slice(-batch)
+        // 近期没有新话但库里有旧话时，先拿最近一批作为尾部锚点；剩下的再由头部回填。
+        if (!recent.length && all.length) recent = all.slice(-Math.min(batch, all.length))
+        if (recent.length) { chosen = 'recent'; windowRecords = recent }
+      }
     } else if (mode === 'backfill') {
       const boundary = state.tailStartKey || ''
       if (!state.backfill.done) {
@@ -4099,13 +4228,27 @@ function cleanDebtText(raw) {
       if (tailCandidates.length) {
         chosen = 'recent'
         windowRecords = tailCandidates.slice(0, batch)
-      } else if (mode === 'auto' && !state.backfill.done) {
-        const boundary = state.tailStartKey || ''
-        const cand = all.filter((r) => {
+      } else {
+        // 时间洞补漏：落在 [tailStartKey, throughKey] 区间内、但当时没被任何窗口覆盖的记录
+        // （典型来源：mem_import 导入的历史原话、时钟回拨）。每轮最多扫一批，处理完就不再重复。
+        const gap = all.filter((r) => {
           const k = reflectKey(r)
-          return (!state.backfill.lastKey || k > state.backfill.lastKey) && (!boundary || k < boundary)
+          if (state.tailStartKey && k < state.tailStartKey) return false
+          if (state.tail.throughKey && k > state.tail.throughKey) return false
+          if (reflectSeenHas(state, k)) return false
+          return true
         })
-        if (cand.length) { chosen = 'backfill'; windowRecords = cand.slice(0, batch) }
+        if (gap.length) {
+          chosen = 'recent'
+          windowRecords = gap.slice(0, batch)
+        } else if (mode === 'auto' && !state.backfill.done) {
+          const boundary = state.tailStartKey || ''
+          const cand = all.filter((r) => {
+            const k = reflectKey(r)
+            return (!state.backfill.lastKey || k > state.backfill.lastKey) && (!boundary || k < boundary)
+          })
+          if (cand.length) { chosen = 'backfill'; windowRecords = cand.slice(0, batch) }
+        }
       }
     }
     if (!windowRecords.length) {
@@ -4128,11 +4271,16 @@ function cleanDebtText(raw) {
     loadFacts()
     const firstAt = Number(first.at) || 0
     const lastAt = Number(last.at) || 0
-    const newFacts = facts.filter((f) => f && f.ns !== 'private' && Number(f.at) >= firstAt && Number(f.at) <= lastAt).slice(-10)
+    // newFacts 排除已死事实（被取代 / audit=no），并排除 private / isolated
+    const deadNow = supersededIds()
+    const newFacts = facts.filter((f) => reflectFactVisible(f) && !deadNow.has(f.id) && Number(f.at) >= firstAt && Number(f.at) <= lastAt).slice(-10)
       .map((f) => ({ id: f.id, text: clip(String(f.text || ''), 120), ref: f.ref || '', at: f.at || 0 }))
-    const health = await localTools.get('mem_health').execute({ sample: 10 })
+    // sample / k 透传（之前硬编码 10 / 5，调用方参数被忽略）
+    const sampleN = Math.max(1, Math.min(50, Number(args?.sample) || 10))
+    const kConf = Math.max(1, Math.min(30, Number(args?.k) || 5))
+    const health = await localTools.get('mem_health').execute({ sample: sampleN, include_private: false })
     if (signal?.aborted) return { ok: false, cancelled: true, error: '反思被用户活动打断，未写游标' }
-    const confRes = await localTools.get('mem_conflict').execute({ k: 5, include_private: false })
+    const confRes = await localTools.get('mem_conflict').execute({ k: kConf, include_private: false })
     if (signal?.aborted) return { ok: false, cancelled: true, error: '反思被用户活动打断，未写游标' }
     const factById = new Map(facts.map((f) => [f.id, f]))
     const conflicts = (confRes.pairs || []).map((p) => {
@@ -4144,11 +4292,14 @@ function cleanDebtText(raw) {
         note: (fa?.at && fb?.at && fa.at !== fb.at) ? '时间不同：可能只是后来改主意了；待确认，不自动写回' : '待确认，不自动写回',
       }
     })
-    const dreamRes = dream({ dryRun: true })
-    const mergeSuggestions = (dreamRes.sample || []).map((p) => {
-      const kf = factById.get(p.keep), df = factById.get(p.drop)
-      return { ...p, keepRef: kf?.ref || '', dropRef: df?.ref || '', keepAt: kf?.at || 0, dropAt: df?.at || 0 }
-    })
+    // 合并建议只看公开事实（dream 默认已排除 private/isolated，这里再兜一层）
+    const dreamRes = dream({ dryRun: true, includePrivate: false })
+    const mergeSuggestions = (dreamRes.sample || [])
+      .filter((p) => reflectFactVisible(factById.get(p.keep)) && reflectFactVisible(factById.get(p.drop)))
+      .map((p) => {
+        const kf = factById.get(p.keep), df = factById.get(p.drop)
+        return { ...p, keepRef: kf?.ref || '', dropRef: df?.ref || '', keepAt: kf?.at || 0, dropAt: df?.at || 0 }
+      })
     const runId = `r-${now.toString(36)}-${Math.random().toString(36).slice(2, 7)}`
     const dryRun = args?.dryRun === true
     const generatedAt = new Date(now).toISOString()
@@ -4187,11 +4338,15 @@ function cleanDebtText(raw) {
       ensureDir(reflectionsDir)
       reportFile = join(reflectionsDir, `${reflectStamp(now)}-${runId}.md`)
       atomicWrite(reportFile, body + '\n')
+      reflectSeenAdd(state, windowRecords.map((r) => reflectKey(r)))
       if (chosen === 'recent') {
         state.initialized = true
         if (!state.tailStartKey) state.tailStartKey = fromKey
-        state.tail.throughKey = toKey
-        state.tail.throughAt = lastAt
+        // 补漏窗口可能落在 throughKey 之前，游标只前进不后退
+        if (!state.tail.throughKey || toKey > state.tail.throughKey) {
+          state.tail.throughKey = toKey
+          state.tail.throughAt = lastAt
+        }
       } else {
         state.backfill.lastKey = toKey
         const boundary = state.tailStartKey || ''
@@ -4228,9 +4383,70 @@ function cleanDebtText(raw) {
     }
   }
 
+  // commit / dryRun 共用的图校验。
+  // 规则：
+  //  - keep / drop 必须存在且不同；同批内 keep 不重复、drop 不重复
+  //  - keep 必须仍是有效事实（没被别的条取代，且 audit !== 'no'）
+  //  - 不跨命名空间（keep.ns === drop.ns；'' 视作公开）
+  //  - drop 如果已被别的 keep 指向 → 一 drop 多 keep，禁止；若是同一个 keep 指过去 → 幂等，跳过
+  //  - keep 已经有 supersedes：同一个 drop → 幂等跳过；不同的 drop → 跳过（不覆盖已有明确关系，沿用旧行为）
+  //  - 不能成环：沿 supersedes 链从 drop 往回走不能回到 keep（同批多边合并后也要检查）
+  const commitValidate = (decisions) => {
+    loadFacts()
+    const byId = new Map(facts.map((f) => [f.id, f]))
+    const dead = supersededIds()
+    // 现有的「谁指向了谁」：dropId -> keepId（只统计 facts 里实际存在的边）
+    const pointedBy = new Map()
+    for (const f of facts) {
+      if (f.supersedes && byId.has(f.supersedes)) pointedBy.set(f.supersedes, f.id)
+    }
+    const plan = []
+    const skipped = []
+    const planned = new Map()
+    const seenKeep = new Set()
+    const seenDrop = new Set()
+    for (let i = 0; i < decisions.length; i++) {
+      const d = decisions[i] || {}
+      const keep = String(d.keep ?? d.new ?? '').trim()
+      const drop = String(d.drop ?? d.old ?? '').trim()
+      if (!keep || !drop || keep === drop) return { ok: false, error: `decisions[${i}] 需要不同的 keep / drop 事实 id` }
+      if (!byId.has(keep) || !byId.has(drop)) return { ok: false, error: `decisions[${i}] 找不到事实 id：${!byId.has(keep) ? keep : drop}` }
+      if (seenKeep.has(keep)) return { ok: false, error: `decisions[${i}] 同一条 keep 重复出现：${keep}` }
+      if (seenDrop.has(drop)) return { ok: false, error: `decisions[${i}] 同一条 drop 重复出现：${drop}` }
+      seenKeep.add(keep); seenDrop.add(drop)
+      const kf = byId.get(keep), df = byId.get(drop)
+      if (kf.audit === 'no') return { ok: false, error: `decisions[${i}] keep 已被审计判为无效：${keep}` }
+      if (dead.has(keep)) return { ok: false, error: `decisions[${i}] keep 已被取代，不能作为新版本：${keep}` }
+      if ((kf.ns || '') !== (df.ns || '')) return { ok: false, error: `decisions[${i}] 不能跨命名空间合并：keep(${kf.ns || 'public'}) / drop(${df.ns || 'public'})` }
+      // 幂等：已经有一条完全相同的边
+      if (kf.supersedes === drop) { skipped.push({ keep, drop, why: '已处理过（同一取代关系已存在）' }); continue }
+      if (kf.supersedes) { skipped.push({ keep, drop, why: `keep 已有明确的取代关系（${kf.supersedes}）` }); continue }
+      const owner = pointedBy.get(drop)
+      if (owner && owner !== keep) return { ok: false, error: `decisions[${i}] drop 已被 ${owner} 指向，不能一 drop 多 keep：${drop}` }
+      // 环检查：从 drop 沿 supersedes 链往上走，不能回到 keep（要把同批已规划的边也算进去）
+      let cur = drop
+      const walked = new Set()
+      let cycle = false
+      while (cur && !walked.has(cur)) {
+        walked.add(cur)
+        if (cur === keep) { cycle = true; break }
+        const plannedEdge = planned.get(cur)
+        if (plannedEdge) { cur = plannedEdge.drop; continue }
+        const cf = byId.get(cur)
+        if (!cf || !cf.supersedes) break
+        cur = cf.supersedes
+      }
+      if (cycle) return { ok: false, error: `decisions[${i}] 会形成取代环：${keep} → ${drop}` }
+      plan.push({ keep, drop, reason: String(d.reason || '').slice(0, 200) })
+      planned.set(keep, { drop })
+      pointedBy.set(drop, keep)
+    }
+    return { ok: true, plan, skipped }
+  }
+
   reg({
     name: 'mem_reflect',
-    description: '反思与核对记忆：report（默认，只读汇总 health/冲突/合并建议/近期回顾，留报告和游标）、merge（合并重复，默认试跑）、recap（周期回顾 Markdown）、commit（显式确认后挂 supersedes，不改文件就传 dryRun:true）。默认本地规则、不调模型。',
+    description: '反思与核对记忆：report（默认，汇总 health/冲突/合并建议/近期回顾，写报告和游标；dryRun:true 才完全不落盘）、merge（合并重复，默认试跑）、recap（周期回顾 Markdown）、commit（显式确认后挂 supersedes，不改文件就传 dryRun:true）。默认本地规则、不调模型。',
     parameters: {
       type: 'object',
       properties: {
@@ -4287,43 +4503,39 @@ function cleanDebtText(raw) {
       try {
         const action = String(args?.action || 'report')
         if (action === 'report') return await runReflectReport(args, null)
-        if (action === 'merge') return await localTools.get('mem_dream').execute({ dryRun: args?.dryRun !== false })
+        if (action === 'merge') return await localTools.get('mem_dream').execute({ dryRun: args?.dryRun !== false, includePrivate: false })
         if (action === 'recap') return await localTools.get('mem_recap').execute({ days: args?.days, save: args?.save })
         if (action === 'commit') {
-          if (args?.dryRun === true) {
-            const d = Array.isArray(args?.decisions) ? args.decisions : []
-            return { ok: true, action: 'commit', dryRun: true, wouldApply: d.length, applied: 0, skipped: 0 }
-          }
           const decisions = Array.isArray(args?.decisions) ? args.decisions : []
-          loadFacts()
-          const byId = new Map(facts.map((f) => [f.id, f]))
-          const updates = []
-          for (let i = 0; i < decisions.length; i++) {
-            const d = decisions[i] || {}
-            const keep = String(d.keep ?? d.new ?? '').trim()
-            const drop = String(d.drop ?? d.old ?? '').trim()
-            if (!keep || !drop || keep === drop) return { ok: false, error: `decisions[${i}] 需要不同的 keep / drop 事实 id` }
-            if (!byId.has(keep) || !byId.has(drop)) return { ok: false, error: `decisions[${i}] 找不到事实 id：${!byId.has(keep) ? keep : drop}` }
-            if (updates.some((u) => u.keep === keep)) return { ok: false, error: `decisions[${i}] 同一条 keep 重复出现：${keep}` }
-            updates.push({ keep, drop, reason: String(d.reason || '').slice(0, 200) })
+          if (!decisions.length) return { ok: false, error: 'commit 需要 decisions：[{keep,drop,reason?}]（显式确认过的取代关系）' }
+          // dryRun 与真实执行共用同一套图校验，返回值一致（wouldApply === 真实 applied；skipped 同口径）
+          const checked = commitValidate(decisions)
+          if (!checked.ok) return checked
+          const { plan, skipped: preSkipped } = checked
+          if (args?.dryRun === true) {
+            return {
+              ok: true, action: 'commit', dryRun: true,
+              wouldApply: plan.length, applied: 0, skipped: preSkipped.length, total: decisions.length,
+              skippedDetails: preSkipped,
+            }
           }
-          if (!updates.length) return { ok: false, error: 'commit 需要 decisions：[{keep,drop,reason?}]（显式确认过的取代关系）' }
+          if (!plan.length) {
+            return { ok: true, action: 'commit', applied: 0, skipped: preSkipped.length, total: decisions.length, file: factsFile, skippedDetails: preSkipped }
+          }
           const at = Date.now()
-          const patch = new Map(updates.map((u) => [u.keep, u]))
-          let applied = 0, skipped = 0
+          const patch = new Map(plan.map((u) => [u.keep, u]))
           const out = facts.map((f) => {
             const u = patch.get(f.id)
             if (!u) return f
-            if (f.supersedes) { skipped++; return f }
-            applied++
             return { ...f, supersedes: u.drop, tidiedBy: 'reflect-commit', tidiedAt: at, ...(u.reason ? { commitReason: u.reason } : {}) }
           })
-          if (applied) {
-            saveFacts(out, factsCorrupt)
-            facts = out
-            factsAt = 0
+          saveFacts(out, factsCorrupt)
+          facts = out
+          factsAt = 0
+          return {
+            ok: true, action: 'commit', applied: plan.length, skipped: preSkipped.length,
+            total: decisions.length, file: factsFile, skippedDetails: preSkipped,
           }
-          return { ok: true, action: 'commit', applied, skipped, total: updates.length, file: factsFile }
         }
         return { ok: false, error: `未知 action：${action}（支持 report / merge / recap / commit）` }
       } catch (e) {

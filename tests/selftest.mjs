@@ -47,8 +47,9 @@ const fire = (type, text, kind) => sessionEventHandler({ id: 'sess-test-1' }, {
 })
 
 // ── 基础：注册与注入
-const EXPECTED = ['mem_note', 'mem_recall', 'mem_read', 'mem_status', 'mem_intend', 'mem_diary', 'mem_exp', 'mem_timeline', 'mem_import', 'mem_export', 'mem_reflect', 'mem_mood', 'mem_mark', 'mem_days', 'mem_greet', 'mem_night', 'mem_fridge', 'mem_anniv', 'mem_distill', 'mem_letter', 'mem_poem']
-ok(EXPECTED.every((n) => tools.has(n)), `21 个工具全部注册（缺 ${EXPECTED.filter((n) => !tools.has(n)).join(',') || '无'}）`)
+const EXPECTED = ['mem_chain', 'mem_note', 'mem_recall', 'mem_glance', 'mem_card', 'mem_card_used', 'mem_recall_used', 'mem_rule_used', 'mem_read', 'mem_status', 'mem_intend', 'mem_diary', 'mem_exp', 'mem_distill', 'mem_mood', 'mem_timeline', 'mem_import', 'mem_export', 'mem_letter', 'mem_poem', 'mem_mark', 'mem_days', 'mem_greet', 'mem_night', 'mem_fridge', 'mem_anniv', 'mem_backup', 'mem_restore', 'mem_search', 'mem_reflect', 'mem_vault']
+ok(EXPECTED.length === 31 && EXPECTED.every((n) => tools.has(n)), `31 个工具全部注册（缺 ${EXPECTED.filter((n) => !tools.has(n)).join(',') || '无'}）`)
+ok(tools.size === 31, `对外注册的工具数正好是 31（实际 ${tools.size}）`)
 ok(!['mem_health', 'mem_dream', 'mem_conflict', 'mem_recap', 'mem_distill_review', 'mem_distill_undo'].some((n) => tools.has(n)), '旧的拆分工具名不再暴露，统一收进 mem_reflect / mem_distill')
 ok(injected.length === 1, '注入卡已注册')
 ok(card().includes('多轨记忆'), '注入卡有内容')

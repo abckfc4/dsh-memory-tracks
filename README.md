@@ -9,7 +9,7 @@ DSH 的上下文压缩会把一段对话折成摘要。折完之后，模型手�
 **English TL;DR** — Local-first durable memory for DeepSeek Harness: raw transcripts stay on disk and can be recalled verbatim, facts carry a `ref` back to the source quote, and `mem_reflect` produces evidence-backed review reports with persisted cursors. 31 tools · no external model required · MIT.
 
 <p align="center">
-  <a href="https://github.com/abckfc4/dsh-memory-tracks/releases/tag/v1.0.0"><img alt="GitHub release" src="https://img.shields.io/github/v/release/abckfc4/dsh-memory-tracks"></a>
+  <a href="https://github.com/abckfc4/dsh-memory-tracks/releases/tag/v1.0.2"><img alt="GitHub release" src="https://img.shields.io/github/v/release/abckfc4/dsh-memory-tracks"></a>
   <a href="LICENSE"><img alt="License: MIT" src="https://img.shields.io/badge/license-MIT-blue.svg"></a>
   <img alt="Node >= 22" src="https://img.shields.io/badge/node-%3E%3D22-3c873a">
   <img alt="DSH plugin" src="https://img.shields.io/badge/DSH-plugin-8b5cf6">
@@ -48,6 +48,7 @@ dsh plugin --profile desktop add /path/to/dsh-memory-tracks
 > allowBuilds:
 >   onnxruntime-node: true
 >   protobufjs: true
+>   sharp: true
 > ```
 >
 > 这是 `@huggingface/transformers` 本地语义依赖的安装授权；不开启语义检索时，其余记忆功能照常工作。
@@ -89,7 +90,7 @@ dsh plugin --profile desktop add /path/to/dsh-memory-tracks
 | `mem_letter` | 写信 / 翻信件抽屉（write / list / read） |
 | `mem_poem` | 用某天原话拼一首打油诗，只摘不改字，每行带 `rid` |
 | `mem_distill` | 统一入口：`action=run` 归纳候选规则（需显式开启外部模型），`action=review` 审核，`action=undo` 撤销 |
-| `mem_reflect` | 统一入口：`action=report` 反思报告/体检/矛盾/合并建议（默认只读），`merge` 去重合并，`recap` 阶段回顾，`commit` 仅在显式 `decisions` 下写入取代关系 |
+| `mem_reflect` | 统一入口：`action=report` 反思报告/体检/矛盾/合并建议（写报告和游标，`dryRun:true` 才完全不落盘），`merge` 去重合并，`recap` 阶段回顾，`commit` 仅在显式 `decisions` 下写入取代关系 |
 | `mem_mood` | 八维情绪状态（带半衰期），返回「此刻该怎么说」 |
 | `mem_mark` | 钉一个里程碑 |
 | `mem_days` | 起始日、天数、原话/事实/里程碑/日记/经验计数 |
@@ -105,12 +106,14 @@ dsh plugin --profile desktop add /path/to/dsh-memory-tracks
 
 ### 反思：从尾部拆起，再回填历史
 
-`mem_reflect` 默认只读、只跑本地规则：
+`mem_reflect` 默认只跑本地规则；`report` 会把报告和游标写进 `reflections/`，要完全不落盘请传 `dryRun: true`：
 
 - **第一次**取最近 `reflectRecentDays` 天（默认 3 天）的尾部原话，留下 `tail` 和 `tailStartKey`；之后新原话只从 `tail` 后面增量取。
-- **历史回填**在没有新尾部时，从最早还没反思过的原话开始按时间追，追到 `tailStartKey` 为止，不重复已做过的尾部。
-- 游标、每日完成次数、上次运行记录存在 `reflections/state.json`；每次报告存到 `reflections/<时间>-<runId>.md`。`dryRun: true` 不写任何反思痕迹。
-- 私密记录（`ns=private` / `ns=isolated`）不进摘要；健康、冲突、合并建议里的每条都带事实 id，`highlights` 只放用户原话和 `rid`/时间，方便回原文核对。
+- **历史回填**在没有新尾部时，从最早还没反思过的原话开始按时间追，追到 `tailStartKey` 为止，不重复已做过的尾部；首次显式传 `mode: "backfill"` 也直接走回填。
+- **时间洞补漏**：落在已处理区间里、但当时没被任何窗口覆盖的迟到记录（例如 `mem_import` 导入的历史原话）会在下一轮自动补上，不会重复处理。
+- 游标、每日完成次数、上次运行记录存在 `reflections/state.json`；每次报告存到 `reflections/<时间>-<runId>.md`。`dryRun: true` 不写任何反思痕迹。`state.json` 损坏时先改名备份（`state.json.corrupt-*`）并写告警，再重置游标，不静默丢进度。
+- 同一进程内同时只允许一次 `report` 在跑（手动与自动共用），并发请求会返回 `status: "busy"`，不会重复计数。
+- 私密记录（`ns=private` / `ns=isolated`）不进摘要、不进健康抽检、不进合并建议，也不会被 `merge` / `commit` 跨命名空间合并；健康、冲突、合并建议里的每条都带事实 id，`highlights` 只放用户原话和 `rid`/时间，方便回原文核对。
 - 默认每天最多完成 2 次（1 次尾部增量 + 1 次历史回填），每次最多 200 条；没有新料会返回 `status: "nothing"`；到上限返回 `status: "limit"`，不写游标。
 - 自动触发只在空闲 `reflectIdleMinutes` 分钟后跑（默认 15 分钟），用户活动会中止当前批次并重排；被中止的一轮不写游标、不占次数，连续被打断会自动退避。`reflectAuto: false` 可关闭。
 - `merge` 默认试跑；`commit` 必须由调用方明确给出 `decisions: [{ keep, drop, reason? }]`，才会给保留的旧事实挂 `supersedes` 和 `tidiedBy: "reflect-commit"`，不会为了“整理”自动改事实。
