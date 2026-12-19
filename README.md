@@ -21,13 +21,13 @@ DSH 的上下文压缩会把一段对话折成摘要。折完之后，模型手�
 
 ## 安装
 
-先克隆仓库：
+直接装 npm 包：
 
 ```bash
-git clone https://github.com/abckfc4/dsh-memory-tracks.git
+dsh plugin --profile desktop add dsh-memory-tracks
 ```
 
-直接通过 GitHub 作为 bundle 安装：
+或者通过 GitHub 作为 bundle 安装：
 
 ```bash
 dsh plugin --profile desktop add github:abckfc4/dsh-memory-tracks
@@ -36,10 +36,21 @@ dsh plugin --profile desktop add github:abckfc4/dsh-memory-tracks
 也可以克隆到本地后安装目录：
 
 ```bash
+git clone https://github.com/abckfc4/dsh-memory-tracks.git
 dsh plugin --profile desktop add /path/to/dsh-memory-tracks
 ```
 
 或在 DSH 的 `plugin_manager` 里用 `install_bundle` 指向这个目录。装完重启一次宿主。
+
+> **pnpm 11 首次安装提示 `ERR_PNPM_IGNORED_BUILDS`？** 这不是包缺失。pnpm 11 会拦下依赖的安装脚本，需要你在该 profile 里放行，然后重跑安装命令。在 DSH 插件管理界面批准它列出的待处理构建，或在该 profile 的 `pnpm-workspace.yaml` 中加上：
+>
+> ```yaml
+> allowBuilds:
+>   onnxruntime-node: true
+>   protobufjs: true
+> ```
+>
+> 这是 `@huggingface/transformers` 本地语义依赖的安装授权；不开启语义检索时，其余记忆功能照常工作。
 
 ## 数据放在哪
 

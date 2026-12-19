@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.0.1
+
+- 文档补充 pnpm 11 首次安装的 `ERR_PNPM_IGNORED_BUILDS` 说明（`allowBuilds` 需放行 `onnxruntime-node` / `protobufjs`）；同步 `allowScripts` 到 `@huggingface/transformers` 实际使用的 `onnxruntime-node@1.30.0` / `sharp@0.35.6` / `protobufjs@7.6.6`。
+
 ## 1.0.0
 
 - 新增统一反思工具 `mem_reflect`：`report`（本地只读体检 + 冲突 + 合并建议 + 带 ref 的原话证据）、`merge`（默认试跑）、`recap`、`commit`（必须显式给出 `decisions` 才写 `supersedes`）。
