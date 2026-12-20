@@ -1,10 +1,14 @@
 ![左边：一份被压得很短的摘要；右边：同一个窗口里，摘要旁边放着一本还能翻回原句的原文册。](preview.svg)
 
+# 多轨记忆（dsh-memory-tracks）
+
+> 压缩可以降采样，原文不许消失。
+
+**发行状态**：当前版本 **v1.1.0**（大众核心档与自选开关、开箱自检、数据安全与恢复、性能与索引、本地可视化工作台、文档重排）。验收记录见 [RELEASE-CHECKLIST.md](RELEASE-CHECKLIST.md)。
+
 ## 它解决什么
 
-上下文一压缩，模型拿到的是一份**摘要**——结构和取舍由摘要生成器决定。压缩因此变成一扇**单向门**：过了门，原话再也回不来。
-
-多轨记忆不做「更多记忆」，只做一件事：**让压缩变成降采样**。
+上下文一压缩，模型拿到的是一份**摘要**——原话回不来了。多轨记忆不做「更多记忆」，只做一件事：**让压缩变成降采样**。每条原话和每件记下的事都留在本地公开格式里，压缩、重启、换进程之后仍能用一句话把原话一字不差捞回来，并指出每条事实出自哪句原话。
 
 | 轨道 | 落在哪 | 压缩够得着吗 |
 |---|---|---|
@@ -12,42 +16,59 @@
 | 原文轨 `raw/日期/会话.jsonl` | 本地文件 | 折不掉 |
 | 事实轨 `facts.jsonl` | 本地文件 | 折不掉 |
 
-## 三条轨道
+## 大众核心（`edition: core`，14 个工具）
 
-1. **原文轨**：用户和助手的原话逐条追加进 JSONL，不摘要、不切碎。公开格式，记事本可以打开。
-2. **事实轨**：一行一条事实/教训/决定，带 `ref` 指回原话，带 `supersedes` 指回它取代的那条。**取代不删**——旧的留在文件里，只是不再生效，这样「为什么变了」还能查。
-3. **注入卡**：每轮一小段（默认 400 字以内）：数据在哪、怎么查、还欠着哪笔账。
+面向普通用户，推荐默认面。安装、最小配置、5 分钟上手、备份恢复、常见问题见 [README](../README.md)。
 
-## 工具（31 个）
+| 工具 | 作用 |
+|---|---|
+| `mem_note` | 记一条事实/决定/教训/原则/偏好；可带 `ref` 与 `supersedes`（取代不删） |
+| `mem_recall` | 按字面同时搜原文轨与事实轨，每条带 `rid`；默认跳过被取代、`audit: "no"`、`expired` 的旧事实 |
+| `mem_glance` | 一句话快速找最相关的几条事实 |
+| `mem_read` | 按 `rid` 取回原话，一个字都不摘要 |
+| `mem_status` | 开箱自检：档位与工具数、数据目录是否可写、语义回忆状态、网页端口，以及条数与欠账 |
+| `mem_search` | 一句话搜遍原话、事实、日记、信、经验、里程碑 |
+| `mem_timeline` | 按天看原文轨 |
+| `mem_chain` | 顺着引用关系在事实、原话、方法卡、规律、原则之间走 |
+| `mem_reflect` | 反思与核对：`report`（默认，`dryRun: true` 才完全不落盘）、`merge`（默认试跑）、`recap`、`commit`（必须显式给 `decisions`） |
+| `mem_import` | 把 JSONL/JSON 历史原话导进原文轨，重复自动跳过 |
+| `mem_export` | 事实、线索、日记、经验打成可读 Markdown 包 |
+| `mem_backup` | 整目录备份成 `.tgz`（落在 `<dir>/backup/`，清空前先拷出去） |
+| `mem_restore` | 只补缺不覆盖的恢复（`.tgz`/`.tar.gz` 任意路径；解压目录限 `<dir>/backup/` 内） |
+| `mem_vault` | 打开本地只读记忆本页面（`http://127.0.0.1:<webPort>/memory`） |
 
-核心：`mem_note`（落笔）、`mem_recall`（原文 + 事实检索）、`mem_read`（按 rid 取原话）、`mem_glance`（一句话快速找相关事实）、`mem_status`（状态）、`mem_chain`（沿引用链走）、`mem_card` / `mem_card_used`（方法卡）、`mem_recall_used` / `mem_rule_used`（使用反馈）。
+`edition`（`'core' | 'full'`，过渡期默认 `full`）控制对外工具面：`core` 只注册以上 14 个，注入卡不提陪伴/实验能力，`owner` / `shadow` / 自动归纳强制关闭；`full` 保留 35 个工具（core 14 + 进阶整理 7 + 陪伴与个人记录 10 + 实验 4）。完整工具表、陪伴、shadow-run、billion-context 只读导入、单 owner 压缩引擎、反思细节、M3 安全细节、M4 性能与索引、完整配置，见 [进阶与实验文档](ADVANCED.zh.md)（英文：[ADVANCED.md](ADVANCED.md)）。
 
-记录与整理：`mem_intend`（未结线索）、`mem_diary`（日记）、`mem_exp`（经验）、`mem_timeline`（按天原文）、`mem_import`（导入）、`mem_export`（导出）、`mem_letter`（信）、`mem_poem`（拼诗）、`mem_distill`（`action=run/review/undo`，可选候选规则归纳）、`mem_reflect`（`action=report/merge/recap/commit`：体检 + 重复合并 + 阶段回顾 + 显式提交取代关系）、`mem_backup` / `mem_restore`（备份恢复）、`mem_search`（全库搜）、`mem_vault`（本地记忆本页面）。旧拆分工具 `mem_dream`、`mem_health`、`mem_conflict`、`mem_recap`、`mem_distill_review`、`mem_distill_undo` 已收进这两个统一入口，不再单独注册。
+## 数据与隐私边界
 
-反思默认只跑本地规则（`report` 会写报告与游标，`dryRun:true` 才完全不落盘）：首次取最近 3 天尾部，之后在无新尾部时从最早未反思原话回填到尾部起点；`reflections/state.json` 留 `tail`、`tailStartKey`、`backfill` 游标与每日计数，每次报告写入 `reflections/<时间>-<runId>.md`。每天默认最多 2 次（1 次尾部 + 1 次历史回填）、每次约 200 条；空闲 15 分钟才启动，用户活动会中止批次且不写游标，连续打断自动退避。私密记录跳过摘要，结果带事实 id/ref，`commit` 必须有显式 `decisions` 才写 `supersedes`。
-
-情绪与日常：`mem_mood`（八维情绪）、`mem_mark`（里程碑）、`mem_days`（日子计数）、`mem_greet`（问候）、`mem_night`（晚安曲）、`mem_fridge`（旧话）、`mem_anniv`（纪念日）。
-
-## 网络与依赖
-
-- 核心只使用本地文件；不接管宿主的压缩引擎。
-- 语义检索依赖 `@huggingface/transformers`（正式依赖）和随仓库自带的小模型 `Xenova/bge-small-zh-v1.5`（MIT）；模型在本机推理，不联网下载；缺失或装不上会退回纯字面检索。
-- 可选自动归纳默认关闭；开启并配置 API Key 后才会调用你指定的模型服务。
-- 除上述可选能力外，不向外部发送数据，也不保存任何内置密钥；密钥通过环境变量或本机文件提供。
+- **本地优先**：默认只读写本地文件，不向外部发送数据；没有内置密钥。数据目录默认 `~/.dsh/memory-tracks/`，可用 `dir` 改；与 DSH profile 完全分离，卸载不删数据。
+- **例外只有你显式开启的**：自动归纳（`autoDistill` / `distillDaily`，默认关，仅 `full`，需配置 API Key）会调用你指定的 DashScope 兼容接口；单 owner 压缩引擎（`owner: true`，默认关，仅 `full` 实验能力）摘要走你当前配置的模型路由、产生真实模型调用。两者 `core` 下强制关闭。
+- **可选语义检索**：运行库 `@huggingface/transformers` 是可选 peer dependency，模型 `Xenova/bge-small-zh-v1.5`（MIT）的权重不再随包分发；使用者自行下载后放到 `<数据目录>/models/` 或 `autoRecallModelCache`，由本机推理，插件不联网下载。缺运行库或模型时自动退回字面匹配，`mem_status` 写明原因，核心工具照常可用；目录、默认 `q8` 与校验见 `models/README.md`。
+- **不夸「绝对安全」**：数据是本机明文 JSONL，能读目录的人就能读内容，没有静态加密；`ns=private` / `ns=isolated` 只是插件内过滤（不进自动报告、健康抽检与合并建议），不是加密。
+- **不删 / 可恢复**：原文轨永不自动删（超过 `maxRawDays` 的旧日期压缩进 `archive/`，校验成功才移走）；事实被取代不删；`mem_restore` 只补缺、不覆盖、不删除；备份包在数据目录内，清空前先拷出；删掉数据目录即归零。
+- **升级/降级**：1.1.0 直接读 v1.0.2 数据、无需迁移；用回旧版也能读新版写的数据（`raw/`、`facts.jsonl` 格式未变）。
+- 默认不接管宿主压缩引擎。
 
 ## 数据放在哪
-
-默认 `~/.dsh/memory-tracks/`，可在配置里改 `dir`：
 
 ```
 memory-tracks/
 ├─ raw/2026-11-25/<会话>.jsonl   原文，逐条追加
 ├─ archive/2026-11.jsonl.gz      旧日期归档（校验通过后才移出 raw/）
 ├─ facts.jsonl                   事实，一行一条，带 ref / supersedes
-├─ diary/                        日记
-├─ experiences/                  经验
-├─ cards/                        方法卡
-└─ models/                       可选本地语义模型
+├─ backup/                       mem_backup 的 .tgz（在数据目录内，清空前先拷出去）
+├─ index/raw-index-v1.jsonl      可重建的索引缓存（不是数据，删掉会自动重建）
+├─ diary/  experiences/  cards/  日记、经验、方法卡
+├─ reflections/  export/  trace/ 反思报告与游标、导出包、实验产出
+└─ models/README.md              可选本地语义模型的空位、下载与校验说明（不含权重）
 ```
 
 删掉这个目录就等于从零开始，不会污染任何宿主状态。
+
+## 延伸阅读
+
+- [README](../README.md)：5 分钟上手、最小配置、备份恢复、常见问题
+- [ADVANCED.zh.md](ADVANCED.zh.md) / [ADVANCED.md](ADVANCED.md)：进阶与实验（中 / 英）
+- [DETAIL.md](DETAIL.md)：English version of this page
+- [RELEASE-CHECKLIST.md](RELEASE-CHECKLIST.md)：发行候选验收清单
+- [CHANGELOG.md](../CHANGELOG.md)：变更记录（1.1.0 发行说明）

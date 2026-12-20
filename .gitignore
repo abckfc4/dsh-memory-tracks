@@ -4,3 +4,10 @@ node_modules/
 *.tgz
 eval/
 .DS_Store
+
+# JiuwenSwarm runtime file operation logs
+.agent_history/
+
+# 本地测试/打包临时产物（不进仓库）
+pack-*.json
+_consumer/

@@ -1,5 +1,106 @@
 # Changelog
 
+> 发行状态：当前发行版 **v1.1.0**。下面 M6 与 M1–M5 条目保留为 1.1.0 所含功能的开发记录；各里程碑里旧的版本号、候选或未发布快报只描述当时状态。原 1.0.3 内部候选从未发布，因新增工作台及发布前复核修补升为 1.1.0。
+
+## 1.1.0
+
+- **正式发行**：版本 `1.1.0`，瘦身包约 670 KB、零 ONNX 权重；工作台发行状态显示「1.1.0 已发布」。发布前缓存判定、恢复来源、宿主自动发现与工作台状态文案均已同步；最终归档大小与 SHA-256 以候选旁 `SHA256SUMS.txt` 为准。
+
+- **缓存判定加固 / 年轮页状态码**：`facts.jsonl` 与事实使用计数缓存改用 BigIntStats 的纳秒 mtime/ctime + size + inode 版本；`source-shadow` 的消息索引、旧 `messages.jsonl` 与 `blocks.jsonl` manifest 缓存同样升级，即使回拨 mtime 且保持同大小，快速覆盖也会因 ctime 变化重读。避免粗粒度文件时间下误命中旧缓存；未生成年轮时 `/`、`/vault` 返回 404 而非 500。
+- **恢复源收紧**：`mem_restore` 对目录型来源要求位于 `<dir>/backup/` 之内（错误码 `EOUTSIDEBACKUP`）；`.tgz/.tar.gz` 文件仍可从用户指定位置恢复。备份只补缺不覆盖的规则不变。
+- **宿主发现去掉 Windows 路径写死**：`loadHostModules` 新增 Electron `resources/app.asar`、`app.asar.unpacked` 与 macOS `Contents/Resources` 候选；`tests/owner.test.mjs` 不再硬编码某台机器的宿主路径，显式 `DSH_HOST_NODE_MODULES` 仍优先，本机未设环境变量自动发现 190/0。
+- **语义模型不再随包分发**：删除 `models/Xenova/bge-small-zh-v1.5/` 的 ONNX 权重与分词文件（解压约 119.3 MB），`models/` 只留 `README.md` 空位、下载来源、目录结构与 SHA-256。`@huggingface/transformers` 从 `optionalDependencies` 改为可选 peer dependency，不会随核心安装自动拉取。默认 `autoRecallDtype` 改为 `q8`（用户自备约 24 MB）；缺运行库或权重时继续字面模式并写明原因，插件不自动联网下载。核心功能与测试不依赖模型文件。
+- **版本升位**：由未发布的 1.0.3 内部候选升为 1.1.0；`package.json`、工作台 `meta`、README、详情/进阶文档、验收清单和测试断言同步；已发布基线仍为 v1.0.2。
+- **发布前隐私复核**：`/api/wb/*` 的事实列表、详情和关系图统一按「isolated 永不可见，private 仅显式 `include_private=1` 时可见」过滤；旧 `/memory` 页面同样隐藏隔离事实，旧 `/memory/edit` 拒绝改写隔离事实。工作台回归新增 13 项到 132 项，独立全量重跑 **1061 项通过、0 失败**。
+- **验收说明**：以下 M6 与 M1–M5 明细保留为 1.1.0 所包含的功能记录；先前关于 1.0.3 候选的描述是历史命名，不代表曾发布 1.0.3。
+
+## M6（大众版可视化工作台 + 功能自选界面）
+
+- **本地工作台 `/ui`**（新增 `lib/workbench.mjs`、`ui/workbench.html`、`ui/workbench.css`、`ui/workbench.js`，随 `package.json` `files` 的 `ui` 进包）：只监听 `127.0.0.1:<webPort>`（默认 18800），离线可用、无外部 CDN/字体/在线图标（图标全部内联 SVG/CSS），页面数据一律 JSON + `textContent` 渲染（不拼 HTML，防 XSS）。既有 `/memory`、`/vault` 等页面与全部工具行为不变；`/` 仍是年轮页。
+- **界面结构**：左侧唯一固定导航栏五张大卡 **总览｜功能开关｜记忆库｜自动整理｜数据与备份**；点大卡后主区顶部只排该类的**小类标签**（`role=tablist/tab`、`aria-selected`、←/→/Home/End 键盘切换、窄屏可用），不把全部区堆成一长页、不用右侧抽屉。
+  - **总览**：插件名、版本与发行状态（`1.1.0 已发布`）、档位、可用工具数、运行是否正常、数据目录可写、语义模式及字面回退原因、本地网页端口、最近自动整理结果；记忆结构速览（原话 → 事实/决定/教训 → 规律/经验；另有日记/信/里程碑）；关键计数、最近有效事实（非私密）；**记忆轨道图**（SVG 四列：被引用原话 / 有效事实 / 结构汇总，点击节点高亮 ref / supersedes 关联链）。
+  - **功能开关**：顶部窄栏说明「大众核心 14 项固定可用」（不混进开关行）；小类标签 **进阶整理 7｜个人记录 10｜实验功能 4**；每行：真实中文名、一句话用途、最右开关，点行原地展开依赖 / 关掉影响 / 当前状态 / 重载说明。开关真接线、真持久化（`<dir>/workbench-config.json`，原子写）、真有启停效果；关闭只停用不删数据；`edition` 只是初始预设不是硬上限——`core` 与 `full` 下 21 个自选模块都可以任意开关（即时注册/注销、重启保持），核心 14 项固定不可关。
+  - **记忆库**：小类标签 **原话时间线｜事实｜关系图**。原话按时间/角色呈现，点开看原文全文与关联事实；事实只展示当前有效内容（被取代 / `audit:no` / `expired` / 私密默认不摆出），支持按层与关键字筛选，点条目原地展开出处原话、取代链、支撑方法卡；原文轨永不改写。关系图与总览同一张轨道图（更大节点数上限）。
+  - **自动整理**：只读，不提供待办队列。显示反思模式（本地规则）、归纳模式（模型需 Key，未配置如实写不可用）、自动反思开关、今日次数/限额、最近结果、待合并对；日志来自真实 `organize-log.jsonl`（`dream` 真实写盘、`mem_reflect report`、`mem_reflect commit`、`auto-distill` 写盘才记，dryRun 不记）、`reflections/runs.jsonl`、`distill-daily.jsonl`，含依据的 keep/drop/runId、耗时、跳过/失败数与说明；不编造日志。
+  - **数据与备份**：小类标签 **存储位置｜备份恢复｜导入导出｜索引状态**。存储位置显示真实路径、总大小、目录明细与可写探针结果；备份恢复接 `mem_backup` / `mem_restore`（先 `dryRun` 预演给 `wouldAdd/skipped/sample`，写入必须勾选确认 `confirm:true`）；导入导出接 `mem_import` / `mem_export`（导入先预演、确认后写原文轨）；索引状态显示 `rawIndex.status()` 的真实 mode/cache/reason/路径/大小/行数/耗时，重建需确认且只重建 `index/` 缓存。
+- **功能开关持久化与工具注册**：新增配置项 `disabledModules`（字符串数组，只认 21 个自选模块工具名，未知/核心名忽略；旧配置不写即全开，35/14 行为不变）与数据目录文件 `<dir>/workbench-config.json`（v2：`{version:2, edition, overrides:{tool:true|false}, disabledModules:[...], updatedAt}`，原子写；文件优先于配置项）。**edition 只是初始预设**：未在 `overrides` 里的模块跟随 `edition` 预设（`core` 默认关、`full` 默认开）；用户在工作台拨过的模块写入 `overrides`，任意档位都即时生效、重启保持；旧 v1 文件（只有 `disabledModules` 列表）按「列表里的关、其余跟随预设」兼容读取。关闭：调用 `ctx.tools.register` 返回的 disposer 注销并从 `externalTools`/`localTools` 移除，同时 `execute` 兜底拦截（即使外部还持有旧 def 也返回「已在工作台关闭」）；开启：未注册则重新 register 即时生效（`effect: enabled-now`），仅定义未注册的极端情况返回 `needs-reload`。`mem_distill` / `mem_shadow_report` 的后台部分（`autoDistill`/`distillDaily`/`shadow`）只在启动时读取，页面如实提示需重载；`maybeDistill()` 也会在 `mem_distill` 关闭时跳过。
+- **本地接口 `/api/wb/*`**（仅 127.0.0.1，返回 JSON + `nosniff` / `no-referrer` / CSP `default-src 'self'`）：GET `meta|overview|modules|raw|raw/detail|facts|facts/detail|graph|organize|storage|backups|imports|exports|index`；POST `modules|backup|restore/plan|restore|import/plan|import|export|index/rebuild`。POST 必须带 `x-wb-request: 1`，带 `Origin` 时必须为 `http://127.0.0.1|localhost(:port)`，否则 403；请求体上限 64KB。静态资源 `/ui`、`/ui/workbench.{html,css,js}` 走精确白名单（`/ui/../`、未知文件 404），不提供任意文件读取。
+- **隐私**：`ns=private` / `ns=isolated` 原话与事实默认不返回、不进轨道图与计数；显式 `include_private=1` 只返回私密事实，隔离原话与隔离事实永不返回。旧 `/memory` 页面和编辑接口使用同一隔离边界。
+- **测试**：新增 `tests/workbench.test.mjs`（132 项；临时目录 + 临时端口 + 真实本地服务）：页面结构与文案、静态资源与路径安全、只读接口、事实/详情/关系图与旧 `/memory` 的隔离边界、XSS 载荷原样 JSON + 前端无 `innerHTML`、开关 API 持久化/即时生效/旧 def 拦截/重启保持/重新开启、403 防跨站、`core` 档下用户打开/关闭自选模块即时生效且重启保持、核心 14 项不可关、v1 配置文件兼容、旧配置 35 工具兼容、备份/恢复/导入/导出/索引重建与确认闸、真实 `mem_reflect` 后 `organize` 日志。独立全量回归：selftest 76、reflect 66、recall 13、edition 62、doctor 59、upgrade 57、safety 110、shadow 102、bili-import 120、owner 190、index 41、scale 34、workbench 132，共 1062 项通过。
+- **文档**：README 增「本地工作台」小节与数据目录表 `workbench-config.json` / `organize-log.jsonl`；`docs/ADVANCED.zh.md` / `docs/ADVANCED.md` 增「功能开关（disabledModules / 工作台开关）」说明；版本号统一为 1.1.0。
+- **已知限制**：开关即时生效依赖宿主 `ctx.tools.register` 返回 disposer（真实宿主返回 `() => void`；测试假 ctx 若不返回 disposer 则只能靠 `execute` 兜底拦截，页面会如实显示「注册表未移除，调用会被拦截」）；`workbench.html` 为静态壳，实际内容由 JS 渲染，禁用 JS 时仅显示 noscript 提示；轨道图最多展示最近 60–80 条有效事实及被引用原话，更多内容以计数汇总；未做界面内编辑事实（改事实仍走 `/memory` 或 `mem_note` 取代链）。
+
+## M5（文档重排、发行候选打包验收与发布清单）
+
+- **README 面向大众重排**：首屏只讲大众核心（它是什么、给谁、5 分钟最快上手：安装 → 最小配置 → 说几句话 → 重启后取回原话与事实 → `mem_status` 自检 → 备份恢复 → 常见问题/排错）；实验/陪伴/迁移/性能等长篇说明移到新文档 `docs/ADVANCED.zh.md` / `docs/ADVANCED.md`（中英对应），内容不丢、有链接。配置项按「基本不用改 / 常见进阶 / 实验」分组，所有项都有默认值，最少只配 `dir`。
+- **隐私与边界写清**：默认本地读写、不联网；例外只有显式开启的自动归纳与单 owner 压缩引擎（均默认关、`core` 强制关）；不夸「绝对安全」（明文 JSONL、无静态加密）；删除/保留/恢复「只补缺不覆盖」、降级回滚路径。
+- **中英同步**：`docs/DETAIL.md` / `docs/DETAIL.zh.md` 改写为同一结构的插件详情页（大众核心 14 工具、数据与隐私、数据目录、延伸阅读）；`docs/ADVANCED.md` / `docs/ADVANCED.zh.md` 为对应的进阶与实验文档；过期版本/假已发布表述清理，统一写明 **1.0.3 未发布**、npm/GitHub 最新为 v1.0.2，徽章保持指向 v1.0.2 并补 npm 徽章。
+- **发行元数据**：`package.json` 描述更新为大众定位；`files` 补 `CHANGELOG.md`、`bench/gen-corpus.mjs`、`bench/m4-baseline.mjs`（`tests/scale.test.mjs` 依赖 `bench/gen-corpus.mjs`；`bench/results/` 含本机路径的基准原始数据不进包）；`keywords` 补 `verbatim`、`local-first`；版本仍 `1.0.3` 未发布。
+- **新增 `docs/RELEASE-CHECKLIST.md`**：候选版本/commit、M0–M4 快照与哈希、clean install、cold start、core/full 回归、doctor、数据升级/恢复证据、隐私/打包审查、用户批准闸门（tag、npm publish、宿主配置改动）。
+- **验收证据**（验收记录，不随包分发）：`npm pack` 临时 tgz 清单与 SHA-256；干净离线 consumer `npm install --offline --omit=optional --legacy-peer-deps <tgz>` 与 `--ignore-scripts` 日志；独立临时 `DSH_HOME` 用安装包走真实 DSH 0.3.0-rc.4 + 本地 mock 模型的冷启（core/14、可写、字面回退原因、端口监听、记录 → 重开进程 → recall/read 取回）；全部测试数字。
+- **未覆盖/风险**：pnpm 11 安装路径与真实语义模型加载仍未在本轮复验；冷启用本地 mock 模型（不联网下载模型）；1.0.3 未打 tag、未 npm publish、未 commit/push；真实用户数据目录未被测试触碰。
+
+## M4（性能、规模化与可重建索引）
+
+- **原文轨可重建索引**（新增 `lib/raw-index.mjs`）：磁盘缓存 `<dir>/index/raw-index-v1.jsonl`（首行版本头 `v/kind/builtAt`，其后每文件一行：`size/mtimeMs/lines/recs`），按文件粒度 `size+mtimeMs` 增量复用，记录预计算 grams；只读加速层，**绝不改写 `raw/` 或 `facts.jsonl`**。删除 `index/` 即自动重建；缓存损坏、半截写、字段缺失、版本不匹配均丢弃重建并在 `mem_status.index.reason` 给出原因；索引目录不可写时退化为仅内存索引（`cache: "unwritable"`），任何索引异常退回直接扫描原文件（`mode: "fallback"`），不抛错、不丢结果。构建/加载/落盘分片异步（每约 8ms 让出事件循环）。
+- **懒建 + 轻量清单**：启动不扫原文；`mem_status` 只做文件清单与行数（不解析 JSON），首次需要原文内容时才构建完整索引；`mem_status` 新增 `index` 诊断对象与渲染行「原文索引：… · 缓存 …（原因）」。本进程写 raw / 导入 / 归档后主动失效。
+- **热路径优化**（不改结果）：事实轨 bigram 与失效集合按 `facts.length` 缓存；`mem_recall` 复用索引预计算 grams；`mem_conflict` 与 `dream` 合并建议由 O(n²) 全对比较改为「稀有前缀过滤 + 倒排候选 + 完整集合核实」，输出顺序、对数、合并建议与旧实现逐项一致（同语料对照）。
+- **基准与语料**：新增 `bench/gen-corpus.mjs`（确定性 mulberry32，10,500 原话 / 3,200 事实 / 35 天；同 seed 逐字节一致；只写空目录并拒绝盘符根、家目录、仓库目录、系统目录、真实 `~/.dsh/memory-tracks`）与 `bench/m4-baseline.mjs`（1 预热 + N 次计时取 median/p95/max、冷进程单列、RSS/heap、逐用例事件循环延迟；输出 JSON+MD 到 `bench/results/`）。同机同语料 before（冻结 M3 快照）→ after：`mem_recall` 293.1→31.3ms、`mem_read` 216.3→13.0ms、`mem_timeline` 164.6→15.8ms、`mem_status` 108.7→12.8ms、`mem_glance` 35.6→13.5ms、`mem_reflect(report,dryRun)` 1830.1→227.5ms（均 median，runs=5），导出条目与字节数一致（2,048 条 / 210,113 字节，不截断）。
+- **测试**：新增 `tests/index.test.mjs`（41 项）与 `tests/scale.test.mjs`（34 项）；既有回归全部通过（合计 929 项，0 失败）。
+- **文档**：README 新增「性能与可重建索引（M4）」一节与 `index/` 数据目录条目；版本仍 1.0.3 未发布。
+- **已知边界/未覆盖风险**：事件循环延迟只在合成语料上测；单条超长记录仍同步解析；索引缓存约原文 7 成（万级 ~4.4 MB，未压缩）；每次操作仍做一次 stat 新鲜度检查（420 文件约 30ms），十万级文件数未测；只读目录用「index 被同名文件占位」模拟，未在真实只读卷验证；归档 `.gz` 需整文件解压。
+
+## M3（数据安全、升级/降级兼容、恢复闭环与并发边界）
+
+- **备份/恢复改为纯 Node .tgz**（新增 `lib/archive.mjs`，ustar + PAX，仅用 Node 内置 zlib/fs/stream，不新增依赖）：`mem_backup` / `mem_restore` 不再调用系统 `tar`，不再受 PATH 里 GNU tar 把 `C:/...` 当远程主机、或 bsdtar 参数差异影响；非 ASCII/超长路径写 PAX 头，中文/空格路径可备份可恢复；生成的包可被 Windows `bsdtar` 列出。
+- **`mem_restore` 安全与只补缺**：`.tgz` 先在内存解析并逐条校验路径后才写盘（不再先解压到临时目录）；拒绝 `../`、绝对路径、盘符、UNC、反斜杠、NUL 与链接/设备条目（整包拒绝，`code: "EUNSAFEPATH"`）；坏包（非 gzip/截断/校验和错/纯文本）返回 `code: "EBADARCHIVE"`，不崩不写；解压上限 2 GiB、条目上限 50000。只补缺不覆盖不删除；本地同名文件为 0 字节占位（启动预建的 `facts.jsonl` 等）且备份有内容时视为空缺补齐（新返回字段 `filled`）；写盘走 `<目标>.restore-tmp-*` + rename；部分失败返回 `{ error, failed }` 而不是抛错。
+- **`mem_backup` 加固**：先建 `backup/` 并写 probe 文件探真实可写（失败「备份目录不可写（…）」）；跳过 `backup/`、`.plugin-manager/`、`.memory-tracks.lock`、`*.tmp-*`；临时包写完后 rename；返回 `{ file, files, bytes, name }`。
+- **写入原子性与并发锁**：新增目录内跨进程锁 `<dir>/.memory-tracks.lock`（`O_EXCL`，5s 超时重试，15s 过期清理，Windows 删除挂起 `EPERM/EACCES/EBUSY` 也重试）；`appendLineSafe` 在文件末尾非换行时先补换行；`atomicWrite` 临时名加随机后缀并失败清理；`saveFacts` 锁内重读盘上事实、合并其它进程新追加的 id；`mem_note/mem_intend/mem_mark/mem_anniv` 的 id 加随机后缀（同毫秒并发不撞）；`mem_import` 批号加随机。实测单进程 40 并发 `mem_note` 与 3 进程×（25 事实+20 原话）均无丢失、无坏行、无锁/tmp 残留。
+- **不可写与坏数据**：数据目录被同名文件占位/不可写时，只读能力仍可用（`mem_status` 报 `dirWritable:false` + `dirError`，已加载事实仍可召回）；`mem_note` 返回 `{ok:false, reason}`，其余写工具（diary/exp/intend/mark/letter/mood/export/backup/import）返回 `{error: "…写不进去（code）"}`，不抛崩、不留半截文件；原文轨写入失败只记 warn。`facts.jsonl` 坏行/半截行、`raw/` 坏行/截断行：有效数据照常可查，坏行原样保留（再写一条、`mem_reflect commit` 覆写后仍在），原文轨不被悄悄重写。
+- **升级/降级兼容**：新增 `tests/upgrade.test.mjs`（57 项）与 `tests/fixtures/m3-v102/`（由 `git show HEAD:index.js` 原样固化的 v1.0.2 源码 `tests/fixtures/v102-index.js` 生成，内容全为虚构；生成脚本 `tests/make-m3-v102-fixture.mjs`）。验证新版 `full` 与 `core` 直接读 v1.0.2 数据（原话/rid、事实总数/有效/被取代、recall/glance/read/chain/card/search/timeline/export 一致），只读操作前后 `raw/` 与 `facts.jsonl` SHA-256 不变、无迁移标记；新版普通使用后 v1.0.2 回读不抛错且旧数据照常可读、还能继续写。
+- **卸载/重装**：新增 `tests/safety.test.mjs`（96 项，全部临时目录、不联网、不下载模型）：备份→拷出→清空→恢复→再检索闭环（中文/空格目录与 label）、恶意/坏包、PATH 前置失败 `tar.cmd` 仍能备份恢复、坏数据、不可写（同名文件占位/单文件只读）、单进程与跨进程并发、隔离 `DSH_HOME` 下用真实 DSH CLI 验证 `add link:…` → 加无关插件 → `remove` → `add link:…` 不影响其它插件、profile 内无数据目录、重装后同目录找回数据。
+- **文档**：README 新增「数据安全与恢复」「升级 / 降级兼容」「卸载 / 重装与数据目录」三节，数据目录表补 `backup/`；版本仍 1.0.3 未发布。
+- **已知边界/未覆盖风险**：Windows 目录 ACL 只读场景未纳入默认测试（本机 `chmod` 对目录无效，`icacls` 拒绝写会导致测试清理困难）；网络文件系统上的锁可靠性未验证；整表覆写与并发追加的最终行序可能与单进程不同；`mem_restore` 整包读入内存（2 GiB 上限）。
+
+## M2（开箱体验与自检）
+
+- `mem_status` 变为可读开箱诊断（不新增工具，仍读 `mem_status`；`core` 14 / `full` 35 不变）：
+  - 返回并渲染：当前 `edition` 与已注册对外工具数（`core` 14 / `full` 35，internal 旧别名不计）；数据目录是否可写（真写探针文件后删除，不可写写「不可写：<原因>」）；语义回忆状态；`127.0.0.1:webPort` 是否监听成功（被占用/绑定失败显示「被占用/不可用：<error.code 或 message>」并记 logger.warn）；保留原有原文轨/事实轨/欠账/自检统计。所有诊断项各自 try/catch，任何一项失败都不抛崩、不挡启动与核心工具。
+  - 语义回忆状态四态，如实报告且**不在 `mem_status` 里加载模型**：`已关闭`（`autoRecallSemantic=false`）、`尚未触发`（待首次自动回忆/抬眼时加载）、`已开启`、`字面模式：缺运行库/模型加载失败（<原因>）`（`ensureEmbApi` 失败原因保存在内存供诊断读取，后续检索仍退回字面）。
+  - `core` 下诊断文本不泄露隐藏工具名、陪伴/实验文案。
+- 开箱默认：最小配置只写 `dir`（或全默认）即可装载并跑 `note→recall→read→status`；`edition` 缺省仍 `full`。启动期建目录改为容错（建不了不抛，由 `mem_status` 报不可写）。
+- 新增 `tests/doctor.test.mjs`（57 项，假 ctx + 临时目录，不联网、不下载模型）：最小配置 core 装载与诊断字段/文本；语义四态（含 `testing.embedModule` 注入加载失败与成功）；数据目录不可写（apply 后把目录换成同名普通文件）与启动时目录即普通文件均不崩；端口被占用（先占端口再 apply 同 `webPort`）报 `EADDRINUSE`、释放后不残留句柄；最小 core 路径 `note→recall→read`（含 rid/ref）；`mem_status` 文本无隐藏工具名与内部文案。
+- 语义依赖可选化：`package.json` 把 `@huggingface/transformers` 从 `dependencies` 移到 `optionalDependencies`（核心安装不再被 onnxruntime-node/sharp 构建审批卡住；缺少时 `lib/embed.mjs` 照旧返回 `{ok:false}`，退回字面）。`npm pack --dry-run --json` 与隔离临时目录 `npm install --omit=optional` 实测核心可装载（14 工具、字面回退、诊断报缺运行库）。
+- README 补「开箱即用：不写 YAML 也能用」与可选语义增强安装说明；配置节拆为最小配置 / 完整配置。
+
+## M1（大众核心档门闩）
+
+- 新增配置项 `edition`（`'core' | 'full'`）：仅接受这两个字符串；缺省 / `undefined` / `null` 过渡期默认 `full`（保持现有 35 工具行为）；显式 `core` / `full` 生效；其它任何值（大小写不符、空串、数字、对象等）明确抛错，不静默放行成 `full`。
+- `core` 档只对外注册 14 个大众核心工具：`mem_note`、`mem_recall`、`mem_glance`、`mem_read`、`mem_status`、`mem_search`、`mem_timeline`、`mem_chain`、`mem_reflect`、`mem_import`、`mem_export`、`mem_backup`、`mem_restore`、`mem_vault`。未注册的工具既不进 `ctx.tools` 也不进内部 `localTools`（不可调用）；internal 旧别名照旧隐藏，仅 `mem_reflect` 内部用到的 4 个（`mem_health` / `mem_conflict` / `mem_dream` / `mem_recap`）保留在 `localTools`。`full` 档仍注册 35 个（core 14 + 进阶整理 7 + 陪伴与个人记录 10 + 实验 4），行为不变。
+- `core` 档不只是少注册：注入卡改用不含陪伴/实验工具的文案（不提 `mem_card` / 方法卡），压缩快照不带「心情」行；`owner: true`、`shadow: true`、`autoDistill: true`、`distillDaily: true` 在 `core` 下强制安全关闭（不挂 `ctx.compaction`、不注册 `llm/stream`、不写 `distill-state.json` / `distill-daily.jsonl`），空闲 `dream` 自动合并也不在 `core` 跑。通用 `autoRecall` / 自动反思默认照旧。
+- 新增 `tests/edition.test.mjs`：默认/undefined/null = full 且 35 个逐名匹配；显式 core 只 14 个逐名匹配且隐藏工具不可调用；full 仍 35 个；非法 edition 抛错；core 下 note/recall/read/status/export/search/timeline/chain/reflect/backup/restore/vault 最小路径可用；注入文本不泄露隐藏工具名与陪伴/实验文案；core 下 owner/shadow/自动归纳不安装（fake ctx 断言）。
+- README 标清大众核心 `core`(14) 与全功能兼容 `full`(35)（实验 4 个、陪伴 10 个为扩展、不进 core），新增「产品档位 edition」一节；版本徽章与发行文字对齐实际状态（HEAD 已发布 v1.0.2，1.0.3 未发布）。
+
+## 1.0.3（候选，未发布；已并入 1.1.0）
+
+> 1.0.3 汇总 M1–M5 的用户可见变化，**尚未发布**（npm 与 GitHub 最新为 v1.0.2）。升级无需迁移：直接读 v1.0.2 数据，也可降级回 v1.0.2 读同一目录；升级前建议先 `mem_backup` 并把包拷出数据目录。
+
+### 1.0.3 用户可见变化汇总（M1–M5）
+
+- **大众核心档（M1）**：新增 `edition: 'core' | 'full'`（过渡期默认 `full`）。`core` 只注册 14 个大众核心工具（`mem_note`、`mem_recall`、`mem_glance`、`mem_read`、`mem_status`、`mem_search`、`mem_timeline`、`mem_chain`、`mem_reflect`、`mem_import`、`mem_export`、`mem_backup`、`mem_restore`、`mem_vault`），注入卡不提陪伴/实验能力，`owner` / `shadow` / 自动归纳强制关闭；`full` 保留 35 个工具。非法 `edition` 明确抛错。新装用户建议显式写 `edition: core`。
+- **开箱体验与自检（M2）**：`mem_status` 变为可读诊断（档位与工具数、数据目录是否可写、语义回忆四态及退回字面原因、本地网页端口、条数与欠账），不加载模型；最小配置只写 `dir`（或全默认）即可用；`@huggingface/transformers` 移入 `optionalDependencies`，缺它时核心安装与核心工具不受影响（退回字面检索）。
+- **数据安全、升级与恢复（M3）**：`mem_backup` / `mem_restore` 改为纯 Node `.tgz`（不依赖系统 `tar`，支持中文/超长路径）；恢复只补缺不覆盖不删除，先在内存校验路径（拒绝穿越/绝对路径/盘符/UNC/链接，整包拒绝 `EUNSAFEPATH`；坏包 `EBADARCHIVE`），解压上限 2 GiB / 50000 条目；目录内跨进程写锁；坏行/半截行保留不丢、不重写原文；数据目录不可写时只读可用、写操作返回结构化错误；v1.0.2 数据直接读写、无需迁移、可降级回退；卸载/重装不删数据。
+- **性能与可重建索引（M4）**：新增原文轨可重建索引缓存 `index/raw-index-v1.jsonl`（可删、坏索引自动重建并给原因、不可写时仅内存索引、异常退回原文件扫描；绝不改写 `raw/` 或 `facts.jsonl`）；`mem_status` 新增 `index` 诊断；万级语料（10,500 原话 / 3,200 事实）下 `mem_recall` / `mem_read` / `mem_timeline` / `mem_status` / `mem_glance` 降至十毫秒级，`mem_reflect(report,dryRun)` 约 8 倍提速，结果与旧实现一致；代价是首次建索引一次性耗时与略增内存。
+- **文档与发行候选（M5）**：README 大众首屏、配置分组、中英同步文档（`docs/DETAIL*.md`、`docs/ADVANCED*.md`）、`docs/RELEASE-CHECKLIST.md`；`package.json` 描述/`files`/`keywords` 对齐；本条目汇总。
+
+### 1.0.3 明细（按里程碑）
+
+- 新增只读导入原型（billion-context → memory-tracks）：`mem_source_status`（只读报告 bili 源库状态与 `trace/` 是否已建、links 统计）、`mem_source_link`（按同 session 顺序精确对齐 raw 轨与 bili 文本组，默认 dry-run，`apply: true` 才写 `trace/blocks.jsonl`、`trace/links.jsonl`、`trace/messages.jsonl`；读 bili 活库走 SQLite 一致性快照，不改活库）、`mem_trace`（按 raw rid / uid / bili msg_id / bili ref 查链接与覆盖它的块）。实现位于 `lib/bili-import.mjs`、`lib/source-refs.mjs`、`lib/source-trace.mjs`，只读不写 bili 库与 raw 轨。
+- 新增 shadow-run 观察器（`lib/source-shadow.mjs`）：`shadow: true` 时才注册 `llm/stream` 旁听，只观察不改请求、不消费或改写流；每条请求的粗估数字与 id 计数只追加写入 `shadowDir`（默认 `<dir>/trace`）下的 `shadow.jsonl`，不落 prompt 正文。新增 `mem_shadow_report` 只读汇总请求数、would_rewrite 命中率、文本映射命中/歧义/未映射、token 与 prefix 重付粗估、id 空间对不上的会话，可按 `session` 过滤。新增配置项 `shadow`（默认关）与 `shadowDir`。
+- `mem_recall` 的事实轨过滤被取代的事实（`supersedes` 指向的旧条）与 `audit: "no"` 的事实，过滤在排序切片之前，`k` 条名额不被死条占掉；原话仍在 `facts.jsonl` 里可回查，原文轨不受影响。
+- 新增可选单 owner 压缩引擎（`lib/owner-engine.mjs`）：默认 `owner: false` 完全不挂载；仅 `owner: true` 时注册 `ctx.compaction` 并接管上下文压缩。`agent/pre-step` 摘要目标按「显式配置 > 已回答路由 > 路由配置 > agent 选择」解析；阈值以 `llm.resolveModelInfo` 当前窗口为准，`session.requestContext` 仅兜底。上下文溢出先裁剪工具结果再压缩（与 `assertNoActiveCompaction` 顺序固定）；摘要请求按目标窗口估算并降级为滚动摘要，工具调用/结果配对跨段保持完整，纯非文本单元不硬切，目标窗口超限时截断重试且失败不写半截 surface；压缩后仍高于阈值的有界重试在耗尽后报错而不假成功。原话只读、不改 system 前缀、不改写 raw 轨；billion-context 只读导入的块按时间顺序拼摘要与 blockIds，文本映射遇非文本块拒绝模糊命中（UUID 精确命中保留）。checkpoint-only 保护跨调用生效：当首压后总量仍略高于阈值、下一 step 唯一可压区间只剩刚写下的 checkpoint 时停止重试，不再反复摘要旧摘要。真实 DSH 0.3.0-rc.4 临时 profile 验证了真实 LLM 摘要、落盘、续跑、重启恢复与回滚；另在隔离副本里强制触发并验证了普通压力路径（二次压缩、续聊有上下文）与超窗滚动摘要（丢 tools 降级后分 3 段滚动、结果落盘且续聊正常）；带真实 `glob` 调用/结果的历史被真实压缩成摘要（8,986 字符，含压前列出的 6 个文件），压后模型能不调工具答出该结果并再次调用只读工具成功；默认不启用。
+- 新增 `tests/bili-import.test.mjs`、`tests/shadow.test.mjs`、`tests/recall.test.mjs`；`tests/selftest.mjs` 工具清单更新为 35 个。README / `docs/DETAIL*.md` 工具数与 shadow-run 配置说明对齐。
+
 ## 1.0.2
 
 - 修复 `mem_import` 多批导入时 `rid` 冲突与缺 `uid` 导致的反思去重丢原话。

@@ -1,0 +1,31 @@
+{
+  "quote2facts": {
+    "sess-m3f#2": [
+      "fmxuv14rh",
+      "fmxuv14rv"
+    ],
+    "sess-m3f#3": [
+      "fmxuv14rt"
+    ]
+  },
+  "fact2cards": {
+    "fmxuv14rh": [
+      "m-a1b2c3"
+    ],
+    "fmxuv14rv": [
+      "m-a1b2c3"
+    ]
+  },
+  "card2rules": {
+    "m-a1b2c3": [
+      "R1"
+    ]
+  },
+  "cardSiblings": {},
+  "rule2cards": {
+    "R1": [
+      "m-a1b2c3"
+    ],
+    "R2": []
+  }
+}

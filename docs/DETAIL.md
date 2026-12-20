@@ -1,10 +1,14 @@
 ![Left: a transcript squeezed into a one-line digest. Right: the same window, with a booklet beside it that still opens to the exact sentence.](preview.svg)
 
+# Memory Tracks (dsh-memory-tracks)
+
+> Compaction may downsample; the original words may not vanish.
+
+**Release status**: **v1.1.0** is the current release (public core edition and opt-in modules, out-of-the-box self-check, data safety & recovery, performance & index, local visual workbench, docs reorganization). See [RELEASE-CHECKLIST.md](RELEASE-CHECKLIST.md) for verification records.
+
 ## What it solves
 
-When context is compacted, the model receives a **summary**. Compaction therefore becomes a one-way door: past it, the original words never come back.
-
-Memory Tracks does not try to store more. It makes compaction a **downsample**.
+When context is compacted, the model receives a **summary** — the original words never come back. Memory Tracks does not try to store more; it makes compaction a **downsample**. Every utterance and every recorded fact stays in local, public-format files; after compaction, a restart or a new process, one sentence still pulls the exact quote back, and every fact points at the quote it came from.
 
 | Track | Where it lands | Does compaction reach it |
 |---|---|---|
@@ -12,22 +16,59 @@ Memory Tracks does not try to store more. It makes compaction a **downsample**.
 | Raw track `raw/<day>/<session>.jsonl` | local file | no |
 | Fact track `facts.jsonl` | local file | no |
 
-## Tracks and tools
+## Public core (`edition: core`, 14 tools)
 
-- **Raw track** — every utterance append-only, unabridged JSONL. Public format: any editor can open it.
-- **Fact track** — one fact per line, each with `ref` back to the exact quote and `supersedes` back to the fact it replaces. **Supersede, never delete**: the old line stays on disk, it just stops being authoritative.
-- **Injected card** — a short block each turn: where the data lives, how to query it, what is still owed.
+For ordinary users; the recommended default surface. Install, minimal config, the 5-minute quick start, backup/restore and FAQ are in the [README](../README.md) (Chinese; English TL;DR there).
 
-There are 31 tools, including: `mem_note` (record), `mem_recall` (literal search over both tracks), `mem_glance` (quick relevance lookup), `mem_read` (fetch the original by `rid`), `mem_status` (health), `mem_chain` (follow references), `mem_timeline`, `mem_diary`, `mem_exp`, `mem_import`, `mem_export`, `mem_search`, `mem_backup` / `mem_restore`, `mem_mood`, `mem_mark`, `mem_days`, `mem_night`, `mem_fridge`, `mem_anniv`, `mem_vault` and method-card helpers. `mem_distill` is the unified optional distillation entry (`action=run / review / undo`). `mem_reflect` is the unified reflection entry (`action=report / merge / recap / commit`): local read-only health + conflicts + merge suggestions by default, cursors in `reflections/state.json`, per-run Markdown reports, tail-first then historical backfill, max 2 completed runs/day and idle-only auto scheduling; `commit` requires explicit `decisions`. The old split tools (`mem_dream`, `mem_health`, `mem_conflict`, `mem_recap`, `mem_distill_review`, `mem_distill_undo`) are no longer registered separately.
+| Tool | What it does |
+|---|---|
+| `mem_note` | Record one fact/decision/lesson/principle/preference; optional `ref` and `supersedes` (supersede, never delete) |
+| `mem_recall` | Literal search over both tracks; each hit has a `rid`; skips superseded, `audit: "no"` and `expired` facts by default |
+| `mem_glance` | Quick relevance lookup over facts |
+| `mem_read` | Fetch the original by `rid`, verbatim |
+| `mem_status` | Self-check: edition & tool count, data dir writable, semantic recall state, web port, counts and debts |
+| `mem_search` | Search quotes, facts, diary, letters, experiences, milestones |
+| `mem_timeline` | Browse the raw track by day |
+| `mem_chain` | Follow references across facts, quotes, method cards, rules and principles |
+| `mem_reflect` | Reflection: `report` (default; `dryRun: true` writes nothing), `merge` (dry run by default), `recap`, `commit` (explicit `decisions` only) |
+| `mem_import` | Import historical JSONL/JSON quotes; duplicates skipped |
+| `mem_export` | Export facts, threads, diary, experiences as readable Markdown |
+| `mem_backup` | Whole-directory `.tgz` backup (in `<dir>/backup/`; copy it out before clearing) |
+| `mem_restore` | Fill-only restore (`.tgz` or unpacked dir) |
+| `mem_vault` | Open the local read-only memory book (`http://127.0.0.1:<webPort>/memory`) |
 
-## Boundaries and network use
+`edition` (`'core' | 'full'`, transitional default `full`) controls the tool surface: `core` registers only the 14 above, keeps companion/lab text out of the injected card and force-disables `owner` / `shadow` / auto-distillation; `full` keeps 35 tools (core 14 + advanced 7 + companion & personal log 10 + experimental 4). Full tool table, companion, shadow-run, billion-context read-only import, single-owner compaction engine, reflection details, M3 safety details, M4 performance & index, full configuration: see [ADVANCED.md](ADVANCED.md) (Chinese: [ADVANCED.zh.md](ADVANCED.zh.md)).
 
-- It never takes over the host compaction engine.
-- Local-first: by default it only reads and writes local files.
-- Semantic recall uses `@huggingface/transformers` (a regular dependency) with the bundled model `Xenova/bge-small-zh-v1.5` (MIT); inference runs locally and nothing is downloaded. If the model is missing or unavailable, recall falls back to literal matching.
-- Optional auto-distillation is disabled by default; when enabled with your own API key it calls the configured model endpoint.
-- No built-in credentials; keys come from environment variables or a local file you control.
+## Data & privacy boundaries
+
+- **Local-first**: reads and writes local files only by default; sends no data out; no built-in credentials. Data dir defaults to `~/.dsh/memory-tracks/` (overridable via `dir`), completely separate from DSH profiles; uninstalling never deletes data.
+- **Only opt-in exceptions**: auto-distillation (`autoDistill` / `distillDaily`, off by default, `full` only, needs an API key) calls your configured DashScope-compatible endpoint; the single-owner compaction engine (`owner: true`, off by default, `full` experimental) summarizes via your configured model route and makes real model calls. Both are force-disabled in `core`.
+- **Optional semantic recall**: `@huggingface/transformers` is an optional peer dependency; weights for `Xenova/bge-small-zh-v1.5` (MIT) are no longer bundled. Users supply the runtime and download the model themselves into `<dataDir>/models/` or `autoRecallModelCache`; inference is local and the plugin downloads nothing. Without the library or model, recall falls back to literal matching and `mem_status` states the reason — core tools keep working. See `models/README.md` for layout, default `q8`, and checksums.
+- **No "absolutely secure" claims**: the data is plain JSONL on your machine; anyone who can read the directory can read it; there is no encryption at rest. `ns=private` / `ns=isolated` are in-plugin filters (kept out of auto reports, health samples and merge suggestions), not encryption.
+- **Never delete / recoverable**: the raw track is never auto-deleted (old days are compressed into `archive/` only after verified success); superseded facts stay; `mem_restore` fills only, never overwrites or deletes; backups live inside the data dir — copy them out before clearing; deleting the data dir resets everything.
+- **Upgrade/downgrade**: 1.1.0 reads v1.0.2 data directly, no migration; the old version can read data written by the new one (`raw/` and `facts.jsonl` formats unchanged).
+- The host compaction engine is not taken over by default.
 
 ## Data location
 
-Defaults to `~/.dsh/memory-tracks/`, overridable with `dir`. Old raw days beyond `maxRawDays` are archived into monthly `.jsonl.gz` files only after a verified successful compression; originals are never deleted.
+```
+memory-tracks/
+├─ raw/2026-11-25/<session>.jsonl   raw quotes, append-only
+├─ archive/2026-11.jsonl.gz         archived old days (moved out only after verified compression)
+├─ facts.jsonl                      facts, one per line, with ref / supersedes
+├─ backup/                          mem_backup .tgz files (inside the data dir; copy out before clearing)
+├─ index/raw-index-v1.jsonl         rebuildable index cache (not data; delete and it rebuilds)
+├─ diary/  experiences/  cards/     diary, experiences, method cards
+├─ reflections/  export/  trace/    reflection reports & cursor, exports, experimental output
+└─ models/README.md                 optional local semantic model slot, download and checksum notes (no weights)
+```
+
+Deleting this directory starts from zero and leaves no host state behind.
+
+## Further reading
+
+- [README](../README.md): 5-minute quick start, minimal config, backup/restore, FAQ (Chinese)
+- [ADVANCED.md](ADVANCED.md) / [ADVANCED.zh.md](ADVANCED.zh.md): advanced & experimental (EN / ZH)
+- [DETAIL.zh.md](DETAIL.zh.md): Chinese version of this page
+- [RELEASE-CHECKLIST.md](RELEASE-CHECKLIST.md): release candidate acceptance checklist
+- [CHANGELOG.md](../CHANGELOG.md): change log (1.1.0 marked unreleased)

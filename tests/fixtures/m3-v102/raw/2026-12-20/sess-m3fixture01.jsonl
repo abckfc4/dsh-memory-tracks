@@ -1,0 +1,4 @@
+{"rid":"sess-m3f#1","uid":"umxuv14r11svs4","at":1797711533388,"sid":"sess-m3fixture01","who":"用户","text":"记住，周五下午三点开评审会，地点在三楼小会议室。","norm":"记住周五下午三点开评审会地点在三楼小会议室","uniq":"sess-m3fixture01|用户|记住周五下午三点开评审会地点在三楼小会议室","kind":"user","src":"user"}
+{"rid":"sess-m3f#2","uid":"umxuv14r421gyh","at":1797711533391,"sid":"sess-m3fixture01","who":"助手","text":"记下了：周五下午三点评审会，三楼小会议室。","norm":"记下了周五下午三点评审会三楼小会议室","uniq":"sess-m3fixture01|助手|记下了周五下午三点评审会三楼小会议室","kind":"assistant"}
+{"rid":"sess-m3f#3","uid":"umxuv14r53zrff","at":1797711533393,"sid":"sess-m3fixture01","who":"用户","text":"项目代号是青松，文档统一放 docs 目录。","norm":"项目代号是青松文档统一放docs目录","uniq":"sess-m3fixture01|用户|项目代号是青松文档统一放docs目录","kind":"user","src":"user"}
+{"rid":"sess-m3f#4","uid":"umxuv14r744jro","at":1797711533394,"sid":"sess-m3fixture01","who":"助手","text":"好的，项目代号青松，文档统一放 docs 目录。","norm":"好的项目代号青松文档统一放docs目录","uniq":"sess-m3fixture01|助手|好的项目代号青松文档统一放docs目录","kind":"assistant"}

@@ -1,0 +1,32 @@
+{
+  "rules": [
+    {
+      "name": "改期先核对日历",
+      "rule": "会议改期先核对日历，再通知相关的人",
+      "check": "说出一件最近改期的事",
+      "status": "active",
+      "evidence": [
+        "fmxuv14rh",
+        "fmxuv14rv"
+      ]
+    },
+    {
+      "name": "先确认再承诺",
+      "rule": "先确认事实再答应时间",
+      "check": "说出一件最近确认过的事",
+      "status": "active",
+      "evidence": [
+        "fmxuv14rt"
+      ]
+    }
+  ],
+  "principles": [
+    {
+      "p": "先确认再承诺，改了就留痕",
+      "rules": [
+        "R1",
+        "R2"
+      ]
+    }
+  ]
+}

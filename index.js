@@ -18,7 +18,7 @@
  *   - **相似只提示、不拦截**。拦截会静默丢记忆，误杀事后救不回来。
  */
 
-import { existsSync, mkdirSync, appendFileSync, readFileSync, readdirSync, statSync, writeFileSync, rmSync, renameSync, cpSync, copyFileSync } from 'node:fs'
+import { existsSync, mkdirSync, appendFileSync, readFileSync, readdirSync, statSync, writeFileSync, rmSync, renameSync, cpSync, copyFileSync, openSync, closeSync, readSync, fstatSync } from 'node:fs'
 import { gzipSync, gunzipSync } from 'node:zlib'
 import { join, dirname, basename, resolve, sep, isAbsolute } from 'node:path'
 import { execFileSync } from 'node:child_process'
@@ -27,6 +27,18 @@ import { homedir } from 'node:os'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { createRequire } from 'node:module'
 import { randomUUID } from 'node:crypto'
+import {
+  defaultBiliDbPath, readBiliStatus, runBiliImport, readJsonlFile,
+} from './lib/bili-import.mjs'
+import { traceStatus, linkStats, traceRef } from './lib/source-trace.mjs'
+import { createShadowObserver, summarizeShadow, SHADOW_FILE } from './lib/source-shadow.mjs'
+import { installOwnerEngine } from './lib/owner-engine.mjs'
+import { writeTgz, readTgzFile, safeEntryPath } from './lib/archive.mjs'
+import { createRawIndex } from './lib/raw-index.mjs'
+import {
+  WB_MODULES, MODULE_TOOLS, MODULE_BY_TOOL, WB_GROUP_DEFS,
+  createWorkbench, UI_ASSETS,
+} from './lib/workbench.mjs'
 
 const __require = createRequire(import.meta.url)
 /** 跟官方 dsh-time-context 一样用 createUserMessage；自测/缺包时退回同形状对象。 */
@@ -54,6 +66,15 @@ export const inject = ['systemPrompt', 'tools']
 export const testing = { autoRecall: null }
 
 const PLUGIN_DIR = dirname(fileURLToPath(import.meta.url))
+/** 插件版本与发行状态（如实显示：1.1.0 已发布）。 */
+const PLUGIN_META = (() => {
+  let version = '1.1.0'
+  try {
+    const p = JSON.parse(readFileSync(join(PLUGIN_DIR, 'package.json'), 'utf8'))
+    if (p && p.version) version = String(p.version)
+  } catch { /* ignore */ }
+  return { name: 'dsh-memory-tracks', version, releaseStatus: version === '1.1.0' ? '1.1.0 已发布' : `${version}` }
+})()
 
 // ------------------------------------------------------------------ 配置
 
@@ -61,10 +82,35 @@ function str(v, fb) {
   return typeof v === 'string' && v.trim() ? v.trim() : fb
 }
 
+// ------------------------------------------------------------------ 产品档位（edition）
+// 大众核心 core：只对外注册 14 个通用记忆工具，注入文案/自动 hook 都不提陪伴或实验能力。
+// 全功能兼容 full：保留现有 35 个工具（core 14 + 进阶整理 7 + 陪伴与个人记录 10 + 实验 4）。
+// 过渡期默认 full（undefined/缺失保持现有行为）；非法值明确抛错，不静默放行。
+export const CORE_TOOLS = Object.freeze([
+  'mem_note', 'mem_recall', 'mem_glance', 'mem_read', 'mem_status', 'mem_search',
+  'mem_timeline', 'mem_chain', 'mem_reflect', 'mem_import', 'mem_export',
+  'mem_backup', 'mem_restore', 'mem_vault',
+])
+const CORE_TOOL_SET = new Set(CORE_TOOLS)
+// core 下允许进 localTools 的内部旧别名：只限 mem_reflect 真正会用到的 4 个（它们照旧不对外注册）。
+// mem_distill_review / mem_distill_undo 只服务被隐藏的 mem_distill，core 下连 localTools 也不进。
+const CORE_INTERNAL = new Set(['mem_health', 'mem_conflict', 'mem_dream', 'mem_recap'])
+export const EDITION_VALUES = Object.freeze(['core', 'full'])
+
+function resolveEdition(v) {
+  if (v === undefined || v === null) return 'full'
+  if (v === 'core' || v === 'full') return v
+  throw new Error(`memory-tracks: 非法 edition 配置 ${JSON.stringify(v)}，只接受 'core' 或 'full'`)
+}
+
 function resolveConfig(raw) {
   const o = raw && typeof raw === 'object' ? raw : {}
+  const dir = str(o.dir, join(homedir(), '.dsh', 'memory-tracks'))
+  const edition = resolveEdition(o.edition)
+  const isCore = edition === 'core'
   return {
-    dir: str(o.dir, join(homedir(), '.dsh', 'memory-tracks')),
+    dir,
+    edition,
     inject: o.inject !== false,
     order: Number(o.order) || 955,
     recentFacts: Math.max(0, Math.min(10, Number(o.recentFacts ?? 4))),
@@ -78,13 +124,14 @@ function resolveConfig(raw) {
     // 多久没对话算「闲下来」，跑一次本地整理（dream）。不调模型。
     dreamIdleHours: Math.max(1, Number(o.dreamIdleHours ?? 3)),
     // ---- 自动归纳（把事实压成规则）：零增长型花销，带冷却与每日上限
-    autoDistill: o.autoDistill === true,
+    // core 下非核心自动归纳一律关闭（即使配置写了 true 也不生效）。
+    autoDistill: !isCore && o.autoDistill === true,
     distillModel: String(o.distillModel || 'qwen-plus-latest'),
     distillKeyPath: str(o.distillKeyPath, String(process.env.DASHSCOPE_API_KEY_FILE || '')),
     distillMinNew: Math.max(50, Number(o.distillMinNew ?? 200)),
     distillMaxPerDay: Math.max(0, Number(o.distillMaxPerDay ?? 2)),
-    // 每天自动归纳一次（可选，默认关闭；需要模型 API 配置后才会启用）
-    distillDaily: o.distillDaily === true,
+    // 每天自动归纳一次（可选，默认关闭；需要模型 API 配置后才会启用）；core 下强制关闭
+    distillDaily: !isCore && o.distillDaily === true,
     distillThemesPerDay: Math.max(1, Math.min(4, Number(o.distillThemesPerDay ?? 2))),
     distillPerTheme: Math.max(1, Math.min(5, Number(o.distillPerTheme ?? 2))),
     // 本机记忆本/年轮小页端口（0.9.5 起正式读配置；以前写了也不生效）
@@ -98,8 +145,8 @@ function resolveConfig(raw) {
     autoRecallSnippet: Math.max(40, Math.min(160, Number(o.autoRecallSnippet ?? 80))),
     autoRecallSemantic: o.autoRecallSemantic !== false,
     autoRecallModel: String(o.autoRecallModel || 'Xenova/bge-small-zh-v1.5'),
-    // 0.9.8：默认用完整版 fp32（多次跑结果稳定）；想省空间可设 autoRecallDtype: 'q8'
-    autoRecallDtype: String(o.autoRecallDtype || 'fp32'),
+    // 模型不再随包分发；默认 q8（自备约 24 MB），需要完整精度可显式设 fp32。
+    autoRecallDtype: String(o.autoRecallDtype || 'q8'),
     autoRecallSemThreshold: Math.min(0.95, Math.max(0.35, Number(o.autoRecallSemThreshold ?? 0.55))),
     autoRecallLitWeight: Math.min(1, Math.max(0, Number(o.autoRecallLitWeight ?? 0.4))),
     autoRecallSemWeight: Math.min(1, Math.max(0, Number(o.autoRecallSemWeight ?? 0.6))),
@@ -110,6 +157,32 @@ function resolveConfig(raw) {
     reflectMaxPerDay: Math.max(1, Math.min(5, Number(o.reflectMaxPerDay ?? 2))),
     reflectRecentDays: Math.max(1, Math.min(14, Number(o.reflectRecentDays ?? 3))),
     reflectBatchSize: Math.max(1, Math.min(500, Number(o.reflectBatchSize ?? 200))),
+    // ---- 只读导入原型：bili 活库路径（只读打开，绝不写）
+    biliDbPath: str(o.biliDbPath, ''),
+    // ---- shadow-run 只观察：默认关闭；开了才挂 llm/stream 旁听
+    // core 下实验行为强制安全关闭（即使配置写了 shadow:true 也不挂 llm/stream 旁听）。
+    shadow: !isCore && o.shadow === true,
+    shadowDir: str(o.shadowDir, join(dir, 'trace')),
+    // ---- 单 owner 压缩引擎（路线 A，默认关闭；见 OWNER-SWITCH-20261219.md）
+    // 只有 owner===true 才挂载 ctx.compaction；false 时行为与之前完全一致。
+    // core 下强制安全关闭：即使配置写了 owner:true 也不接管 ctx.compaction。
+    owner: !isCore && o.owner === true,
+    ownerMode: str(o.ownerMode, 'engine'),
+    ownerThresholdRatio: Math.min(0.99, Math.max(0.05, Number(o.ownerThresholdRatio ?? 0.75))),
+    ownerRetainRatio: Math.min(0.95, Math.max(0, Number(o.ownerRetainRatio ?? 0.16))),
+    ownerHeadroomTokens: Math.max(0, Number(o.ownerHeadroomTokens ?? 0)),
+    ownerSummaryMaxTokens: Math.max(1, Math.floor(Number(o.ownerSummaryMaxTokens ?? 32768))),
+    ownerMaxOverflowRetries: Math.max(0, Math.floor(Number(o.ownerMaxOverflowRetries ?? 1))),
+    ownerCompactionRetries: Math.max(0, Math.floor(Number(o.ownerCompactionRetries ?? 1))),
+    ownerAuto: o.ownerAuto !== false,
+    ownerSummarizationProvider: str(o.ownerSummarizationProvider, ''),
+    ownerSummarizationModel: str(o.ownerSummarizationModel, ''),
+    ownerHostRoot: str(o.ownerHostRoot, ''),
+    // ---- 功能自选（工作台）：旧字段全部保留；disabledModules 只追加、不覆盖其它配置。
+    // 只接受 21 个自选模块工具名；非法/未知项忽略（不抛错，兼容旧配置）。
+    disabledModules: Array.isArray(o.disabledModules)
+      ? [...new Set(o.disabledModules.map(String).filter((n) => MODULE_BY_TOOL.has(n)))]
+      : [],
   }
 }
 
@@ -122,17 +195,96 @@ const dayOf = (ms) => {
 }
 const ensureDir = (d) => { if (!existsSync(d)) mkdirSync(d, { recursive: true }) }
 
-/** 原子写：先写临时文件再 rename，避免写一半把原文件弄坏。 */
+/** 原子写：先写临时文件再 rename，避免写一半把原文件弄坏。任何一步失败都清掉临时文件。 */
 function atomicWrite(file, body) {
   ensureDir(dirname(file))
-  const tmp = `${file}.tmp-${process.pid}-${Date.now().toString(36)}`
-  writeFileSync(tmp, body, 'utf8')
+  const tmp = `${file}.tmp-${process.pid}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`
   try {
+    writeFileSync(tmp, body, 'utf8')
     renameSync(tmp, file)
   } catch (e) {
     try { rmSync(tmp, { force: true }) } catch { /* ignore */ }
     throw e
   }
+}
+
+/** 同步小睡（不引依赖）：仅用于跨进程写锁的短暂等待。 */
+function sleepSync(ms) {
+  try {
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms)
+  } catch {
+    const t = Date.now()
+    while (Date.now() - t < ms) { /* busy */ }
+  }
+}
+
+/**
+ * 跨进程写锁：<dir>/.memory-tracks.lock 用 O_EXCL 创建；超过 staleMs 视为崩溃残留可清理。
+ * 只保护「本插件各进程之间的追加/整表写」，不保护外部编辑器直接改文件。
+ *
+ * Windows 上文件被删除的一瞬间若另一个进程正打开它，open/rm 可能短暂报 EPERM/EACCES/EBUSY
+ * （Windows 删除挂起语义），这类错误同样按「锁被占用」重试，不直接失败。
+ */
+function withFileLock(dir, fn, { timeoutMs = 5000, staleMs = 15000 } = {}) {
+  ensureDir(dir)
+  const lock = join(dir, '.memory-tracks.lock')
+  const t0 = Date.now()
+  const RETRYABLE = new Set(['EEXIST', 'EPERM', 'EACCES', 'EBUSY'])
+  let fd = null
+  for (;;) {
+    try {
+      fd = openSync(lock, 'wx')
+      try { writeFileSync(fd, `${process.pid} ${new Date().toISOString()}\n`) } catch { /* ignore */ }
+      break
+    } catch (e) {
+      if (!e || !RETRYABLE.has(e.code)) throw e
+      let stale = false
+      try {
+        const st = statSync(lock)
+        if (Date.now() - st.mtimeMs > staleMs) stale = true
+      } catch { /* 锁刚好被释放（或被删）：重试 */ }
+      if (stale) {
+        try { rmSync(lock, { force: true }) } catch { /* ignore */ }
+        continue
+      }
+      if (Date.now() - t0 > timeoutMs) {
+        const err = new Error('写锁等待超时（另一个进程正在写同一数据目录）')
+        err.code = 'ELOCKTIMEOUT'
+        throw err
+      }
+      sleepSync(4 + Math.floor(Math.random() * 10))
+    }
+  }
+  try {
+    return fn()
+  } finally {
+    try { closeSync(fd) } catch { /* ignore */ }
+    // 删锁也可能撞上 Windows 删除挂起：短暂重试几次，失败留给 stale 清理
+    for (let i = 0; i < 20; i++) {
+      try { rmSync(lock, { force: true }); break } catch (e) { if (!RETRYABLE.has(e && e.code)) break; sleepSync(2) }
+    }
+  }
+}
+
+/**
+ * 追加一行 JSONL：单次 write + 若原文件末尾缺换行先补一个换行（半截行保留原样，不被新记录粘住）。
+ * 失败直接抛错，由调用方转成结构化错误。
+ */
+function appendLineSafe(file, line) {
+  ensureDir(dirname(file))
+  let needNl = false
+  try {
+    const st = statSync(file)
+    if (st.size > 0) {
+      const fd = openSync(file, 'r')
+      try {
+        const b = Buffer.alloc(1)
+        const n = readSync(fd, b, 0, 1, st.size - 1)
+        needNl = n === 1 && b[0] !== 0x0a
+      } finally { try { closeSync(fd) } catch { /* ignore */ } }
+    }
+  } catch { /* 文件不存在：不需要换行 */ }
+  appendFileSync(file, (needNl ? '\n' : '') + line + '\n', 'utf8')
 }
 
 /** 会话短标签：去掉 session- 前缀再取前 8 位，避免所有会话都撞成 "session-"。 */
@@ -148,6 +300,11 @@ let __uidSeq = 0
 function mintUid() {
   __uidSeq += 1
   return `u${Date.now().toString(36)}${(__uidSeq % 1e6).toString(36)}${Math.random().toString(36).slice(2, 6)}`
+}
+
+/** 记录 id：前缀 + 时间 + 随机后缀。同一毫秒内并发调用（含跨进程）也不会撞 id。 */
+function mintId(prefix) {
+  return `${prefix}${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`
 }
 
 /** 日期参数：必须是 YYYY-MM-DD，且是真实存在的日期（2026-02-30 不算）。 */
@@ -271,18 +428,67 @@ export function apply(ctx, rawConfig) {
   const factsFile = join(cfg.dir, 'facts.jsonl')
   const usageFileFacts = join(cfg.dir, 'facts-usage.json')
   const alertsFileEarly = join(cfg.dir, 'alerts.jsonl')
+  // 自动整理真实日志（工作台「自动整理」页只读展示）：只记录真实发生的合并/取代/补出处/跳过/失败与耗时。
+  const organizeLogFile = join(cfg.dir, 'organize-log.jsonl')
+  const appendOrganizeLog = (rec) => {
+    try {
+      const row = { at: Date.now(), ...rec }
+      appendLineSafe(organizeLogFile, JSON.stringify(row))
+    } catch { /* 日志写不出不影响主流程 */ }
+  }
   let factsCorrupt = []   // 解析失败的原行，覆写时原样写回
+  // ---- 开箱诊断状态（M2）：只记录事实，mem_status 读取；诊断本身绝不加载模型、不联网、不抛错
+  let embFailReason = ''            // ensureEmbApi 失败原因（缺运行库/模型缺失/加载失败）
+  const webState = { port: Number(cfg.webPort || 18800), status: 'starting', error: null }
+  /** 启动/运行期建目录：失败只记录不抛，让插件其它能力照常起来（诊断在 mem_status 里说）。 */
+  const safeEnsureDir = (d) => { try { ensureDir(d) } catch { /* 不可写由 mem_status 诊断报告 */ } }
+  /** 真正探测数据目录是否可写：不破坏数据，写一个探针文件再删掉。 */
+  const probeDirWritable = (dir) => {
+    const fmt = (e) => `${(e && e.code) ? e.code + ' ' : ''}${(e && e.message) || e || ''}`.trim()
+    try {
+      let st = null
+      try { st = statSync(dir) } catch { st = null }
+      if (st && !st.isDirectory()) return { ok: false, error: `不是目录（被同名文件占用）：${dir}` }
+      if (!st) {
+        try { mkdirSync(dir, { recursive: true }) } catch (e) { return { ok: false, error: fmt(e) } }
+      }
+      const probe = join(dir, `.mem-write-probe-${process.pid}-${Date.now().toString(36)}`)
+      try { writeFileSync(probe, 'ok', 'utf8') } catch (e) { return { ok: false, error: fmt(e) } }
+      try { rmSync(probe, { force: true }) } catch { /* 删不掉探针不影响可写结论 */ }
+      return { ok: true, error: '' }
+    } catch (e) { return { ok: false, error: fmt(e) } }
+  }
   // 事实库覆写入口：原子写；坏行原样保留，不因解析失败而丢掉。
   // 访问频次（hits/lastHit/used*）改存 facts-usage.json，检索时不再整表重写。
   const saveFacts = (list, corruptLines = factsCorrupt) => {
-    const body = [
-      ...list.map((f) => JSON.stringify(f)),
-      ...corruptLines,
-    ].join('\n') + (list.length || corruptLines.length ? '\n' : '')
-    atomicWrite(factsFile, body)
+    // 整表覆写：先读盘上最新内容，避免覆盖另一个进程刚追加的记录；坏行仍原样保留
+    withFileLock(cfg.dir, () => {
+      let disk = []
+      let bad = corruptLines
+      try {
+        if (existsSync(factsFile)) {
+          const ok = []
+          const badDisk = []
+          for (const l of readFileSync(factsFile, 'utf8').split('\n')) {
+            if (!l) continue
+            try { ok.push(JSON.parse(l)) } catch { badDisk.push(l) }
+          }
+          disk = ok
+          bad = badDisk.length ? badDisk : corruptLines
+        }
+      } catch { /* 读不到就按内存里的写 */ }
+      const known = new Set(list.map((f) => f && f.id))
+      const merged = [...list]
+      for (const f of disk) if (f && !known.has(f.id)) merged.push(f)
+      const mergedBody = [
+        ...merged.map((f) => JSON.stringify(f)),
+        ...bad,
+      ].join('\n') + (merged.length || bad.length ? '\n' : '')
+      atomicWrite(factsFile, mergedBody)
+    })
   }
-  ensureDir(rawRoot)
-  ensureDir(cfg.dir)
+  safeEnsureDir(cfg.dir)
+  safeEnsureDir(rawRoot)
   // 首装：事实轨/警报轨先落一个空文件，别让自检第一眼就报 ENOENT
   for (const p of [factsFile, alertsFileEarly]) {
     try { if (!existsSync(p)) writeFileSync(p, '', 'utf8') } catch { /* 建不了就让自检去说 */ }
@@ -361,10 +567,16 @@ export function apply(ctx, rawConfig) {
   let factsAt = 0
   let factUsage = {}
   let factUsageAt = 0
+  // 某些文件系统的时间精度很粗，连续两次写入可能拿到同一个时间戳。
+  // 用 BigIntStats 的纳秒时间 + inode + 大小 + ctime 作为缓存版本，避免漏读同毫秒内的新内容。
+  const fileStamp = (p) => {
+    const s = statSync(p, { bigint: true })
+    return `${s.mtimeNs}:${s.ctimeNs}:${s.size}:${s.ino}`
+  }
   const loadFactUsage = () => {
     try {
       if (!existsSync(usageFileFacts)) { factUsage = {}; return }
-      const mt = statSync(usageFileFacts).mtimeMs
+      const mt = fileStamp(usageFileFacts)
       if (mt === factUsageAt) return
       factUsageAt = mt
       factUsage = JSON.parse(readFileSync(usageFileFacts, 'utf8')) || {}
@@ -391,12 +603,24 @@ export function apply(ctx, rawConfig) {
     loadFactUsage()
     return factUsage[id] || {}
   }
+  // ---- 事实轨派生索引（M4）：随 facts 一起失效，按 mtime 懒建。
+  //   factGrams[i] 与 facts[i] 对齐（只存有 text 的条目）；deadCache 是 supersededIds() 的缓存。
+  //   检索时不再每次对全量事实重新 grams()，也不每次重建 dead Set。
+  let factGrams = []
+  let factGramsAt = -1
+  let deadCache = null
+  let deadAt = -1
   const loadFacts = () => {
-    if (!existsSync(factsFile)) { facts = []; factsCorrupt = []; return }
+    if (!existsSync(factsFile)) {
+      // 数据目录还在而 facts.jsonl 不在：确实没有事实；目录本身不可用（被同名文件占位/被挪走）时
+      // 保留内存里已加载的那份，只读检索（mem_recall/mem_glance）仍可用。
+      try { if (existsSync(cfg.dir) && statSync(cfg.dir).isDirectory()) { facts = []; factsCorrupt = []; factGramsAt = -1; deadAt = -1 } } catch { /* 保留内存 */ }
+      return
+    }
     try {
-      const mtime = statSync(factsFile).mtimeMs
-      if (mtime === factsAt) return
-      factsAt = mtime
+      const stamp = fileStamp(factsFile)
+      if (stamp === factsAt) return
+      factsAt = stamp
       const ok = []
       const bad = []
       for (const l of readFileSync(factsFile, 'utf8').split('\n')) {
@@ -405,25 +629,50 @@ export function apply(ctx, rawConfig) {
       }
       facts = ok
       factsCorrupt = bad
+      factGramsAt = -1
+      deadAt = -1
     } catch { /* 读不到就用手上这份 */ }
+  }
+  /** 事实 bigram 缓存：与 facts 同长，没有 text 的条目为 null。facts 一变（mtime/追加/覆写）就重建。 */
+  const ensureFactGrams = () => {
+    if (factGramsAt === factsAt && factGrams.length === facts.length) return factGrams
+    const out = new Array(facts.length)
+    for (let i = 0; i < facts.length; i++) {
+      const f = facts[i]
+      out[i] = f && f.text ? grams(f.text) : null
+    }
+    factGrams = out
+    factGramsAt = factsAt
+    deadCache = null
+    deadAt = -1
+    return factGrams
   }
   loadFacts()
   loadFactUsage()
 
   const appendFact = (rec) => {
-    appendFileSync(factsFile, JSON.stringify(rec) + '\n', 'utf8')
+    // 跨进程锁保护追加；失败直接抛错，由工具层转成结构化错误（不留半截文件）
+    withFileLock(cfg.dir, () => appendLineSafe(factsFile, JSON.stringify(rec)))
     facts.push(rec)
     factsAt = 0
+    factGramsAt = -1
+    deadAt = -1
   }
 
   /** 有效条目：没被取代的那些。被取代的留着，但默认不返。 */
   const supersededIds = () => {
+    // 缓存：facts 数组/内容不变（factsAt 不变）且数组长度不变时直接复用
+    if (deadCache && deadAt === factsAt && deadCache.n === facts.length) return deadCache.s
     const s = new Set()
     for (const f of facts) {
       if (f.supersedes) s.add(f.supersedes)
       // 审计判为「原话根本不支持」的，默认不再返回（不删，留着可回查）
       if (f.audit === 'no') s.add(f.id)
+      // 已过期（f.expired，与 indexFacts / mem_grep 同口径）的默认不再返回
+      if (f.expired) s.add(f.id)
     }
+    deadCache = { s, n: facts.length }
+    deadAt = factsAt
     return s
   }
 
@@ -437,7 +686,18 @@ export function apply(ctx, rawConfig) {
     const dead = supersededIds()
     const live = facts.filter((f) => !dead.has(f.id))
     const eligible = (f) => includePrivate || (f.ns !== 'private' && f.ns !== 'isolated')
-    const gs = live.filter(eligible).map((f) => ({ f, g: grams(f.text) }))
+    // M4：复用 facts 的 bigram 缓存；候选对用倒排索引（共享 ≥1 个 gram 才会 dice≥0.75），
+    // 交集大小直接计数得到，不再对每对重算 dice；结果与 O(n²) 全量比较完全一致（只少了不可能达标的对）。
+    const fg = ensureFactGrams()
+    const gs = []
+    for (let i = 0; i < facts.length; i++) {
+      const f = facts[i]
+      if (dead.has(f.id) || !eligible(f)) continue
+      const g = fg[i]
+      if (!g || !g.size) continue
+      gs.push({ f, g, size: g.size })
+    }
+    const N = gs.length
     const parent = gs.map((_, i) => i)
     const find = (i) => {
       let x = i
@@ -448,13 +708,51 @@ export function apply(ctx, rawConfig) {
       const ra = find(a), rb = find(b)
       if (ra !== rb) parent[ra] = rb
     }
-    for (let i = 0; i < gs.length; i++) {
-      for (let j = i + 1; j < gs.length; j++) {
-        const a = gs[i], b = gs[j]
-        if (a.f.layer !== b.f.layer) continue
-        if ((a.f.ns || '') !== (b.f.ns || '')) continue
-        if (dice(a.g, b.g) < 0.75) continue
-        union(i, j)
+    // M4：候选对用「前缀过滤 + 倒排」（All-Pairs 思路）：
+    //   同一 layer/ns 桶内按集合大小升序；dice = 2I/(A+B) ≥ 0.75 且 A≤B ⇒ I ≥ ceil(0.75·A)，
+    //   而 A 去掉最稀有前缀后只剩 ceil(0.75·A)-1 个 gram，所以达标对必共享 A 前缀里的某个 gram。
+    //   只把每条记录的前缀 gram 放进倒排，探测时用整条记录的 gram 去查 → 不漏任何达标对；
+    //   结果与 O(n²) 全量比较一致（并查集只做 union，顺序无关）。
+    const buckets = new Map()
+    for (let i = 0; i < N; i++) {
+      const key = `${gs[i].f.layer || ''}\u0000${gs[i].f.ns || ''}`
+      const b = buckets.get(key)
+      if (b) b.push(i); else buckets.set(key, [i])
+    }
+    const ceil3 = (a, b) => Math.floor((3 * a + 3) / 4) // ceil(0.75·a)（用 3/4 整数算）
+    for (const idxs of buckets.values()) {
+      if (idxs.length < 2) continue
+      idxs.sort((a, b) => gs[a].size - gs[b].size || a - b)
+      // 桶内 gram 频次 → 决定前缀取哪些（越稀有的 gram 越靠前）
+      const freq = new Map()
+      for (const i of idxs) for (const g of gs[i].g) freq.set(g, (freq.get(g) || 0) + 1)
+      const pref = new Map() // gram -> 已入桶的前缀记录下标列表
+      for (const bi of idxs) {
+        const B = gs[bi]
+        // 探测：整条 B 的 gram 去查已有前缀
+        const cnt = new Map()
+        for (const g of B.g) {
+          const l = pref.get(g)
+          if (!l) continue
+          for (const ai of l) cnt.set(ai, (cnt.get(ai) || 0) + 1)
+        }
+        // 前缀命中只说明可能达标，交集大小要用完整集合核实（前缀里只放了部分 gram）
+        for (const ai of cnt.keys()) {
+          const A = gs[ai]
+          let inter = 0
+          if (A.size <= B.size) { for (const g of A.g) if (B.g.has(g)) inter++ }
+          else { for (const g of B.g) if (A.g.has(g)) inter++ }
+          if ((2 * inter) / (A.size + B.size) < 0.75) continue
+          union(ai, bi)
+        }
+        // 入桶：只把 B 的前缀 gram 放进去
+        const pLen = B.size - ceil3(B.size, 4) + 1
+        const gsArr = [...B.g].sort((x, y) => (freq.get(x) || 0) - (freq.get(y) || 0))
+        for (let k = 0; k < pLen && k < gsArr.length; k++) {
+          const g = gsArr[k]
+          const l = pref.get(g)
+          if (l) l.push(bi); else pref.set(g, [bi])
+        }
       }
     }
     const clusters = new Map()
@@ -487,6 +785,15 @@ export function apply(ctx, rawConfig) {
       facts = out
       factsAt = 0
     }
+    if (!dryRun) {
+      // 真实整理留痕：只有真正写盘时才记；dryRun 不算「整理过」。
+      appendOrganizeLog({
+        kind: 'merge', by: 'dream', ok: true,
+        pairs: pairs.length, skipped: 0,
+        refs: pairs.slice(0, 20).map((p) => ({ keep: p.keep, drop: p.drop, score: p.score })),
+        note: pairs.length ? `合并 ${pairs.length} 组重复事实（保留新条，旧条挂 supersedes）` : '没有需要合并的重复事实',
+      })
+    }
     return { ok: true, dryRun, live: live.length, pairs: pairs.length, sample: pairs.slice(0, 5) }
   }
 
@@ -494,6 +801,8 @@ export function apply(ctx, rawConfig) {
   let lastActivityAt = 0
   let lastDreamAt = 0
   const maybeDream = () => {
+    // core 档不跑非核心自动归纳：空闲时自动合并/取代事实属于整理决策，交还用户显式 mem_reflect(merge/commit)。
+    if (cfg.edition === 'core') return
     try {
       const now = Date.now()
       const idle = lastActivityAt ? now - lastActivityAt : 0
@@ -539,17 +848,20 @@ export function apply(ctx, rawConfig) {
     s.seq += 1
     const d = dayOf(now)
     const dir = join(rawRoot, d)
-    ensureDir(dir)
+    safeEnsureDir(dir)
     const tag = sidTag(sid)
     const rid = `${tag}#${s.seq}`
     const uid = mintUid()
     const rec = { rid, uid, at: now, sid, who, text, norm, uniq, ...(extra || {}) }
     try {
-      appendFileSync(join(dir, `${String(sid).replace(/[^\w.-]/g, '_').slice(0, 40)}.jsonl`), JSON.stringify(rec) + '\n', 'utf8')
+      const rawFile = join(dir, `${String(sid).replace(/[^\w.-]/g, '_').slice(0, 40)}.jsonl`)
+      withFileLock(cfg.dir, () => appendLineSafe(rawFile, JSON.stringify(rec)))
       recentUniq.set(uniq, now)
       s.lastWrite = rec.at
+      try { rawIndex.invalidate() } catch { /* ignore */ }
       return rid
     } catch (e) {
+      s.seq -= 1
       ctx.logger?.warn?.(`memory-tracks: 原文轨写入失败：${(e && e.message) || e}`)
       return null
     }
@@ -662,6 +974,7 @@ export function apply(ctx, rawConfig) {
         try { rmSync(dir, { recursive: true, force: true }); moved += 1 } catch { /* 删不掉就留着，下轮再来 */ }
       }
     }
+    if (moved) { try { rawIndex.invalidate() } catch { /* ignore */ } }
     return { moved }
   }
 
@@ -678,7 +991,37 @@ export function apply(ctx, rawConfig) {
     } catch { /* ignore */ }
     return out
   }
-  const forEachRawRecord = (fn, opts) => {
+  // ---- 原文轨索引（M4）：可重建缓存层，真相仍在 raw/ 原文件。
+  //   直接扫描（forEachRawRecordDirect/scanRawDirect）保留为回退路径：索引不可用（写不进/坏/版本不匹配）时自动退回，
+  //   结果与直接扫描一致；索引绝不改写 raw/facts。
+  const readGzText = (gz) => {
+    try { return gunzipSync(readFileSync(gz)).toString('utf8') } catch { return null }
+  }
+  const rawIndex = createRawIndex({
+    dataDir: cfg.dir,
+    rawDirs: () => rawFiles(),
+    archiveFiles: () => scanArchiveFiles(),
+    readGz: readGzText,
+    log: (m) => { try { ctx.logger?.warn?.(m) } catch { /* ignore */ } },
+  })
+  // 索引是否可用：内存态就绪且没被标记为失败。ensure 失败时由 raw-index 标记 fallback。
+  const rawIndexUsable = () => {
+    const s = rawIndex.status()
+    return s.mode === 'ready' && rawIndex.isReady()
+  }
+  /** 确保原文索引就绪（分片异步，让出事件循环）。返回 true=可用；false=退回直接扫描。 */
+  const ensureRawIndex = async () => {
+    try {
+      const ok = await rawIndex.ensureRecords()
+      return !!ok && rawIndexUsable()
+    } catch { return false }
+  }
+  /** 只确保文件清单与行数（不解析 JSON，给 mem_status 用）。 */
+  const ensureRawInventory = async () => {
+    try { return await rawIndex.ensureInventory() } catch { return false }
+  }
+  // 直接扫描原文件（同步）：索引不可用时的回退实现，行为与 M3 完全一致
+  const forEachRawRecordDirect = (fn, opts) => {
     const includeArch = !(opts && opts.includeArchive === false)
     for (const dir of rawFiles()) {
       let files = []
@@ -708,10 +1051,15 @@ export function apply(ctx, rawConfig) {
     }
     return false
   }
-  const scanRaw = (pred, limit, opts) => {
+  /** 遍历原文（同步）：索引就绪走索引，否则退回直接扫描。 */
+  const forEachRawRecord = (fn, opts) => {
+    if (rawIndexUsable()) return rawIndex.forEach(fn, opts)
+    return forEachRawRecordDirect(fn, opts)
+  }
+  const scanRawDirect = (pred, limit, opts) => {
     const allowBj = !!(opts && opts.allowIsolated)
     const hits = []
-    forEachRawRecord((rec) => {
+    forEachRawRecordDirect((rec) => {
       if (rec && rec.ns === 'isolated' && !allowBj) return false
       if (rec && pred(rec)) {
         hits.push(rec)
@@ -720,6 +1068,21 @@ export function apply(ctx, rawConfig) {
       return false
     }, opts)
     return hits
+  }
+  /** 扫描原文（同步）：索引就绪走索引，否则退回直接扫描。 */
+  const scanRaw = (pred, limit, opts) => {
+    if (rawIndexUsable()) return rawIndex.scan(pred, limit, opts)
+    return scanRawDirect(pred, limit, opts)
+  }
+  /** 扫描原文（异步，优先索引；索引不可用时直接扫描）。返回记录数组。 */
+  const scanRawAsync = async (pred, limit, opts) => {
+    if (await ensureRawIndex()) return rawIndex.scan(pred, limit, opts)
+    return scanRawDirect(pred, limit, opts)
+  }
+  /** 按 uid/rid 精确查（异步，优先索引）。 */
+  const findRawByRef = async (ref) => {
+    if (await ensureRawIndex()) return rawIndex.findByRef(ref)
+    return scanRawDirect((r) => r.uid === ref || r.rid === ref, 20, { allowIsolated: true })
   }
 
 
@@ -958,7 +1321,14 @@ function cleanDebtText(raw) {
   // 为什么这么抠：卡挂在系统提示里，它变一个字，它后面整个会话都要按未缓存重计费。
   // 实测一次 17.5 万 token。所以动态的东西（最近落笔、线索、经验全文、情绪数值）一律不进卡，
   // 全走工具调用——工具结果落在对话尾部，不碰前缀。
-  const CARD_STATIC = [
+  // core 档注入卡：不出现任何被隐藏的陪伴/实验工具名（也不提方法卡）。
+  const CARD_STATIC_CORE = [
+    '【多轨记忆】原文在 raw/，事实在 facts.jsonl（JSONL 公开格式，压缩后可回查）。',
+    '查旧事用 mem_recall（同时搜原文轨与事实轨，结果带 ref）；取原话用 mem_read；确认状态用 mem_status。',
+    '动手前可用 mem_glance 查看相关记忆；关键事实、决定、教训用 mem_note 落笔，并尽量指回原话。',
+    '给结论前先核证据：ref / 文件行号 / 命令输出。查不到就直说没有。',
+  ].join('\n')
+  const CARD_STATIC = cfg.edition === 'core' ? CARD_STATIC_CORE : [
     '【多轨记忆】原文在 raw/，事实在 facts.jsonl（JSONL 公开格式，压缩后可回查）。',
     '查旧事用 mem_recall（同时搜原文轨与事实轨，结果带 ref）；取原话用 mem_read；确认状态用 mem_status。',
     '动手前可用 mem_glance / mem_card 查看相关记忆与方法卡；关键事实、决定、教训用 mem_note 落笔，并尽量指回原话。',
@@ -983,7 +1353,10 @@ function cleanDebtText(raw) {
         if (dues.length) parts.push(`到期：${dues.map((t) => `${t.due} ${String(t.text).slice(0, 20)}`).join('；')}`)
       } catch { /* 线索读不出就算了 */ }
       if (live.length) parts.push(`最近记的：${live.map((f) => String(f.text).slice(0, 34)).join('；')}`)
-      try { parts.push(`心情：${moodAdvice(loadMood().dims)[0]}`) } catch { /* 情绪没起就不写 */ }
+      // 心情（陪伴轨道）不进 core 的压缩快照
+      if (cfg.edition !== 'core') {
+        try { parts.push(`心情：${moodAdvice(loadMood().dims)[0]}`) } catch { /* 情绪没起就不写 */ }
+      }
       const s = sessions.get(sid)
       if (s) hydrateDebt(sid, s)
       if (s && s.debt) parts.push(`欠账：${s.debt.word}`)
@@ -1156,24 +1529,44 @@ function cleanDebtText(raw) {
     if (embTried && !embApi) return null
     embTried = true
     try {
+      // 测试注入点：testing.embedModule 可替换 embed 模块（不联网、不下载模型即可模拟加载失败/成功）
+      const injected = testing.embedModule
       const url = pathToFileURL(join(dirname(fileURLToPath(import.meta.url)), 'lib', 'embed.mjs')).href
-      embApi = await import(url)
+      embApi = injected || await import(url)
       const st = await embApi.loadEmbedder(embedOpts())
-      if (!st.ok) {
+      if (!st || !st.ok) {
         embMode = 'literal'
-        try { ctx.logger?.info?.(`memory-tracks: 语义回忆不可用，用字面匹配（${st.error}）`) } catch {}
+        embFailReason = String((st && st.error) || '加载失败（未返回原因）')
+        try { ctx.logger?.info?.(`memory-tracks: 语义回忆不可用，用字面匹配（${embFailReason}）`) } catch {}
         embApi = null
         return null
       }
       embMode = 'semantic'
+      embFailReason = ''
       try { ctx.logger?.info?.(`memory-tracks: 语义回忆已开（${cfg.autoRecallModel} / ${cfg.autoRecallDtype}，${st.loadMs || '?'}ms）`) } catch {}
       return embApi
     } catch (e) {
       embMode = 'literal'
+      embFailReason = String((e && e.message) || e)
       embApi = null
-      try { ctx.logger?.info?.(`memory-tracks: 语义回忆加载失败，用字面匹配（${(e && e.message) || e}）`) } catch {}
+      try { ctx.logger?.info?.(`memory-tracks: 语义回忆加载失败，用字面匹配（${embFailReason}）`) } catch {}
       return null
     }
+  }
+
+  /** 语义回忆状态：只读当前事实，不加载模型、不联网。四态：已关闭 / 已开启 / 字面模式（失败+原因）/ 尚未触发。 */
+  const semanticState = () => {
+    if (!cfg.autoRecallSemantic) {
+      return { state: 'off', label: '已关闭', text: '已关闭（autoRecallSemantic=false，只用字面检索）', error: '' }
+    }
+    if (embApi && embMode === 'semantic') {
+      return { state: 'on', label: '已开启', text: `已开启（${cfg.autoRecallModel} / ${cfg.autoRecallDtype}）`, error: '' }
+    }
+    if (embTried && !embApi) {
+      const why = embFailReason || '未返回原因'
+      return { state: 'literal', label: '字面模式', text: `字面模式：缺运行库/模型加载失败（${why}），后续检索仍退回字面`, error: why }
+    }
+    return { state: 'pending', label: '尚未触发', text: `尚未触发（待加载：首次自动回忆/抬眼时尝试加载 ${cfg.autoRecallModel} / ${cfg.autoRecallDtype}）`, error: '' }
   }
 
   const scoreLiteral = (query, qg, qKeys, text) => {
@@ -1295,10 +1688,11 @@ function cleanDebtText(raw) {
     lastHumanText,
     ensureEmbApi,
     embedMode: () => embMode,
+    embedFailReason: () => embFailReason,
     modelCacheDir,
     hasLocalOnnx: () => hasLocalOnnx(modelCacheDir(), cfg.autoRecallModel, cfg.autoRecallDtype),
-    forceLiteral: () => { embApi = null; embTried = true; embMode = 'literal' },
-    resetEmbTry: () => { embApi = null; embTried = false; embMode = 'literal' },
+    forceLiteral: () => { embApi = null; embTried = true; embMode = 'literal'; embFailReason = embFailReason || '测试强制字面模式' },
+    resetEmbTry: () => { embApi = null; embTried = false; embMode = 'literal'; embFailReason = '' },
   }
 
 
@@ -1337,11 +1731,70 @@ function cleanDebtText(raw) {
 
   // 宿主把 render 的返回值当 content block 数组用（内部 .some/.map），所以统一兜成数组。
   const localTools = new Map()
+  // ---- 功能自选（工作台）：21 个自选模块的启停状态。
+  // 设计（1.0.3 候选修订）：edition 只是「初始预设 / 默认值」，不是硬上限。
+  //   · 预设：edition=core → 21 个自选模块默认关闭（仍只有核心 14 个工具）；edition=full → 默认全开。
+  //   · 用户覆盖层：<dir>/workbench-config.json 记录用户逐个开关的选择（overrides: {tool: true|false}，原子写）；
+  //     未在 overrides 里的模块跟随当前 edition 预设。旧 v1 文件（只有 disabledModules 列表）按「列表里的关、其余跟随预设」兼容读取。
+  //   · 大众核心 14 项固定可用、不可关闭；任何档位下用户都能在工作台把 21 个自选模块任意打开/关闭。
+  const workbenchCfgFile = join(cfg.dir, 'workbench-config.json')
+  const readWorkbenchCfg = () => {
+    try {
+      const o = JSON.parse(readFileSync(workbenchCfgFile, 'utf8'))
+      if (!o || typeof o !== 'object') return null
+      const ov = new Map()
+      if (o.overrides && typeof o.overrides === 'object' && !Array.isArray(o.overrides)) {
+        for (const [k, v] of Object.entries(o.overrides)) {
+          if (MODULE_BY_TOOL.has(k) && typeof v === 'boolean') ov.set(k, v)
+        }
+        return ov
+      }
+      if (Array.isArray(o.disabledModules)) {
+        // v1 兼容：只记了「关掉哪些」；列出的明确关，其余跟随预设（full 下 = 全开，行为不变）。
+        for (const n of o.disabledModules.map(String)) if (MODULE_BY_TOOL.has(n)) ov.set(n, false)
+        return ov
+      }
+    } catch { /* 文件不存在/损坏：退回配置 */ }
+    return null
+  }
+  const presetEnabled = (tool) => (cfg.edition !== 'core')
+  const moduleOverrides = readWorkbenchCfg() || (() => {
+    const ov = new Map()
+    for (const n of cfg.disabledModules) ov.set(n, false)
+    return ov
+  })()
+  const isModuleEnabled = (tool) => (moduleOverrides.has(tool) ? moduleOverrides.get(tool) === true : presetEnabled(tool))
+  /** 当前生效的「被关闭模块」集合（由 预设 + 用户覆盖层 推导；供日志/状态读取）。 */
+  const disabledModules = {
+    has: (tool) => MODULE_BY_TOOL.has(tool) && !isModuleEnabled(tool),
+  }
+  const moduleReg = new Map()      // toolName -> { def, dispose }（即使启动时被关，也保留定义以便即时恢复）
+  const externalTools = new Set()  // 当前实际对外可用的工具名
+  const saveWorkbenchCfg = () => {
+    const overrides = {}
+    for (const k of [...moduleOverrides.keys()].sort()) overrides[k] = moduleOverrides.get(k) === true
+    const disabled = MODULE_TOOLS.filter((n) => !isModuleEnabled(n)).sort()
+    atomicWrite(workbenchCfgFile, JSON.stringify({
+      version: 2,
+      edition: cfg.edition,
+      overrides,
+      disabledModules: disabled,
+      updatedAt: Date.now(),
+    }, null, 2) + '\n')
+  }
   const reg = (def, opts = {}) => {
+    const internal = !opts || opts.internal !== true ? false : true
+    const isModule = !internal && MODULE_BY_TOOL.has(def.name)
+    // 档位预设门闩：非核心且非自选模块的工具（core 下不存在这类工具）不注册。
+    if (cfg.edition === 'core' && !internal && !isModule && !CORE_TOOL_SET.has(def.name)) return
     // 宿主按 lossless JSON 校验返回值：undefined 字段会让整次调用失败，统一过一遍 JSON。
     const ex = def?.execute
     if (typeof ex === 'function') {
       def.execute = async (...args) => {
+        // 运行期关闭兜底：宿主未提供 disposer 时，被关闭的模块调用直接返回结构化错误，不执行副作用。
+        if (isModule && !isModuleEnabled(def.name)) {
+          return { ok: false, error: `功能「${MODULE_BY_TOOL.get(def.name).name}」已在工作台关闭（${def.name}）` }
+        }
         const out = await ex(...args)
         try { return JSON.parse(JSON.stringify(out === undefined ? null : out)) } catch { return out }
       }
@@ -1355,8 +1808,60 @@ function cleanDebtText(raw) {
         return [{ type: 'text', text: String(out ?? '') }]
       }
     }
+    if (internal) {
+      // 内部别名（mem_health / mem_dream / mem_conflict / mem_recap / mem_distill_review / mem_distill_undo）只进 localTools，从不对外注册。
+      localTools.set(def.name, def)
+      return
+    }
+    if (isModule) moduleReg.set(def.name, { def, dispose: null })
+    // 模块开关：当前未启用的模块不注册、不进 localTools（内部查找也看不到）；定义保留在 moduleReg，用户在工作台打开即可即时注册。
+    if (isModule && !isModuleEnabled(def.name)) return
     localTools.set(def.name, def)
-    if (!opts || opts.internal !== true) ctx.tools.register(def)
+    const dispose = ctx.tools.register(def)
+    externalTools.add(def.name)
+    if (isModule) moduleReg.get(def.name).dispose = typeof dispose === 'function' ? dispose : null
+  }
+  /** 工作台开关：enabled=false 停用，true 恢复。任何档位都可用（edition 只是预设，不是硬上限）。返回真实生效状态。 */
+  const setModuleEnabled = (tool, enabled) => {
+    const name = String(tool || '')
+    const mod = MODULE_BY_TOOL.get(name)
+    if (!mod) return { ok: false, error: `${name || '未知项'} 不是可自选模块（大众核心 14 项固定可用，不可关闭）` }
+    const want = enabled !== false
+    moduleOverrides.set(name, want)
+    const rec = moduleReg.get(name)
+    let effect = 'none'
+    if (!want) {
+      if (rec && externalTools.has(name)) {
+        if (rec.dispose) { try { rec.dispose() } catch { /* ignore */ } }
+        externalTools.delete(name)
+        localTools.delete(name)
+        effect = 'disabled-now'
+      } else {
+        effect = 'already-disabled'
+      }
+    } else {
+      if (externalTools.has(name)) {
+        effect = 'already-enabled'
+      } else if (rec) {
+        const dispose = ctx.tools.register(rec.def)
+        if (typeof dispose === 'function') rec.dispose = dispose
+        externalTools.add(name)
+        localTools.set(name, rec.def)
+        effect = 'enabled-now'
+      } else {
+        effect = 'needs-reload'
+      }
+    }
+    let persisted = true
+    let warn = ''
+    try { saveWorkbenchCfg() } catch (e) { persisted = false; warn = `设置未能写入（${(e && e.code) || (e && e.message) || e}` }
+    return {
+      ok: true, tool: name, enabled: want, effect, persisted,
+      registered: externalTools.has(name), warning: warn,
+      reloadRequired: effect === 'needs-reload',
+      preset: presetEnabled(name),
+      note: effect === 'needs-reload' ? '该模块需重载宿主后生效' : '已即时生效',
+    }
   }
   // ---- mem_chain：顺着链接走（原话 ↔ 事实 ↔ 方法卡 ↔ 规律 ↔ 原则）
   const blFile = join(cfg.dir, 'backlinks.json')
@@ -1518,7 +2023,7 @@ function cleanDebtText(raw) {
         if (sc >= 0.92) return { ok: false, reason: `和已有 ${f.id} 几乎逐字重复`, closest: { id: f.id, score: sc.toFixed(2) } }
         if (sc >= 0.45 && (!near || sc > near.score)) near = { id: f.id, score: Number(sc.toFixed(2)) }
       }
-      const id = `f${Date.now().toString(36)}`
+      const id = mintId('f')
       const manual = str(args?.supersedes, '')
       // 同主题自动合并：够像就把旧条标成被取代——不删、留痕，recall 默认不再返旧条。
       // 自动合并额外要求：目标必须有效、未被别人指向、且与新条同命名空间；否则不自动挂，只给 near 提示。
@@ -1534,7 +2039,11 @@ function cleanDebtText(raw) {
         supersedes: manual || auto || undefined,
         src: 'mem_note',
       }
-      appendFact(rec)
+      try {
+        appendFact(rec)
+      } catch (e) {
+        return { ok: false, reason: `事实轨写不进去（${(e && (e.code || e.message)) || e}）`, error: String((e && e.message) || e) }
+      }
       // 欠账：落笔就算还上（原口径）。真要保留就下轮再挂一次——但别忘了它是翻倍的。
       clearAllDebts()
       return { ok: true, id, ref: rec.ref, superseded: rec.supersedes, auto: auto || undefined, near }
@@ -1616,17 +2125,24 @@ function cleanDebtText(raw) {
       loadFacts()
       const qg = grams(query)
       const ql = query.toLowerCase()
-      const scoredFacts = facts
-        .filter((f) => inWin(f.at) && (args?.include_private === true || f.ns !== 'private'))
-        .map((f) => {
-          const t = String(f.text || '')
-          const lit = t.toLowerCase().includes(ql) ? 1 : 0
-          return { f, score: lit * 2 + dice(qg, grams(t)) }
-        })
-        .filter((x) => x.score > 0.06)
-        .sort((a, b) => b.score - a.score)
-        .slice(0, k)
-        .map((x) => x.f)
+      // 被取代的（supersedes 指向的旧条 + audit==='no' + expired）默认不返；过滤放在排序切片之前，保证 k 条名额不被死条占掉
+      const dead = supersededIds()
+      // M4：复用 facts 的 bigram 缓存（ensureFactGrams，按 facts 下标对齐），不再每次查询对全量事实重新 grams()
+      const fg = ensureFactGrams()
+      const allowPriv = args?.include_private === true
+      const scored = []
+      for (let i = 0; i < facts.length; i++) {
+        const f = facts[i]
+        if (dead.has(f.id) || !inWin(f.at) || (!allowPriv && f.ns === 'private')) continue
+        const g = fg[i]
+        if (!g) continue
+        const t = String(f.text || '')
+        const lit = t.toLowerCase().includes(ql) ? 1 : 0
+        const score = lit * 2 + dice(qg, g)
+        if (score > 0.06) scored.push({ f, score })
+      }
+      scored.sort((a, b) => b.score - a.score)
+      const scoredFacts = scored.slice(0, k).map((x) => x.f)
       // 使用反馈：被翻出来一次就记一笔，以后能看出哪些是真有用的、哪些躺着没人要
       if (scoredFacts.length) {
         try {
@@ -1639,22 +2155,42 @@ function cleanDebtText(raw) {
       }
       // 长原话用 dice 永远过不了阈值（分母是整句 bigram），改成 query 的覆盖率 contain；
       // limit 从 400 放宽到全量，否则新数据先把名额吃满，老数据永远排不上号。
-      const raw = scanRaw(
-        (r) => inWin(r.at) && (String(r.text || '').toLowerCase().includes(ql) || contain(qg, grams(r.text)) >= 0.45),
-        20000,
-        { allowIsolated: args?.include_isolated === true },
-      )
-        .map((r) => {
-          const g = grams(r.text)
-          const lit = String(r.text).toLowerCase().includes(ql) ? 2 : 0
-          return { r, s: lit + contain(qg, g) * 1.5 + dice(qg, g) }
-        })
-        .sort((a, b) => b.s - a.s)
-        .slice(0, k)
-        .map((x) => {
-          const e = lookupEra(x.r.sid || x.r.rid)
-          return { rid: x.r.rid, who: x.r.who, at: x.r.at, text: String(x.r.text).slice(0, 400), era: e.era || '', eraLabel: e.label || '' }
-        })
+      // M4：优先走原文索引（异步确保就绪，构建分片让出事件循环），复用预计算 grams；索引不可用时退回直接扫描。
+      let raw = []
+      if (await ensureRawIndex()) {
+        raw = rawIndex.scanEntries(
+          (r, en) => inWin(r.at) && (en.tl.includes(ql) || contain(qg, en.g) >= 0.45),
+          20000,
+          { allowIsolated: args?.include_isolated === true },
+        )
+          .map((en) => {
+            const lit = en.tl.includes(ql) ? 2 : 0
+            return { r: en.rec, s: lit + contain(qg, en.g) * 1.5 + dice(qg, en.g) }
+          })
+          .sort((a, b) => b.s - a.s)
+          .slice(0, k)
+          .map((x) => {
+            const e = lookupEra(x.r.sid || x.r.rid)
+            return { rid: x.r.rid, who: x.r.who, at: x.r.at, text: String(x.r.text).slice(0, 400), era: e.era || '', eraLabel: e.label || '' }
+          })
+      } else {
+        raw = scanRawDirect(
+          (r) => inWin(r.at) && (String(r.text || '').toLowerCase().includes(ql) || contain(qg, grams(r.text)) >= 0.45),
+          20000,
+          { allowIsolated: args?.include_isolated === true },
+        )
+          .map((r) => {
+            const g = grams(r.text)
+            const lit = String(r.text).toLowerCase().includes(ql) ? 2 : 0
+            return { r, s: lit + contain(qg, g) * 1.5 + dice(qg, g) }
+          })
+          .sort((a, b) => b.s - a.s)
+          .slice(0, k)
+          .map((x) => {
+            const e = lookupEra(x.r.sid || x.r.rid)
+            return { rid: x.r.rid, who: x.r.who, at: x.r.at, text: String(x.r.text).slice(0, 400), era: e.era || '', eraLabel: e.label || '' }
+          })
+      }
       return {
         facts: scoredFacts.map((f) => {
           const u = usageOf(f.id)
@@ -1751,38 +2287,42 @@ function cleanDebtText(raw) {
           if (hit >= 2) for (const w of words) boost.add(w.toLowerCase())
         }
       } catch { /* 卡片坏了不影响检索 */ }
-      const rows = facts
-        .filter((f) => !dead.has(f.id) && (args?.include_private === true || f.ns !== 'private'))
-        .map((f) => {
-          const t = String(f.text || '')
-          const gcs = new Set(keep(grams(t)))
-          const lit = t.toLowerCase().includes(ql) ? 1 : 0
-          const cov = contain(qc, gcs)
-          const d = dice(qc, gcs)
-          // 时间衰减：老账要更相关才冒头，免得一开口就翻三个月前的事
-          const ageD = Math.max(0, (now - (Number(f.at) || now)) / 864e5)
-          const fresh = Math.exp(-ageD / 120)
-          const imp = Number(f.imp != null ? f.imp : (f.importance != null ? f.importance : 0)) || 0
-          // 相关度单独算：光靠"时间新 + 重要"就能顶到 1.0，那样等于没筛。
-          // 必须先有语义重叠（lit/cov/dice 里任意一项立得住），才轮到时间与重要度加分。
-          // 卡片桥：命中了归类卡的 triggers 就加一点，权重压得比字面低，
-          // 只用来把同义说法从噪声里捞出来，不能盖过真字面命中。
-          let cb = 0
-          if (boost.size) {
-            const tl = t.toLowerCase()
-            for (const w of boost) { if (tl.includes(w)) { cb = 1; break } }
-          }
-          // cb 也算进 rel：只有卡片桥命中时 rel 本来会是 0，被 0.5 的门槛挡掉
-          const rel = lit * 1.6 + cov * 1.5 + d * 0.6 + cb * 0.55
-          // 语义分与字面分各自归一后加权，谁也不会把谁淹掉
-          const sem = cosOf(f.id)
-          const litNorm = Math.min(1, rel / 2.5)
-          const blended = litNorm * 0.6 + sem * 0.4
-          return { f, rel, cov, sem, s: blended * 3.5 + fresh * 0.4 + imp * 0.2 }
-        })
-        .filter((x) => x.rel >= 0.5 || x.sem >= 0.62)
-        .sort((a, b) => b.s - a.s)
-        .slice(0, k)
+      // M4：复用 facts 的 bigram 缓存（ensureFactGrams，按 facts 下标对齐），避免每次抬眼对全量事实重新 grams()
+      const fg = ensureFactGrams()
+      const allowPrivG = args?.include_private === true
+      const rowsAll = []
+      for (let i = 0; i < facts.length; i++) {
+        const f = facts[i]
+        if (dead.has(f.id) || (!allowPrivG && f.ns === 'private')) continue
+        const g0 = fg[i]
+        if (!g0) continue
+        const t = String(f.text || '')
+        const gcs = new Set(keep(g0))
+        const lit = t.toLowerCase().includes(ql) ? 1 : 0
+        const cov = contain(qc, gcs)
+        const d = dice(qc, gcs)
+        // 时间衰减：老账要更相关才冒头，免得一开口就翻三个月前的事
+        const ageD = Math.max(0, (now - (Number(f.at) || now)) / 864e5)
+        const fresh = Math.exp(-ageD / 120)
+        const imp = Number(f.imp != null ? f.imp : (f.importance != null ? f.importance : 0)) || 0
+        // 相关度单独算：光靠"时间新 + 重要"就能顶到 1.0，那样等于没筛。
+        // 必须先有语义重叠（lit/cov/dice 里任意一项立得住），才轮到时间与重要度加分。
+        // 卡片桥：命中了归类卡的 triggers 就加一点，权重压得比字面低，
+        // 只用来把同义说法从噪声里捞出来，不能盖过真字面命中。
+        let cb = 0
+        if (boost.size) {
+          const tl = t.toLowerCase()
+          for (const w of boost) { if (tl.includes(w)) { cb = 1; break } }
+        }
+        // cb 也算进 rel：只有卡片桥命中时 rel 本来会是 0，被 0.5 的门槛挡掉
+        const rel = lit * 1.6 + cov * 1.5 + d * 0.6 + cb * 0.55
+        // 语义分与字面分各自归一后加权，谁也不会把谁淹掉
+        const sem = cosOf(f.id)
+        const litNorm = Math.min(1, rel / 2.5)
+        const blended = litNorm * 0.6 + sem * 0.4
+        if (rel >= 0.5 || sem >= 0.62) rowsAll.push({ f, rel, cov, sem, s: blended * 3.5 + fresh * 0.4 + imp * 0.2 })
+      }
+      const rows = rowsAll.sort((a, b) => b.s - a.s).slice(0, k)
       // 只留跟第一名挨得近的：宁可只给一条对的，也别拿"凑够 k 条"的噪声糊住眼睛。
       // cov = 他那句话里有多大比例的内容 bigram 在这条记录里真出现过；低于 0.25 基本就是撞了几个常用字。
       const topS = rows.length ? rows[0].s : 0
@@ -2048,8 +2588,12 @@ function cleanDebtText(raw) {
       hit.seenAt = now
       hit.seenOk = !!args?.ok
       hit.seenCount = (Number(hit.seenCount) || 0) + 1
-      // 只改这一条，其余原样写回
-      writeFileSync(rf, JSON.stringify(rj, null, 2), 'utf8')
+      // 只改这一条，其余原样写回（原子写：失败不留半截 rules.json）
+      try {
+        atomicWrite(rf, JSON.stringify(rj, null, 2))
+      } catch (e) {
+        return { error: `规律写不进去（${(e && (e.code || e.message)) || e}）` }
+      }
       const live = rs.filter((r) => !r.status || r.status === 'active')
       const seenN = live.filter((r) => String(r.seen || '').trim()).length
       return { name: String(hit.name || ''), ok: !!args?.ok, seen: seenN, total: live.length }
@@ -2112,7 +2656,8 @@ function cleanDebtText(raw) {
       const ref = String(args?.ref || '').trim()
       if (!ref) return { found: false, ref }
       // 先按 uid 精确命中（新记录）；再按 rid（含旧版 session-#N）；多命中一律列为歧义
-      const hits = scanRaw((r) => r.uid === ref || r.rid === ref, 20, { allowIsolated: true })
+      // M4：优先走原文索引（O(1) 查 uid/rid），索引不可用时退回直接扫描
+      const hits = await findRawByRef(ref)
       if (!hits.length) {
         const bg = readBlock(ref)
         if (bg) return { found: true, ref, rid: bg.rid, who: bg.who, at: bg.at, text: bg.text, from: 'blocks' }
@@ -2136,20 +2681,38 @@ function cleanDebtText(raw) {
     },
   })
 
+  // ---- 网页端口诊断（供 mem_status 使用，纯只读）
+  const webPortDiag = () => {
+    const o = { port: webState.port, host: '127.0.0.1', status: webState.status, error: webState.error || null }
+    if (webState.status === 'listening') o.text = `已监听 127.0.0.1:${webState.port}`
+    else if (webState.status === 'error') o.text = `被占用/不可用：${webState.error || '未知错误'}`
+    else o.text = `启动中（尚未确认 127.0.0.1:${webState.port}）`
+    return o
+  }
   // ---- 工具 4：体检
   reg({
     name: 'mem_status',
-    description: '看多轨记忆现在的状态：原文轨/事实轨条数、今天的原文、欠账、数据目录。',
+    description: '看多轨记忆现在的状态，也是开箱自检：档位与可用工具数、数据目录是否可写、语义回忆是否就绪（或为何退回字面）、本地网页端口是否被占用，以及原文轨/事实轨条数、今天的原文、欠账。',
     parameters: { type: 'object', properties: {}, required: [] },
     output: {
       schema: { type: 'object', additionalProperties: true },
       render(_a, v) {
         const o = v && typeof v === 'object' ? v : {}
+        const dirLine = o.dirWritable === true
+          ? `数据目录：${o.dir}（可写）`
+          : `数据目录：${o.dir}（不可写：${o.dirError || '未知原因'}）`
+        const semLine = `语义回忆：${(o.semantic && o.semantic.text) || '尚未触发'}`
+        const webLine = `网页端口：${(o.web && o.web.text) || '启动中'}`
         return {
           type: 'text',
           text: [
+            `档位：${o.edition === 'core' ? 'core（大众核心）' : 'full（全功能兼容）'} · 可用工具 ${o.toolCount ?? '?'} 个`,
+            dirLine,
+            semLine,
+            webLine,
             `目录：${o.dir}`,
             `原文轨：${o.rawCount} 条（跨 ${o.rawDays} 天，保留 ${o.maxRawDays} 天）`,
+            (o.index ? `原文索引：${o.index.mode === 'ready' ? '已就绪' : o.index.mode === 'inventory' ? '仅清单' : o.index.mode === 'fallback' ? '不可用，已退回原始文件扫描' : '尚未建立'} · 缓存 ${o.index.cache === 'hit' ? '命中' : o.index.cache === 'rebuilt' ? '已从 raw 重建' : o.index.cache === 'corrupt-rebuilt' ? '损坏已重建' : o.index.cache === 'version-rebuilt' ? '版本不匹配已重建' : o.index.cache === 'unwritable' ? '索引目录不可写（仅内存索引）' : '无'}（${o.index.reason || '—'}）` : ''),
             `事实轨：${o.facts} 条，其中有效 ${o.live} 条、被取代 ${o.superseded} 条`,
             `今天：${o.todayRaw} 条原话`,
             o.debt ? `欠账：他${o.debt.word}过「${o.debt.excerpt}」（权重 ${o.debt.weight}${o.debt.weight > 1 ? `，拖了 ${Math.round(Math.log2(o.debt.weight))} 天` : ''}）` : '欠账：无',
@@ -2163,23 +2726,49 @@ function cleanDebtText(raw) {
     },
     timeoutMs: 20000,
     async execute() {
+      // 开箱诊断（M2）：各项独立 try/catch，任何一项探测失败都不能让 mem_status 抛崩；不加载模型、不联网
+      let dirProbe = { ok: false, error: '探测未执行' }
+      try { dirProbe = probeDirWritable(cfg.dir) } catch (e) { dirProbe = { ok: false, error: String((e && e.message) || e) } }
+      let sem = { state: 'pending', label: '尚未触发', text: '尚未触发', error: '' }
+      try { sem = semanticState() } catch (e) { sem = { state: 'pending', label: '尚未触发', text: `状态读取失败（${(e && e.message) || e}）`, error: '' } }
+      let web = { port: webState.port, host: '127.0.0.1', status: webState.status, error: webState.error || null, text: '' }
+      try { web = webPortDiag() } catch { /* ignore */ }
       loadFacts()
       const dead = supersededIds()
       const dirs = rawFiles()
       let rawCount = 0
       let todayRaw = 0
       const today = dayOf(Date.now())
-      for (const dir of dirs) {
-        let files = []
-        try { files = readdirSync(dir) } catch { continue }
-        for (const f of files) {
-          if (!f.endsWith('.jsonl')) continue
-          let n = 0
-          try { n = readFileSync(join(dir, f), 'utf8').split('\n').filter(Boolean).length } catch { n = 0 }
-          rawCount += n
-          if (basename(dir) === today) todayRaw += n
+      // M4：计数走索引清单（只 stat + 行数，不解析 JSON）；索引不可用时退回原来的逐文件 split 计数
+      let invOk = false
+      try { invOk = await ensureRawInventory() } catch { invOk = false }
+      const idxSt = rawIndex.status()
+      if (invOk && idxSt.mode !== 'fallback' && idxSt.mode !== 'unbuilt') {
+        rawCount = rawIndex.linesTotal()
+        todayRaw = rawIndex.linesOfDay(today)
+      } else {
+        for (const dir of dirs) {
+          let files = []
+          try { files = readdirSync(dir) } catch { continue }
+          for (const f of files) {
+            if (!f.endsWith('.jsonl')) continue
+            let n = 0
+            try { n = readFileSync(join(dir, f), 'utf8').split('\n').filter(Boolean).length } catch { n = 0 }
+            rawCount += n
+            if (basename(dir) === today) todayRaw += n
+          }
         }
       }
+      let indexDiag = null
+      try {
+        const is = rawIndex.status()
+        indexDiag = {
+          mode: is.mode, cache: is.cache, reason: is.reason, files: is.files,
+          lines: is.lines, records: is.records, buildMs: is.buildMs,
+          cachePath: is.cachePath, cacheBytes: is.cacheBytes,
+          cacheWrites: is.cacheWrites, persistFails: is.persistFails,
+        }
+      } catch { indexDiag = null }
       let debt = null
       for (const [sid, s] of sessions) { hydrateDebt(sid, s); if (s.debt) debt = s.debt }
       if (!debt) {
@@ -2198,8 +2787,15 @@ function cleanDebtText(raw) {
         if (existsSync(tf)) traces = readFileSync(tf, 'utf8').split('\n').filter(Boolean).length
       } catch { traces = 0 }
       return {
+        edition: cfg.edition,
+        toolCount: externalTools.size,
+        dirWritable: !!dirProbe.ok,
+        dirError: dirProbe.ok ? '' : String(dirProbe.error || '未知原因'),
+        semantic: sem,
+        web,
         dir: cfg.dir,
         rawCount, rawDays: dirs.length, maxRawDays: cfg.maxRawDays, todayRaw,
+        index: indexDiag,
         facts: facts.length, live: facts.length - dead.size, superseded: dead.size,
         debt: debt ? { ...debt, weight: debtWeight(debt) } : null,
         dues,
@@ -2228,8 +2824,8 @@ function cleanDebtText(raw) {
   const diaryRoot = join(cfg.dir, 'diary')
   const expRoot = join(cfg.dir, 'experiences')
   const exportRoot = join(cfg.dir, 'export')
-  ensureDir(diaryRoot)
-  ensureDir(expRoot)
+  safeEnsureDir(diaryRoot)
+  safeEnsureDir(expRoot)
 
   const readJsonl = (file) => {
     if (!existsSync(file)) return []
@@ -2240,7 +2836,7 @@ function cleanDebtText(raw) {
   }
   const appendJsonl = (file, rec) => {
     ensureDir(dirname(file))
-    appendFileSync(file, JSON.stringify(rec) + '\n', 'utf8')
+    withFileLock(cfg.dir, () => appendLineSafe(file, JSON.stringify(rec)))
   }
 
   /** 原文轨一次性读进内存——给度量和导出用；几万行也就几十毫秒。含归档。 */
@@ -2303,20 +2899,24 @@ function cleanDebtText(raw) {
     },
     timeoutMs: 15000,
     async execute(args) {
-      const close = String(args?.close || '').trim()
-      if (close) {
-        appendJsonl(threadsFile, { tid: close, at: Date.now(), act: 'close' })
-        return { closed: close, open: openThreads().length }
+      try {
+        const close = String(args?.close || '').trim()
+        if (close) {
+          appendJsonl(threadsFile, { tid: close, at: Date.now(), act: 'close' })
+          return { closed: close, open: openThreads().length }
+        }
+        const text = String(args?.text || '').trim()
+        if (!text) return { error: 'text 为空' }
+        const dueRaw = String(args?.due || '').trim()
+        if (dueRaw && !isValidDay(dueRaw)) return { error: `due 不合法：${dueRaw}。要写成 YYYY-MM-DD` }
+        const tid = mintId('t')
+        const rec = { tid, at: Date.now(), act: 'open', text, cue: String(args?.cue || '').trim() }
+        if (dueRaw) rec.due = dueRaw
+        appendJsonl(threadsFile, rec)
+        return { tid, text, due: dueRaw || undefined, open: openThreads().length }
+      } catch (e) {
+        return { error: `线索写不进去（${(e && (e.code || e.message)) || e}）` }
       }
-      const text = String(args?.text || '').trim()
-      if (!text) return { error: 'text 为空' }
-      const dueRaw = String(args?.due || '').trim()
-      if (dueRaw && !isValidDay(dueRaw)) return { error: `due 不合法：${dueRaw}。要写成 YYYY-MM-DD` }
-      const tid = `t${Date.now().toString(36)}`
-      const rec = { tid, at: Date.now(), act: 'open', text, cue: String(args?.cue || '').trim() }
-      if (dueRaw) rec.due = dueRaw
-      appendJsonl(threadsFile, rec)
-      return { tid, text, due: dueRaw || undefined, open: openThreads().length }
     },
   })
 
@@ -2359,7 +2959,12 @@ function cleanDebtText(raw) {
           .sort((a, b) => Math.abs(b[1] - MOOD[b[0]].base) - Math.abs(a[1] - MOOD[a[0]].base))[0]
         if (top && Math.abs(top[1] - MOOD[top[0]].base) >= 8) tag = ` · ${MOOD[top[0]].label}${Math.round(top[1])}`
       } catch { /* 情绪读不到就不标 */ }
-      appendFileSync(file, `${head}\n## ${stamp}${tag}\n${text}\n`, 'utf8')
+      try {
+        ensureDir(diaryRoot)
+        withFileLock(cfg.dir, () => appendFileSync(file, `${head}\n## ${stamp}${tag}\n${text}\n`, 'utf8'))
+      } catch (e) {
+        return { error: `日记写不进去（${(e && (e.code || e.message)) || e}）` }
+      }
       const count = (readFileSync(file, 'utf8').match(/^## /gm) || []).length
       return { file, day, count }
     },
@@ -2440,8 +3045,12 @@ function cleanDebtText(raw) {
       const expDir = join(expRoot, zone)
       const expPath = join(expDir, `${slug}.md`)
       if (!isInside(expDir, expPath)) return { error: 'slug 不合法：解析后的路径超出了经验目录' }
-      ensureDir(expDir)
-      appendFileSync(expPath, body, 'utf8')
+      try {
+        ensureDir(expDir)
+        withFileLock(cfg.dir, () => appendFileSync(expPath, body, 'utf8'))
+      } catch (e) {
+        return { error: `经验写不进去（${(e && (e.code || e.message)) || e}）` }
+      }
       return { file, zone, when }
     },
   })
@@ -2581,6 +3190,8 @@ function cleanDebtText(raw) {
   }
   async function maybeDistill() {
     if (!cfg.distillDaily) return
+    // 工作台开关：自动归纳模块被关闭时，后台自动归纳也不跑。
+    if (disabledModules.has('mem_distill')) return
     const stD = readDistillState()
     const today = dayOf(Date.now())
     if (stD.day === today) return          // 今天已经归纳过了，一天只跑一次
@@ -2588,11 +3199,13 @@ function cleanDebtText(raw) {
     stD.runs = 1
     stD.factsSeen = factsOk().length
     writeDistillState(stD)
+    const t0 = Date.now()
     // 主题按天轮换：一天两个主题，转一圈大约五天，覆盖全部
     const names = THEMES.map(([k]) => k)
     const idx = Math.floor(Date.now() / 864e5) % names.length
     const picked = []
     const written = []
+    const fails = []
     for (let i = 0; i < cfg.distillThemesPerDay; i++) {
       const th = names[(idx + i) % names.length]
       try {
@@ -2601,14 +3214,23 @@ function cleanDebtText(raw) {
         const r = await distillOnce({ theme: th, max: cfg.distillPerTheme, approve: false })
         picked.push(th)
         if (r.ok) for (const it of r.items || []) written.push({ theme: th, slug: it.slug, do: it.do, evidence: it.evidence })
+        else if (r.reason) fails.push(`${th}：${r.reason}`)
       } catch (e) {
-        ctx.logger?.warn?.('memory-tracks: 每日归纳失败 ' + ((e && e.message) || e))
+        const why = (e && e.message) || String(e)
+        fails.push(`${th}：${why}`)
+        ctx.logger?.warn?.('memory-tracks: 每日归纳失败 ' + why)
       }
     }
     try {
       const logFile = join(cfg.dir, 'distill-daily.jsonl')
       appendFileSync(logFile, JSON.stringify({ at: Date.now(), day: today, themes: picked, written }) + '\n', 'utf8')
     } catch {}
+    appendOrganizeLog({
+      kind: 'distill', by: 'auto-distill', ok: fails.length === 0,
+      themes: picked, written: written.length, skipped: 0, failed: fails.length, ms: Date.now() - t0,
+      refs: written.slice(0, 20).map((x) => ({ slug: x.slug, theme: x.theme, evidence: x.evidence })),
+      note: `自动归纳：主题 ${picked.join(' / ') || '无'}，写出候选 ${written.length} 条${fails.length ? `；跳过/失败：${fails.slice(0, 3).join('；')}` : ''}`,
+    })
     ctx.logger?.info?.(`memory-tracks: 每日归纳 ${picked.join('/')} -> 进大脑 ${written.length} 条`)
   }
 
@@ -2789,7 +3411,7 @@ function cleanDebtText(raw) {
   }
   const saveMood = (m) => {
     ensureDir(cfg.dir)
-    writeFileSync(moodFile(), JSON.stringify(m, null, 1), 'utf8')
+    withFileLock(cfg.dir, () => atomicWrite(moodFile(), JSON.stringify(m, null, 1)))
   }
   // 单次冲击封顶 ±6，同类重复由调用方决定要不要给（← dsh-longing：不许一次跳满）
   const bumpMood = (m, deltas) => {
@@ -2878,7 +3500,11 @@ function cleanDebtText(raw) {
       }
       const note = str(args?.note, '')
       if (note) m.notes.push({ at: Date.now(), text: note })
-      saveMood(m)
+      try {
+        saveMood(m)
+      } catch (e) {
+        return { error: `情绪写不进去（${(e && (e.code || e.message)) || e}）` }
+      }
       const dims = {}
       for (const k of Object.keys(MOOD)) dims[k] = Math.round(m.dims[k])
       return {
@@ -2920,6 +3546,7 @@ function cleanDebtText(raw) {
     },
     timeoutMs: 20000,
     async execute(args) {
+      await ensureRawIndex()
       const all = loadRawAll()
       const byDay = new Map()
       for (const r of all) {
@@ -2975,12 +3602,14 @@ function cleanDebtText(raw) {
           .filter(Boolean)
       }
       const defSid = str(args?.sid, 'imported')
+      await ensureRawIndex()
       const seen = new Set(loadRawAll().map((r) => `${r.at}|${String(r.text).slice(0, 40)}`))
       // 修复：rid 不能每批从 #i1 重数（多批导入会撞 rid，反思按 uid||rid 去重时把后来那批吞掉）。
       // 用「当前毫秒 + 批内序号 + 随机」做单调且全局唯一的 rid，并给每条补 uid。
       // 同时收集已有 rid，万一撞号就顺延。
       const usedRids = new Set(loadRawAll().map((r) => String(r.rid || '')))
-      const batchTag = Date.now().toString(36)
+      // 同一毫秒内并发两次导入时，批号要不同，否则 rid 只靠随机后缀避撞；加随机后缀保证批间不撞
+      const batchTag = Date.now().toString(36) + Math.random().toString(36).slice(2, 5)
       let written = 0
       let skipped = badLines
       const dry = args?.dryRun === true
@@ -2995,7 +3624,9 @@ function cleanDebtText(raw) {
         const sid = String(r.sid || defSid)
         const day = dayOf(at || Date.now())
         const dir = join(rawRoot, day)
-        ensureDir(dir)
+        try { ensureDir(dir) } catch (e) {
+          return { error: `原文轨写不进去（${(e && (e.code || e.message)) || e}）；已写 ${written} 条`, read: recs.length + badLines, written, skipped, dryRun: dry }
+        }
         const rec = {
           rid: `${sid.slice(0, 8)}#i${batchTag}-${written + 1}`,
           uid: mintUid(),
@@ -3007,9 +3638,14 @@ function cleanDebtText(raw) {
         }
         while (usedRids.has(rec.rid)) rec.rid = `${sid.slice(0, 8)}#i${batchTag}-${written + 1}-${Math.random().toString(36).slice(2, 5)}`
         usedRids.add(rec.rid)
-        appendFileSync(join(dir, `${sid.replace(/[^\w.-]/g, '_').slice(0, 40)}.jsonl`), JSON.stringify(rec) + '\n', 'utf8')
+        try {
+          withFileLock(cfg.dir, () => appendLineSafe(join(dir, `${sid.replace(/[^\w.-]/g, '_').slice(0, 40)}.jsonl`), JSON.stringify(rec)))
+        } catch (e) {
+          return { error: `原文轨写不进去（${(e && (e.code || e.message)) || e}）；已写 ${written} 条`, read: recs.length + badLines, written, skipped, dryRun: dry }
+        }
         written++
       }
+      if (written) { try { rawIndex.invalidate() } catch { /* ignore */ } }
       return { read: recs.length + badLines, written, skipped, dryRun: dry }
     },
   })
@@ -3032,7 +3668,7 @@ function cleanDebtText(raw) {
     },
     timeoutMs: 60000,
     async execute(args) {
-      ensureDir(exportRoot)
+      try { ensureDir(exportRoot) } catch (e) { return { error: `导出写不进去（${(e && (e.code || e.message)) || e}）` } }
       loadFacts()
       const dead = supersededIds()
       const live = facts.filter((f) => !dead.has(f.id) && f.ns !== 'private')
@@ -3073,7 +3709,12 @@ function cleanDebtText(raw) {
       }
       const file = join(exportRoot, `heart-${dayOf(Date.now())}.md`)
       const body = out.join('\n')
-      appendFileSync(file, body, 'utf8')
+      try {
+        ensureDir(exportRoot)
+        withFileLock(cfg.dir, () => appendFileSync(file, body, 'utf8'))
+      } catch (e) {
+        return { error: `导出写不进去（${(e && (e.code || e.message)) || e}）` }
+      }
       return { file, facts: live.length, threads: th.length, diaryDays: files.length, bytes: Buffer.byteLength(body) }
     },
   })
@@ -3111,7 +3752,7 @@ function cleanDebtText(raw) {
     timeoutMs: 20000,
     async execute(args) {
       const action = String(args?.action || 'write').trim().toLowerCase() || 'write'
-      ensureDir(lettersRoot())
+      try { ensureDir(lettersRoot()) } catch (e) { return { error: `信写不进去（${(e && (e.code || e.message)) || e}）` } }
       if (action === 'list') {
         let files = []
         try { files = readdirSync(lettersRoot()).filter((f) => f.endsWith('.md')).sort().reverse() } catch { files = [] }
@@ -3146,7 +3787,11 @@ function cleanDebtText(raw) {
       const file = join(lettersRoot(), `${day}-${slug}.md`)
       if (!isInside(lettersRoot(), file)) return { error: '标题不合法：解析后的路径超出了信件目录' }
       const txt = `# ${title}\n\n*写给${to} · ${day} ${p2(d.getHours())}:${p2(d.getMinutes())}*\n\n${body}\n`
-      writeFileSync(file, txt, 'utf8')
+      try {
+        withFileLock(cfg.dir, () => atomicWrite(file, txt))
+      } catch (e) {
+        return { error: `信写不进去（${(e && (e.code || e.message)) || e}）` }
+      }
       return { action: 'write', file: `${day}-${slug}.md`, chars: body.length, title, to }
     },
   })
@@ -3175,6 +3820,7 @@ function cleanDebtText(raw) {
     async execute(args) {
       const day = str(args?.day, '') || dayOf(Date.now())
       const want = Math.max(1, Math.min(8, Number(args?.lines) || 4))
+      await ensureRawIndex()
       const all = loadRawAll().filter((r) => dayOf(r.at) === day && r.who === '用户')
       const pool = []
       const seen = new Set()
@@ -3272,6 +3918,7 @@ function cleanDebtText(raw) {
       loadFacts()
       const dead = supersededIds()
       const live = facts.filter((f) => !dead.has(f.id))
+      await ensureRawIndex()
       const raw = loadRawAll()
       const rawById = new Map(raw.map((r) => [r.rid, r]))
       // 默认不把私密/隔离事实放进抽检池（否则 weak / worst 会把私密全文写进反思报告）
@@ -3443,9 +4090,13 @@ function cleanDebtText(raw) {
     async execute(args) {
       const text = String(args?.text || '').trim()
       if (!text) return { error: 'text 为空' }
-      const rec = { id: `m${Date.now().toString(36)}`, at: Date.now(), kind: str(args?.kind, '随口'), text }
-      ensureDir(cfg.dir)
-      appendFileSync(marksFile(), JSON.stringify(rec) + '\n', 'utf8')
+      const rec = { id: mintId('m'), at: Date.now(), kind: str(args?.kind, '随口'), text }
+      try {
+        ensureDir(cfg.dir)
+        withFileLock(cfg.dir, () => appendLineSafe(marksFile(), JSON.stringify(rec)))
+      } catch (e) {
+        return { error: `里程碑写不进去（${(e && (e.code || e.message)) || e}）` }
+      }
       const all = loadMarks()
       return { ...rec, count: all.length }
     },
@@ -3471,6 +4122,7 @@ function cleanDebtText(raw) {
     },
     timeoutMs: 60000,
     async execute() {
+      await ensureRawIndex()
       const raw = loadRawAll()
       loadFacts()
       const dead = supersededIds()
@@ -3557,6 +4209,7 @@ function cleanDebtText(raw) {
     timeoutMs: 30000,
     async execute(args) {
       const day = str(args?.day, dayOf(Date.now()))
+      await ensureRawIndex()
       const raw = loadRawAll().filter((r) => r.who === '用户' && dayOf(Number(r.at) || 0) === day && niceLine(r.text))
       if (!raw.length) return { error: `这天他没留下什么话（${day}）` }
       const pick = raw[(Number(day.replace(/-/g, '')) + raw.length) % raw.length]
@@ -3583,6 +4236,7 @@ function cleanDebtText(raw) {
     timeoutMs: 30000,
     async execute() {
       const now = Date.now()
+      await ensureRawIndex()
       const raw = loadRawAll().filter((r) => {
         const at = Number(r.at) || 0
         return r.who === '用户' && now - at > 3 * 86400e3 && niceLine(r.text)
@@ -3622,8 +4276,12 @@ function cleanDebtText(raw) {
     async execute(args) {
       const add = str(args?.add, '').trim()
       if (add) {
-        ensureDir(cfg.dir)
-        appendFileSync(marksFile(), JSON.stringify({ id: `m${Date.now().toString(36)}`, at: Date.now(), kind: '纪念', text: add }) + '\n', 'utf8')
+        try {
+          ensureDir(cfg.dir)
+          withFileLock(cfg.dir, () => appendLineSafe(marksFile(), JSON.stringify({ id: mintId('m'), at: Date.now(), kind: '纪念', text: add })))
+        } catch (e) {
+          return { error: `纪念日写不进去（${(e && (e.code || e.message)) || e}）` }
+        }
       }
       const today = new Date()
       const list = []
@@ -3656,8 +4314,11 @@ function cleanDebtText(raw) {
       const full = join(root, e.name)
       if (e.isDirectory()) {
         if (e.name === 'backup') continue  // 备份目录自己不进备份，防套娃
+        if (e.name === '.plugin-manager') continue // 宿主插件管理器日志，不是用户数据
         walkFiles(full, base, out)
       } else if (e.isFile()) {
+        // 跳过写锁与原子写临时文件：它们是运行中产物，不是记忆数据
+        if (e.name === '.memory-tracks.lock' || e.name.includes('.tmp-')) continue
         out.push({ full, rel: full.slice(base.length).replace(/^[\\/]/, '').split(/[\\/]/).join('/') })
       }
     }
@@ -3684,7 +4345,17 @@ function cleanDebtText(raw) {
     },
     timeoutMs: 120000,
     async execute(args) {
-      ensureDir(backupRoot())
+      try {
+        ensureDir(backupRoot())
+        const bst = statSync(backupRoot())
+        if (!bst.isDirectory()) return { error: '备份目录不可写（被同名文件占用）' }
+        // 真正探一下写权限（Windows 上目录 ACL/只读属性不会在 ensureDir 暴露）
+        const probe = join(backupRoot(), `.probe-${process.pid}-${Date.now().toString(36)}`)
+        writeFileSync(probe, '', 'utf8')
+        rmSync(probe, { force: true })
+      } catch (e) {
+        return { error: `备份目录不可写（${(e && (e.code || e.message)) || e}）` }
+      }
       const stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19)
       let label = String(args?.label || '').trim().replace(/[^\w\u4e00-\u9fff.-]+/g, '-').slice(0, 30)
       if (label && !isSafeSlug(label) && !/^[\p{L}\p{N}_.-]+$/u.test(label)) label = ''
@@ -3696,35 +4367,29 @@ function cleanDebtText(raw) {
       if (!isInside(backupRoot(), outFile)) return { error: '路径不合法' }
       const files = walkFiles(cfg.dir)
       if (!files.length) return { error: '数据目录是空的，没什么可备份' }
-      // 先拷到临时目录再 tar，避开把 backup/ 自己打进去
-      const staging = join(backupRoot(), `.staging-${Date.now().toString(36)}`)
+      // 纯 Node 写 tgz（lib/archive.mjs）：不依赖系统 tar，也不受 PATH 里 GNU tar / bsdtar 顺序影响。
+      // 文件在打包瞬间被写（半截行/临时文件）也不影响：读到的就是当下那份字节。
       try {
-        mkdirSync(staging, { recursive: true })
-        for (const f of files) {
-          const dest = join(staging, f.rel)
-          ensureDir(dirname(dest))
-          copyFileSync(f.full, dest)
-        }
-        try {
-          execFileSync('tar', ['-czf', outFile, '-C', staging, '.'], { timeout: 120000, stdio: 'pipe' })
-        } catch (e) {
-          return { error: '打包失败：' + String(e && e.message || e).slice(0, 200) }
-        }
+        await writeTgz(outFile, files)
+      } catch (e) {
+        return { error: '打包失败：' + String(e && e.message || e).slice(0, 200) }
+      }
+      try {
         const st = statSync(outFile)
         return { file: outFile, files: files.length, bytes: st.size, name }
-      } finally {
-        try { rmSync(staging, { recursive: true, force: true }) } catch { /* ignore */ }
+      } catch (e) {
+        return { error: '打包失败：' + String(e && e.message || e).slice(0, 200) }
       }
     },
   })
 
   reg({
     name: 'mem_restore',
-    description: '从备份包恢复记忆：只补本地还没有的文件，绝不覆盖、绝不删除已有的（符合「不删」）。path 指向 .tgz 或解压后的目录。',
+    description: '从备份包恢复记忆：只补本地还没有的文件，绝不覆盖、绝不删除已有的（符合「不删」）。path 指向 .tgz/.tar.gz，或位于 <dir>/backup/ 内的解压目录。',
     parameters: {
       type: 'object',
       properties: {
-        path: { type: 'string', description: '备份文件（.tgz）或备份目录的绝对路径。' },
+        path: { type: 'string', description: '备份文件（.tgz/.tar.gz）的绝对路径，或 <dir>/backup/ 内的备份目录绝对路径。' },
         dryRun: { type: 'boolean', description: '默认 true 只报告会补哪些；false 才真写入。' },
       },
       required: ['path'],
@@ -3744,60 +4409,105 @@ function cleanDebtText(raw) {
       if (!srcPath || srcPath.includes('\0')) return { error: 'path 为空或不合法' }
       if (!existsSync(srcPath)) return { error: `找不到备份：${srcPath}` }
       const dryRun = args?.dryRun !== false
-      let extractDir = null
-      let root = srcPath
+      // 先解析成内存条目列表：.tgz 用纯 Node 解析（不调用系统 tar、不先解压到临时目录），
+      // 目录备份直接遍历。任何路径不安全/损坏都在写盘前拒绝，不会留下半截解包目录。
+      let entries = []
       try {
         const st = statSync(srcPath)
         if (st.isFile()) {
           if (!/\.t(ar\.)?gz$/i.test(srcPath) && !srcPath.endsWith('.tgz')) return { error: '只接受 .tgz/.tar.gz 或目录' }
-          extractDir = join(backupRoot(), `.restore-${Date.now().toString(36)}`)
-          mkdirSync(extractDir, { recursive: true })
+          let parsed
           try {
-            execFileSync('tar', ['-xzf', srcPath, '-C', extractDir], { timeout: 120000, stdio: 'pipe' })
+            parsed = readTgzFile(srcPath)
           } catch (e) {
-            return { error: '解压失败：' + String(e && e.message || e).slice(0, 200) }
+            const msg = String(e && e.message || e).slice(0, 200)
+            // 路径穿越/链接条目属于「不安全的包」，与「坏包」分开给 code，方便调用方区别处理
+            const unsafe = /不安全的/.test(msg)
+            return { error: (unsafe ? '' : '解压失败：') + msg, code: unsafe ? 'EUNSAFEPATH' : 'EBADARCHIVE' }
           }
-          root = extractDir
-        } else if (!st.isDirectory()) {
+          for (const en of parsed) {
+            if (!en.rel || en.rel.includes('..')) return { error: `备份包包含不安全的路径：${String(en.rel).slice(0, 80)}`, code: 'EUNSAFEPATH' }
+            entries.push({ rel: en.rel, data: en.data })
+          }
+        } else if (st.isDirectory()) {
+          // 目录备份必须位于插件自己的 backup 根下；.tgz 是可校验的只读归档，仍允许用户指定任意位置。
+          // 目录源若任意放开，调用方可能把无关可读目录静默收进记忆库。
+          if (!isInside(backupRoot(), srcPath)) {
+            return { error: '目录备份必须位于记忆目录的 backup/ 下（或改用 .tgz 备份文件）', code: 'EOUTSIDEBACKUP' }
+          }
+          const all = []
+          const walkAll = (dir, base = srcPath) => {
+            let ents = []
+            try { ents = readdirSync(dir, { withFileTypes: true }) } catch { return }
+            for (const e of ents) {
+              const full = join(dir, e.name)
+              if (e.isDirectory()) walkAll(full, base)
+              else if (e.isFile()) {
+                if (e.name === '.memory-tracks.lock') continue
+                all.push({ full, rel: full.slice(base.length).replace(/^[\\/]/, '').split(/[\\/]/).join('/') })
+              }
+            }
+          }
+          walkAll(srcPath)
+          for (const f of all) {
+            const rel = safeEntryPath(f.rel)
+            if (!rel) return { error: `备份目录包含不安全的路径：${String(f.rel).slice(0, 80)}`, code: 'EUNSAFEPATH' }
+            entries.push({ rel, file: f.full })
+          }
+        } else {
           return { error: 'path 既不是文件也不是目录' }
         }
-        const incoming = walkFiles(root)
-        // walkFiles 会跳过名为 backup 的子目录；恢复时我们要全部，重写一个不跳过的
-        const all = []
-        const walkAll = (dir, base = root) => {
-          let ents = []
-          try { ents = readdirSync(dir, { withFileTypes: true }) } catch { return }
-          for (const e of ents) {
-            const full = join(dir, e.name)
-            if (e.isDirectory()) walkAll(full, base)
-            else if (e.isFile()) all.push({ full, rel: full.slice(base.length).replace(/^[\\/]/, '').split(/[\\/]/).join('/') })
-          }
-        }
-        all.length = 0
-        walkAll(root)
-        let wouldAdd = 0, skipped = 0, added = 0
-        const samples = []
-        for (const f of all) {
-          if (!f.rel || f.rel.includes('..')) { skipped++; continue }
-          const dest = join(cfg.dir, f.rel)
-          if (!isInside(cfg.dir, dest)) { skipped++; continue }
-          if (existsSync(dest)) { skipped++; continue }
-          wouldAdd++
-          if (samples.length < 8) samples.push(f.rel)
-          if (!dryRun) {
-            ensureDir(dirname(dest))
-            copyFileSync(f.full, dest)
-            added++
-          }
-        }
-        // 恢复后刷新内存中的事实
-        if (!dryRun && added) {
-          try { factsAt = 0; loadFacts() } catch { /* ignore */ }
-        }
-        return { dryRun, wouldAdd, skipped, added: dryRun ? 0 : added, sample: samples }
-      } finally {
-        if (extractDir) try { rmSync(extractDir, { recursive: true, force: true }) } catch { /* ignore */ }
+      } catch (e) {
+        return { error: '读取备份失败：' + String(e && e.message || e).slice(0, 200), code: 'EBADARCHIVE' }
       }
+      let wouldAdd = 0, skipped = 0, added = 0, filled = 0
+      const samples = []
+      const errors = []
+      // 本地同名文件是 0 字节的占位（插件启动时预建的 facts.jsonl/alerts.jsonl，或上次清空留下的空壳），
+      // 不算「已有数据」：备份里这份有内容时视为空缺补入。非空文件一律不动（只补缺，绝不覆盖）。
+      const isEmptyPlaceholder = (p) => {
+        try { const st = statSync(p); return st.isFile() && st.size === 0 } catch { return false }
+      }
+      for (const en of entries) {
+        const rel = safeEntryPath(en.rel)
+        if (!rel) { skipped++; continue }
+        const dest = join(cfg.dir, ...rel.split('/'))
+        if (!isInside(cfg.dir, dest)) { skipped++; continue }
+        let entrySize = 0
+        try { entrySize = en.data ? en.data.length : statSync(en.file).size } catch { skipped++; continue }
+        if (existsSync(dest) && !(entrySize > 0 && isEmptyPlaceholder(dest))) { skipped++; continue }
+        const willFill = existsSync(dest)
+        wouldAdd++
+        if (samples.length < 8) samples.push(rel)
+        if (!dryRun) {
+          try {
+            ensureDir(dirname(dest))
+            // 原子落盘：先写临时文件再 rename，避免写到一半留下半截文件；已存在同名非空文件绝不覆盖
+            const tmp = `${dest}.restore-tmp-${process.pid}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`
+            try {
+              if (en.data) writeFileSync(tmp, en.data)
+              else copyFileSync(en.file, tmp)
+              if (existsSync(dest) && !(entrySize > 0 && isEmptyPlaceholder(dest))) { try { rmSync(tmp, { force: true }) } catch { /* ignore */ } skipped++; wouldAdd--; if (samples[samples.length - 1] === rel) samples.pop(); continue }
+              renameSync(tmp, dest)
+              added++
+              if (willFill) filled++
+            } catch (e) {
+              try { rmSync(tmp, { force: true }) } catch { /* ignore */ }
+              throw e
+            }
+          } catch (e) {
+            errors.push(`${rel}: ${(e && (e.code || e.message)) || e}`)
+          }
+        }
+      }
+      // 恢复后刷新内存中的事实
+      if (!dryRun && added) {
+        try { factsAt = 0; loadFacts() } catch { /* ignore */ }
+      }
+      if (errors.length) {
+        return { error: `恢复未全部完成（成功 ${added}，失败 ${errors.length}）：${errors.slice(0, 3).join('；')}`, dryRun, wouldAdd, skipped, added: dryRun ? 0 : added, filled, sample: samples, failed: errors.length }
+      }
+      return { dryRun, wouldAdd, skipped, added: dryRun ? 0 : added, filled, sample: samples }
     },
   })
 
@@ -3833,16 +4543,11 @@ function cleanDebtText(raw) {
         if (!text || !String(text).toLowerCase().includes(ql)) return
         hits.push({ source, text: String(text).slice(0, 240), id: id || undefined, at: at || 0 })
       }
-      // raw
-      let n = 0
-      forEachRawRecord((rec) => {
-        if (n >= k) return true
-        if (String(rec.text || '').toLowerCase().includes(ql)) {
-          hits.push({ source: 'raw', text: String(rec.text).slice(0, 240), id: rec.uid || rec.rid, at: rec.at || 0 })
-          n++
-        }
-        return false
-      }, { includeArchive: true })
+      // raw（M4：优先走原文索引，按需懒建；索引不可用时退回直接扫描）
+      const rawHits = await scanRawAsync((rec) => String(rec.text || '').toLowerCase().includes(ql), k, { includeArchive: true, allowIsolated: true })
+      for (const rec of rawHits) {
+        hits.push({ source: 'raw', text: String(rec.text).slice(0, 240), id: rec.uid || rec.rid, at: rec.at || 0 })
+      }
       // facts
       loadFacts()
       const dead = supersededIds()
@@ -3928,26 +4633,49 @@ function cleanDebtText(raw) {
       const live = facts.filter((f) => !dead.has(f.id) && (allowPriv || f.ns !== 'private'))
       const k = Math.max(1, Math.min(30, Number(args?.k) || 10))
       const pairs = []
-      const negRe = /^(不|没|无|别|未)/
       // 常见对：喜欢/不喜欢、爱吃/不吃、会/不会、能/不能、有/没有
       const stripNeg = (s) => String(s || '').replace(/不|没|无|别|未/g, '')
+      // M4：预计算每条的否定标记 / 去否定文本 / 去否定 bigram，并用「实质 bigram（len≥2）」倒排索引取候选对；
+      // 输出顺序与原 O(n²) 完全一致：外层 i 升序、内层 j 升序，命中数达 k*3 即停。
+      const info = new Array(live.length)
+      const inv = new Map()
       for (let i = 0; i < live.length; i++) {
-        for (let j = i + 1; j < live.length; j++) {
-          const a = live[i], b = live[j]
-          const ta = String(a.text || ''), tb = String(b.text || '')
+        const t = String(live[i].text || '')
+        const it = { t, neg: /不|没|无|别|未/.test(t), g: null, sub: null }
+        if (t.length >= 2) {
+          const ga = grams(stripNeg(t))
+          it.g = ga
+          it.sub = [...ga].filter((g) => g.length >= 2)
+          for (const g of it.sub) {
+            const a = inv.get(g)
+            if (a) a.push(i); else inv.set(g, [i])
+          }
+        }
+        info[i] = it
+      }
+      for (let i = 0; i < live.length; i++) {
+        const A = info[i]
+        if (!A.g || !A.sub.length) continue
+        // 候选 j>i：共享至少一个实质 bigram 的条目（倒排列表天然升序，去重后仍升序）
+        const cand = new Set()
+        for (const g of A.sub) {
+          const a = inv.get(g)
+          if (!a) continue
+          for (const j of a) if (j > i) cand.add(j)
+        }
+        const js = [...cand].sort((x, y) => x - y)
+        for (const j of js) {
+          const B = info[j]
+          if (A.neg === B.neg || !B.g) continue
+          const ta = A.t, tb = B.t
           if (ta.length < 2 || tb.length < 2) continue
-          // 一个带否定、一个不带，去掉否定后字面很像
-          const aNeg = /不|没|无|别|未/.test(ta)
-          const bNeg = /不|没|无|别|未/.test(tb)
-          if (aNeg === bNeg) continue
-          const sa = stripNeg(ta), sb = stripNeg(tb)
-          const sc = dice(grams(sa), grams(sb))
+          const sc = dice(A.g, B.g)
           if (sc < 0.55) continue
           // 还要求共享至少一个实质词
-          const ga = [...grams(sa)].filter((g) => g.length >= 2)
-          const gb = new Set([...grams(sb)].filter((g) => g.length >= 2))
-          const share = ga.filter((g) => gb.has(g))
+          const gb = new Set(B.sub)
+          const share = A.sub.filter((g) => gb.has(g))
           if (share.length < 1) continue
+          const a = live[i], b = live[j]
           pairs.push({
             reason: `一个肯定、一个否定，像在说同一件事（像 ${sc.toFixed(2)}，共用「${share.slice(0, 3).join('、')}」）`,
             a: { id: a.id, text: ta.slice(0, 80) },
@@ -4184,6 +4912,7 @@ function cleanDebtText(raw) {
     if (dayInfo.completed >= cfg.reflectMaxPerDay) {
       return { ok: false, error: `今日反思已达上限（${dayInfo.completed}/${cfg.reflectMaxPerDay}）`, status: 'limit', completedToday: dayInfo.completed }
     }
+    await ensureRawIndex()
     const all = allRawForReflect()
     const batch = Math.max(1, Number(cfg.reflectBatchSize) || 200)
     const modeAsked = String(args?.mode || 'auto')
@@ -4363,6 +5092,16 @@ function cleanDebtText(raw) {
       state.lastRun = { runId, at: now, mode: chosen, file: basename(reportFile), window: { fromKey, toKey, count: windowRecords.length } }
       atomicWrite(reflectStateFile, JSON.stringify(state, null, 2) + '\n')
       try { appendJsonl(reflectLogFile, { at: now, runId, mode: chosen, file: basename(reportFile), fromKey, toKey, count: windowRecords.length, privateSkipped, userCount, assistantCount, conflicts: conflicts.length, mergeSuggestions: mergeSuggestions.length }) } catch {}
+      // 工作台「自动整理」日志：真实反思结果（窗口、建议、冲突、耗时）。
+      try {
+        appendOrganizeLog({
+          kind: 'reflect', by: args?.mode === 'auto' ? 'auto-reflect' : 'mem_reflect', ok: true,
+          runId, mode: chosen, count: windowRecords.length,
+          suggestions: mergeSuggestions.length, conflicts: conflicts.length,
+          skipped: privateSkipped, ms: Math.max(0, Date.now() - now),
+          note: `反思完成：窗口 ${windowRecords.length} 条原话，合并建议 ${mergeSuggestions.length} 组，冲突 ${conflicts.length} 对`,
+        })
+      } catch {}
     }
     if (signal?.aborted) return { ok: false, cancelled: true, error: '反思被用户活动打断，未写游标' }
     return {
@@ -4532,6 +5271,14 @@ function cleanDebtText(raw) {
           saveFacts(out, factsCorrupt)
           facts = out
           factsAt = 0
+          try {
+            appendOrganizeLog({
+              kind: 'commit', by: 'mem_reflect', ok: true,
+              applied: plan.length, skipped: preSkipped.length,
+              refs: plan.slice(0, 20).map((u) => ({ keep: u.keep, drop: u.drop })),
+              note: `提交取代关系 ${plan.length} 组${preSkipped.length ? `，跳过 ${preSkipped.length} 组` : ''}`,
+            })
+          } catch { /* ignore */ }
           return {
             ok: true, action: 'commit', applied: plan.length, skipped: preSkipped.length,
             total: decisions.length, file: factsFile, skippedDetails: preSkipped,
@@ -4654,13 +5401,229 @@ function cleanDebtText(raw) {
     },
   })
 
+  // ── 只读导入原型（billion-context → memory-tracks）：不改 live、不写 bili 库
+  const biliDbOf = () => str(cfg.biliDbPath, defaultBiliDbPath())
+  const traceDir = join(cfg.dir, 'trace')
+
+  reg({
+    name: 'mem_source_status',
+    description: '只读报告 billion-context 源库状态（路径/版本/会话数/消息数/块数 active·inactive·tier）与 memory-tracks trace 是否已建、links 统计。不写任何文件。',
+    parameters: {
+      type: 'object',
+      properties: {
+        db: { type: 'string', description: '可选：bili index.db 路径，默认 ~/.local/share/billion-context/sessions/index.db' },
+      },
+      required: [],
+    },
+    output: {
+      schema: { type: 'object', additionalProperties: true },
+      render(_a, v) {
+        const o = v && typeof v === 'object' ? v : {}
+        if (o.error) return { type: 'text', text: `源状态读不出：${o.error}` }
+        const s = o.bili || {}
+        const b = s.blocks || {}
+        const t = o.trace || {}
+        return {
+          type: 'text',
+          text: [
+            `bili 源库：${s.path || '?'}${s.exists ? '' : '（不存在）'}`,
+            s.exists ? `  版本 user_version=${s.user_version} · 会话 ${s.sessions} · 消息 ${s.messages} · 块 ${b.total}（active ${b.active} / inactive ${b.inactive}；tier1 ${b.by_tier?.[1] || 0} / tier2 ${b.by_tier?.[2] || 0}）` : '',
+            `trace 目录：${t.dir || '?'}（${t.built ? '已建' : '未建'}）`,
+            t.blocks?.exists ? `  blocks.jsonl ${t.blocks.lines} 行` : '  blocks.jsonl 未生成',
+            t.links?.exists ? `  links.jsonl ${t.links.lines} 行（${JSON.stringify(o.links?.by_method || {})}）` : '  links.jsonl 未生成',
+            Array.isArray(s.warnings) && s.warnings.length ? `  bili 警告：${s.warnings.join('；')}` : '',
+          ].filter(Boolean).join('\n'),
+        }
+      },
+    },
+    timeoutMs: 30000,
+    async execute(args) {
+      const dbPath = str(args?.db, biliDbOf())
+      try {
+        const bili = await readBiliStatus(dbPath)
+        const trace = traceStatus(traceDir)
+        const links = trace.links.exists ? linkStats(readJsonlFile(trace.links.path)) : linkStats([])
+        return { ok: true, bili, trace, links }
+      } catch (e) {
+        return { ok: false, error: String(e?.message || e) }
+      }
+    },
+  })
+
+  reg({
+    name: 'mem_source_link',
+    description: '把 memory-tracks raw 轨与 billion-context 文本组做只读对齐（按同 session 顺序精确匹配同角色文本组，不猜 rid）。默认 dry-run，只报告不落盘；apply:true 才写 memory-tracks 自己的 trace/（blocks.jsonl、links.jsonl、messages.jsonl，以及紧凑索引 msg-index.json 供 shadow 快速读取）。读 bili 库走临时副本快照，不改活库、不在活库目录建 sidecar。',
+    parameters: {
+      type: 'object',
+      properties: {
+        apply: { type: 'boolean', description: '默认 false（dry-run）。true 才写 trace/blocks.jsonl、trace/links.jsonl、trace/messages.jsonl 与 trace/msg-index.json。' },
+        db: { type: 'string', description: '可选：bili index.db 路径。' },
+        session: { type: 'string', description: '可选：只处理指定 session_id 的 raw 链接。' },
+      },
+      required: [],
+    },
+    output: {
+      schema: { type: 'object', additionalProperties: true },
+      render(_a, v) {
+        const o = v && typeof v === 'object' ? v : {}
+        if (o.error) return { type: 'text', text: `导入失败：${o.error}` }
+        const b = o.blocks || {}, l = o.links || {}
+        return {
+          type: 'text',
+          text: [
+            `billion-context 只读导入（${o.dry_run ? 'dry-run，未写 trace/' : 'apply，已写 trace/'}）`,
+            `块 ${b.total}：active ${b.active} / inactive ${b.inactive}；tier1 ${b.tier1} / tier2 ${b.tier2}；effective 展开失败 ${b.expand_failed}`,
+            `raw 记录 ${o.raw?.records ?? 0} 条 → links ${l.total ?? 0}：匹配 ${l.matched ?? 0} / unmatched ${l.unmatched ?? 0} / ambiguous ${l.ambiguous ?? 0}`,
+            `bili 库未改动：${o.db_unchanged ? '是' : '否（活库可能正被写入）'}`,
+            o.messages ? `消息索引 ${o.messages.total} 条（带文本 ${o.messages.with_text}；${JSON.stringify(o.messages.by_kind || {})}）` : '',
+            o.wrote ? `写入：${o.wrote.blocks} ; ${o.wrote.links}${o.wrote.messages ? ` ; ${o.wrote.messages}` : ''}` : '',
+          ].filter(Boolean).join('\n'),
+        }
+      },
+    },
+    timeoutMs: 180000,
+    async execute(args) {
+      try {
+        return await runBiliImport({
+          dbPath: str(args?.db, biliDbOf()),
+          rawRoot: join(cfg.dir, 'raw'),
+          traceDir,
+          apply: args?.apply === true,
+          session: str(args?.session, '') || null,
+        })
+      } catch (e) {
+        return { ok: false, error: String(e?.message || e) }
+      }
+    },
+  })
+
+  reg({
+    name: 'mem_trace',
+    description: '按 ref（raw rid / uid / bili msg_id / bili ref 如 m00003）查 trace/links.jsonl 里对应的链接与覆盖它的块（blocks.jsonl）。bili ref 是 session 内序号，需带 session 线索（session 参数，或 links 里能命中）；否则返回空并提示。只读。',
+    parameters: {
+      type: 'object',
+      properties: {
+        ref: { type: 'string', description: 'raw rid（如 ab12cd34#17）、uid、bili msg_id 或 bili ref（如 m00003）' },
+        session: { type: 'string', description: '可选：session_id（查 bili ref 如 m00003 时用于限定 session）' },
+      },
+      required: ['ref'],
+    },
+    output: {
+      schema: { type: 'object', additionalProperties: true },
+      render(_a, v) {
+        const o = v && typeof v === 'object' ? v : {}
+        if (!o.found) {
+          if (o.hint) return { type: 'text', text: `trace 里没有 ${o.query || ''} 的链接或块：${o.hint}` }
+          return { type: 'text', text: `trace 里没有 ${o.query || ''} 的链接或块（先跑 mem_source_link apply 生成 trace/）` }
+        }
+        const lines = [`trace ${o.query}：links ${o.links?.length || 0} 条，块 ${o.blocks?.length || 0} 个`]
+        for (const l of o.links || []) lines.push(`  link ${l.rid} ${l.who} [${l.method}] msg_ids=${(l.msg_ids || []).join(',') || '-'}`)
+        for (const b of o.blocks || []) lines.push(`  块 ${b.block_id} tier${b.tier} ${b.active ? 'active' : 'inactive'} ${b.start_ref || '?'}..${b.end_ref || '?'}（${b.session_id}）`)
+        return { type: 'text', text: lines.join('\n') }
+      },
+    },
+    timeoutMs: 30000,
+    async execute(args) {
+      const ref = String(args?.ref || '').trim()
+      const session = str(args?.session, '')
+      return traceRef(traceDir, ref, session ? { session } : undefined)
+    },
+  })
+
+  // ── shadow-run 只观察（billion-context → dsh-memory-tracks）：不改请求、不改流
+  // 仅 shadow===true 时挂 llm/stream 旁听；返回 next() 的原迭代器；一切异常/写盘失败吞掉。
+  const shadowObserver = createShadowObserver({ traceDir: cfg.shadowDir })
+  if (cfg.shadow === true) {
+    try {
+      ctx.on('llm/stream', (options, next) => {
+        try { shadowObserver.observe(options) } catch { /* 观察失败不影响主请求 */ }
+        return next()
+      })
+    } catch (e) {
+      try { ctx.logger?.warn?.(`memory-tracks: shadow 监听注册失败 ${(e && e.message) || e}`) } catch {}
+    }
+  }
+
+  // ── 单 owner 压缩引擎（路线 A）：仅 owner===true 时挂载，成为 ctx.compaction。
+  // owner:false（默认）时这一段完全不执行，行为与旧版一致。
+  // 不抢座位：已有 ctx.compaction 实现或检测到 billion-context 活跃 → 抛错拒绝启动。
+  if (cfg.owner === true) {
+    const engine = installOwnerEngine(ctx, {
+      ownerMode: cfg.ownerMode,
+      auto: cfg.ownerAuto,
+      thresholdRatio: cfg.ownerThresholdRatio,
+      retainRatio: cfg.ownerRetainRatio,
+      headroomTokens: cfg.ownerHeadroomTokens,
+      summaryMaxTokens: cfg.ownerSummaryMaxTokens,
+      maxOverflowRetries: cfg.ownerMaxOverflowRetries,
+      compactionRetries: cfg.ownerCompactionRetries,
+      summarizationProvider: cfg.ownerSummarizationProvider,
+      summarizationModel: cfg.ownerSummarizationModel,
+      traceDir: cfg.shadowDir,
+      hostRoot: cfg.ownerHostRoot,
+      logger: ctx.logger,
+    })
+    testing.ownerEngine = engine
+    ctx.logger?.info?.(`memory-tracks: owner 压缩引擎已挂载（ctx.compaction，mode=${cfg.ownerMode}）`)
+  }
+
+  reg({
+    name: 'mem_shadow_report',
+    description: '只读汇总 shadow-run 观察记录（trace/shadow.jsonl）：请求数、would_rewrite 命中率、token 粗估、prefix 重付估算、id 空间对不上的会话。可按 session 过滤。',
+    parameters: {
+      type: 'object',
+      properties: {
+        session: { type: 'string', description: '可选：只看某个 session_id 的记录。' },
+      },
+      required: [],
+    },
+    output: {
+      schema: { type: 'object', additionalProperties: true },
+      render(_a, v) {
+        const o = v && typeof v === 'object' ? v : {}
+        if (o.error) return { type: 'text', text: `shadow 报告读不出：${o.error}` }
+        const pct = (x) => `${(Number(x || 0) * 100).toFixed(1)}%`
+        const s = o.summary || {}
+        const lines = [
+          `shadow 记录：${o.file || '?'}${o.exists ? '' : '（尚未生成）'}`,
+          `请求 ${s.requests || 0} 条 · would_rewrite ${s.would_rewrite_requests || 0} 条（${pct(s.coverage_rate)}）`,
+          `文本映射：命中 ${s.mapped_msgs || 0} / 歧义 ${s.ambiguous_text_msgs || 0} / 未映射 ${s.unmapped_msgs || 0}（映射率 ${pct(s.mapping_rate)}）`,
+          `token 粗估合计 ${s.est_tokens_total || 0} · prefix 重付粗估合计 ${s.repay_est_tokens_total || 0}`,
+          `id 空间对不上的会话：${(s.id_space_mismatch_sessions || []).length ? s.id_space_mismatch_sessions.join('、') : '无'}`,
+        ]
+        for (const [sid, b] of Object.entries(s.by_session || {})) {
+          lines.push(`  · ${sid}：请求 ${b.requests} / 命中 ${b.would_rewrite_requests}（${pct(b.coverage_rate)}）/ est ${b.est_tokens_total} / repay ${b.repay_est_tokens_total}${b.id_space_mismatch_suspect ? ' / id 对不上' : ''}`)
+        }
+        return { type: 'text', text: lines.join('\n') }
+      },
+    },
+    timeoutMs: 30000,
+    async execute(args) {
+      try {
+        const file = join(cfg.shadowDir, SHADOW_FILE)
+        const exists = existsSync(file)
+        let records = []
+        if (exists) {
+          records = readFileSync(file, 'utf8').split('\n').filter(Boolean)
+            .map((l) => { try { return JSON.parse(l) } catch { return null } }).filter(Boolean)
+        }
+        const want = str(args?.session, '')
+        if (want) records = records.filter((r) => String(r.session_id || '') === want)
+        const summary = summarizeShadow(records)
+        return { ok: true, file, exists, session: want || '', summary }
+      } catch (e) {
+        return { ok: false, error: String(e?.message || e) }
+      }
+    },
+  })
+
   // ── 记忆本页面（0.9.5）：列出有效事实，可改正（新写一条 + 旧的标取代，不删）
   // 默认不展示 ns=private 的私密事实（用户之前选择保留 glance 泄露行为，但新页面默认更稳妥）。
   const escapeHtml = (s) => String(s ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;')
   const buildMemoryPage = ({ includePrivate = false, msg = '' } = {}) => {
     loadFacts()
     const dead = supersededIds()
-    const live = facts.filter((f) => !dead.has(f.id) && (includePrivate || f.ns !== 'private'))
+    const live = facts.filter((f) => !dead.has(f.id) && f.ns !== 'isolated' && (includePrivate || f.ns !== 'private'))
       .slice()
       .sort((a, b) => (b.at || 0) - (a.at || 0))
     const rows = live.map((f) => {
@@ -4734,6 +5697,591 @@ ${rows || '<tr><td colspan="5">还没有有效事实。</td></tr>'}
     return out
   }
 
+  // ==================================================================
+  // 本地可视化工作台（/ui + /api/wb/*）：只读为主、按需写插件自己的状态；全部本地回环。
+  // ==================================================================
+  const WB_UI_DIR = join(PLUGIN_DIR, 'ui')
+  const wbReadAsset = (dir, rel) => readFileSync(join(dir, rel))
+  const wbExistsAsset = (dir, rel) => existsSync(join(dir, rel))
+
+  const readJsonlTail = (file, max = 200) => {
+    if (!existsSync(file)) return []
+    let lines = []
+    try { lines = readFileSync(file, 'utf8').split('\n').filter(Boolean) } catch { return [] }
+    const out = []
+    for (const l of lines.slice(-max)) {
+      try { const o = JSON.parse(l); if (o && typeof o === 'object') out.push(o) } catch { /* 坏行跳过 */ }
+    }
+    return out
+  }
+  const dirSize = (root, cap = 20000) => {
+    let bytes = 0, files = 0, dirs = 0
+    let seen = 0
+    const walk = (d) => {
+      let ents = []
+      try { ents = readdirSync(d, { withFileTypes: true }) } catch { return }
+      for (const e of ents) {
+        if (seen++ > cap) return
+        const p = join(d, e.name)
+        if (e.isDirectory()) { dirs++; walk(p) }
+        else if (e.isFile()) { files++; try { bytes += statSync(p).size } catch { /* ignore */ } }
+      }
+    }
+    try { const s = statSync(root); if (!s.isDirectory()) return { bytes: s.size, files: 1, dirs: 0, exists: true } } catch { return { bytes: 0, files: 0, dirs: 0, exists: false } }
+    walk(root)
+    return { bytes, files, dirs, exists: true }
+  }
+  /** 原话时间线（新→旧）：直接读 raw/ 与 archive/，默认不展示 private / isolated。 */
+  const wbRawTimeline = ({ limit = 60, role = '', q = '', includePrivate = false } = {}) => {
+    const lim = Math.max(1, Math.min(200, Number(limit) || 60))
+    const out = []
+    const kw = String(q || '').toLowerCase()
+    const pushRec = (rec) => {
+      if (!rec || !rec.text) return false
+      if (rec.ns === 'isolated') return false
+      if (!includePrivate && rec.ns === 'private') return false
+      if (role && String(rec.who || '') !== role) return false
+      if (kw && !String(rec.text).toLowerCase().includes(kw)) return false
+      out.push({ rid: rec.rid || '', uid: rec.uid || '', at: Number(rec.at) || 0, who: rec.who || '', sid: rec.sid || '', kind: rec.kind || '', text: String(rec.text) })
+      return out.length >= lim
+    }
+    for (const dir of rawFiles()) {
+      let files = []
+      try { files = readdirSync(dir).filter((f) => f.endsWith('.jsonl')).sort().reverse() } catch { continue }
+      for (const f of files) {
+        let lines = []
+        try { lines = readFileSync(join(dir, f), 'utf8').split('\n') } catch { continue }
+        for (let i = lines.length - 1; i >= 0; i--) {
+          if (!lines[i]) continue
+          let rec; try { rec = JSON.parse(lines[i]) } catch { continue }
+          if (pushRec(rec)) return { records: out, truncated: true }
+        }
+      }
+    }
+    for (const gz of scanArchiveFiles()) {
+      let txt = ''
+      try { txt = gunzipSync(readFileSync(gz)).toString('utf8') } catch { continue }
+      const lines = txt.split('\n')
+      for (let i = lines.length - 1; i >= 0; i--) {
+        if (!lines[i]) continue
+        let rec; try { rec = JSON.parse(lines[i]) } catch { continue }
+        if (pushRec(rec)) return { records: out, truncated: true }
+      }
+    }
+    return { records: out, truncated: false }
+  }
+  const wbFactVisible = (f, includePrivate) => !!(f && f.ns !== 'isolated' && (includePrivate || f.ns !== 'private'))
+  const wbLiveFacts = (includePrivate = false) => {
+    loadFacts()
+    const dead = supersededIds()
+    return facts.filter((f) => !dead.has(f.id) && wbFactVisible(f, includePrivate))
+  }
+  const wbFactDto = (f) => ({
+    id: f.id, at: Number(f.at) || 0, layer: f.layer || 'L2', text: String(f.text || ''),
+    ref: f.ref || '', supersedes: f.supersedes || '', src: f.src || '',
+    hasRef: !!f.ref, ns: f.ns || '', tidiedBy: f.tidiedBy || '',
+  })
+  // 与时间线共用可见性规则：隔离记录永不进工作台，私密记录仅显式请求时返回。
+  const wbRawByRef = async (ref, { includePrivate = false } = {}) => {
+    const q = String(ref || '').trim()
+    if (!q) return null
+    const visible = (r) => r && r.ns !== 'isolated' && (includePrivate || r.ns !== 'private')
+    try {
+      const hits = await findRawByRef(q)
+      const rec = hits.find(visible)
+      if (rec) return rec
+      if (hits.length) return null // 索引已命中但都不可见时，不再退回扫描碰运气。
+    } catch { /* 索引不可用时退回直接扫描 */ }
+    const hits = scanRawDirect((r) => r.uid === q || r.rid === q, 20, { allowIsolated: false, includeArchive: true })
+    return hits.find(visible) || null
+  }
+  const wbMeta = async () => ({
+    plugin: PLUGIN_META,
+    edition: cfg.edition,
+    coreTools: CORE_TOOLS,
+    moduleCount: WB_MODULES.length,
+    groups: WB_GROUP_DEFS,
+    port: webState.port,
+    host: '127.0.0.1',
+    dataDir: cfg.dir,
+  })
+  const wbOverview = async () => {
+    let dirProbe = { ok: false, error: '探测未执行' }
+    try { dirProbe = probeDirWritable(cfg.dir) } catch (e) { dirProbe = { ok: false, error: String((e && e.message) || e) } }
+    let sem = { state: 'pending', label: '尚未触发', text: '尚未触发', error: '' }
+    try { sem = semanticState() } catch (e) { sem = { state: 'pending', label: '未知', text: `状态读取失败（${(e && e.message) || e}）`, error: '' } }
+    loadFacts()
+    const dead = supersededIds()
+    const live = facts.filter((f) => !dead.has(f.id))
+    let rawCount = 0, rawDays = 0
+    try {
+      const dirs = rawFiles()
+      rawDays = dirs.length
+      let invOk = false
+      try { invOk = await ensureRawInventory() } catch { invOk = false }
+      const is = rawIndex.status()
+      if (invOk && is.mode !== 'fallback' && is.mode !== 'unbuilt') rawCount = rawIndex.linesTotal()
+      else {
+        for (const dir of dirs) {
+          let fs = []
+          try { fs = readdirSync(dir).filter((f) => f.endsWith('.jsonl')) } catch { continue }
+          for (const f of fs) { try { rawCount += readFileSync(join(dir, f), 'utf8').split('\n').filter(Boolean).length } catch { /* ignore */ } }
+        }
+      }
+    } catch { /* ignore */ }
+    // 记忆结构速览：原话 → 事实（按层）→ 规律/经验；另有日记/信/里程碑（私密/隔离不计入）
+    const pubLive = live.filter((f) => f.ns !== 'private' && f.ns !== 'isolated')
+    const byLayer = {}
+    for (const f of pubLive) { const k = f.layer || 'L2'; byLayer[k] = (byLayer[k] || 0) + 1 }
+    let rules = 0, principles = 0
+    try { const R = loadRules(); rules = Array.isArray(R.rules) ? R.rules.length : 0; principles = Array.isArray(R.principles) ? R.principles.length : 0 } catch { /* ignore */ }
+    let cards = 0
+    try { cards = readdirSync(join(cfg.dir, 'cards')).filter((f) => f.endsWith('.md')).length } catch { /* ignore */ }
+    const exps = expFiles({ includeCandidates: false }).length
+    let diaryDays = 0
+    try { diaryDays = readdirSync(diaryRoot).filter((f) => f.endsWith('.md')).length } catch { /* ignore */ }
+    let letters = 0
+    try { letters = readdirSync(lettersRoot()).filter((f) => f.endsWith('.md')).length } catch { /* ignore */ }
+    let marks = 0
+    try { marks = loadMarks().length } catch { /* ignore */ }
+    let threads = 0
+    try { threads = openThreads().length } catch { /* ignore */ }
+    // 最近记忆：最近几条有效事实（不展示私密）
+    const recentFacts = live.filter((f) => f.ns !== 'private' && f.ns !== 'isolated')
+      .slice().sort((a, b) => (Number(b.at) || 0) - (Number(a.at) || 0)).slice(0, 6)
+      .map((f) => ({ id: f.id, at: Number(f.at) || 0, layer: f.layer || 'L2', text: String(f.text || '').slice(0, 120), ref: f.ref || '' }))
+    // 最近自动整理结果（真实日志最后一条）
+    let organizeLast = null
+    try {
+      const log = readJsonlTail(organizeLogFile, 1)
+      if (log.length) organizeLast = log[log.length - 1]
+    } catch { /* ignore */ }
+    const idxSt = (() => { try { return rawIndex.status() } catch { return null } })()
+    return {
+      plugin: PLUGIN_META,
+      edition: cfg.edition,
+      toolCount: externalTools.size,
+      coreCount: CORE_TOOLS.length,
+      moduleEnabled: MODULE_TOOLS.filter((n) => externalTools.has(n)).length,
+      moduleTotal: MODULE_TOOLS.length,
+      dirWritable: !!dirProbe.ok,
+      dirError: dirProbe.ok ? '' : String(dirProbe.error || '未知原因'),
+      semantic: sem,
+      web: webPortDiag(),
+      rawCount, rawDays, facts: facts.length, live: live.length, superseded: dead.size,
+      structure: { raw: rawCount, facts: pubLive.length, byLayer, rules, principles, cards, exps, diaryDays, letters, marks, threads },
+      recentFacts,
+      organizeLast,
+      index: idxSt ? { mode: idxSt.mode, cache: idxSt.cache, reason: idxSt.reason, lines: idxSt.lines, records: idxSt.records } : null,
+      auto: {
+        autoRecall: cfg.autoRecall, reflectAuto: cfg.reflectAuto,
+        autoRecallSemantic: cfg.autoRecallSemantic,
+        owner: cfg.owner, shadow: cfg.shadow, autoDistill: cfg.autoDistill, distillDaily: cfg.distillDaily,
+      },
+    }
+  }
+  const wbModules = async () => {
+    const out = WB_MODULES.map((m) => {
+      const preset = presetEnabled(m.tool)
+      const enabled = isModuleEnabled(m.tool)
+      const registered = externalTools.has(m.tool)
+      const overridden = moduleOverrides.has(m.tool)
+      let state = 'on'
+      let stateText = '已开启 · 生效中'
+      if (!enabled) { state = 'off'; stateText = registered ? '已关闭（注册表未移除，调用会被拦截）' : '已关闭 · 未注册' }
+      else if (!registered) { state = 'on-unregistered'; stateText = '已开启 · 需重载后注册' }
+      return {
+        tool: m.tool, group: m.group, name: m.name, purpose: m.purpose,
+        deps: m.deps, impact: m.impact, reloadNote: m.reloadNote || '',
+        enabled, registered, preset, overridden, state, stateText,
+      }
+    })
+    return {
+      edition: cfg.edition,
+      presetHint: cfg.edition === 'core'
+        ? '当前档位 core：自选模块默认关闭（仅核心 14 项）；可以在下面任意打开，开关即时生效并保存，重启后保持。'
+        : '当前档位 full：自选模块默认全开；可以在下面任意关闭，开关即时生效并保存，重启后保持。',
+      groups: WB_GROUP_DEFS.map((g) => ({ ...g, modules: out.filter((m) => m.group === g.id) })),
+      coreFixed: CORE_TOOLS,
+      coreFixedCount: CORE_TOOLS.length,
+      configFile: workbenchCfgFile,
+      reloadHint: '工具注册的开启/关闭即时生效；后台自动归纳（autoDistill/distillDaily）与 shadow 旁听开关只在启动时读取，修改后需重载宿主。',
+    }
+  }
+  const wbSetModule = async (body) => {
+    const tool = String(body?.tool || '')
+    const enabled = body?.enabled !== false
+    const r = setModuleEnabled(tool, enabled)
+    if (!r.ok) return { ok: false, error: r.error, code: r.code || '' }
+    return { ok: true, result: r, modules: await wbModules() }
+  }
+  const wbRawList = async (q) => ({
+    ...wbRawTimeline({
+      limit: q.get('limit'), role: q.get('role') || '', q: q.get('q') || '',
+      includePrivate: q.get('include_private') === '1',
+    }),
+    includePrivate: q.get('include_private') === '1',
+  })
+  const wbRawDetail = async (q) => {
+    const ref = String(q.get('ref') || '').trim()
+    if (!ref) return { found: false, error: '缺少 ref' }
+    const includePrivate = q.get('include_private') === '1'
+    const rec = await wbRawByRef(ref, { includePrivate })
+    if (!rec) return { found: false, ref }
+    loadFacts()
+    const dead = supersededIds()
+    const linked = facts.filter((f) => wbFactVisible(f, includePrivate) && (String(f.ref || '') === String(rec.rid || '') || String(f.ref || '') === String(rec.uid || '')))
+      .map((f) => ({ ...wbFactDto(f), active: !dead.has(f.id) }))
+    return {
+      found: true,
+      record: { rid: rec.rid || '', uid: rec.uid || '', at: Number(rec.at) || 0, who: rec.who || '', sid: rec.sid || '', kind: rec.kind || '', text: String(rec.text || '') },
+      facts: linked,
+    }
+  }
+  const wbFactsList = async (q) => {
+    const includePrivate = q.get('include_private') === '1'
+    const layer = String(q.get('layer') || '').trim().toUpperCase()
+    const since = Number(q.get('since')) || 0
+    const before = Number(q.get('before')) || 0
+    const kw = String(q.get('q') || '').toLowerCase()
+    const limit = Math.max(1, Math.min(500, Number(q.get('limit')) || 200))
+    const all = wbLiveFacts(includePrivate)
+    const layers = {}
+    for (const f of all) { const k = f.layer || 'L2'; layers[k] = (layers[k] || 0) + 1 }
+    let list = all
+    if (layer) list = list.filter((f) => String(f.layer || 'L2').toUpperCase() === layer)
+    if (since) list = list.filter((f) => (Number(f.at) || 0) >= since)
+    if (before) list = list.filter((f) => (Number(f.at) || 0) < before)
+    if (kw) list = list.filter((f) => String(f.text || '').toLowerCase().includes(kw))
+    list = list.slice().sort((a, b) => (Number(b.at) || 0) - (Number(a.at) || 0))
+    return {
+      total: all.length, layers, layer,
+      facts: list.slice(0, limit).map(wbFactDto),
+      truncated: list.length > limit,
+    }
+  }
+  const wbFactDetail = async (q) => {
+    const id = String(q.get('id') || '').trim()
+    if (!id) return { found: false, error: '缺少 id' }
+    const includePrivate = q.get('include_private') === '1'
+    loadFacts()
+    const byId = new Map(facts.map((f) => [String(f.id), f]))
+    const f = byId.get(id)
+    if (!f || !wbFactVisible(f, includePrivate)) return { found: false, id }
+    const dead = supersededIds()
+    // 引用链：本条 → 被它取代的旧条（沿 supersedes 往回走），以及取代它的新条
+    const supersedesChain = []
+    let cur = f.supersedes
+    const seen = new Set([id])
+    while (cur && byId.has(cur) && !seen.has(cur)) {
+      seen.add(cur)
+      const old = byId.get(cur)
+      if (wbFactVisible(old, includePrivate)) supersedesChain.push({ ...wbFactDto(old), active: false })
+      cur = old.supersedes
+    }
+    const supersededBy = facts.filter((x) => String(x.supersedes || '') === id && wbFactVisible(x, includePrivate)).map((x) => wbFactDto(x))
+    let raw = null
+    if (f.ref) {
+      const r = await wbRawByRef(f.ref, { includePrivate })
+      if (r) raw = { rid: r.rid || '', uid: r.uid || '', at: Number(r.at) || 0, who: r.who || '', text: String(r.text || '') }
+    }
+    let cards = []
+    try {
+      const bl = loadBl()
+      const ids = bl && bl.fact2cards && bl.fact2cards[id]
+      if (Array.isArray(ids)) cards = ids.map((cid) => { const c = readCard(cid); return c ? { id: cid, name: c.name || cid, do: c.do || '' } : { id: cid, name: cid, do: '' } })
+    } catch { /* ignore */ }
+    return {
+      found: true,
+      fact: { ...wbFactDto(f), active: !dead.has(id) },
+      raw, supersedesChain, supersededBy, cards,
+    }
+  }
+  const wbGraph = async (q) => {
+    const includePrivate = q.get('include_private') === '1'
+    const limitFacts = Math.max(10, Math.min(120, Number(q.get('facts')) || 60))
+    const live = wbLiveFacts(includePrivate).slice().sort((a, b) => (Number(b.at) || 0) - (Number(a.at) || 0)).slice(0, limitFacts)
+    const nodes = []
+    const edges = []
+    const nodeIds = new Set()
+    const addNode = (id, type, label, extra = {}) => {
+      if (nodeIds.has(id)) return
+      nodeIds.add(id)
+      nodes.push({ ...extra, id, type, label: String(label || '').slice(0, 60) })
+    }
+    const addEdge = (from, to, kind) => { if (nodeIds.has(from) && nodeIds.has(to)) edges.push({ from, to, kind }) }
+    // 沿 supersedes 链收集旧条（被取代的留痕，只用于展示取代链，不算有效事实）
+    const byId = new Map(facts.map((f) => [String(f.id), f]))
+    const oldFacts = []
+    const oldSeen = new Set()
+    for (const f of live) {
+      let cur = f.supersedes
+      while (cur && byId.has(String(cur)) && !oldSeen.has(String(cur)) && oldSeen.size < 40) {
+        oldSeen.add(String(cur))
+        const o = byId.get(String(cur))
+        if (wbFactVisible(o, includePrivate)) oldFacts.push(o)
+        cur = o.supersedes
+      }
+    }
+    // 最近原话（被有效事实或取代链旧条引用的）
+    const refs = new Set()
+    for (const f of live) if (f.ref) refs.add(String(f.ref))
+    for (const f of oldFacts) if (f.ref) refs.add(String(f.ref))
+    const rawSeen = new Map()
+    for (const ref of refs) {
+      const r = await wbRawByRef(ref, { includePrivate })
+      if (r && (includePrivate || (r.ns !== 'private' && r.ns !== 'isolated'))) {
+        const nid = `raw:${r.uid || r.rid || ref}`
+        rawSeen.set(ref, nid)
+        addNode(nid, 'raw', String(r.text || '').slice(0, 60), { at: Number(r.at) || 0, rid: r.rid || '', who: r.who || '' })
+      }
+    }
+    const addRefEdge = (f) => {
+      if (!f.ref) return
+      const nid = rawSeen.get(String(f.ref))
+      if (nid) addEdge(`fact:${f.id}`, nid, 'ref')
+    }
+    for (const f of live) addNode(`fact:${f.id}`, 'fact', String(f.text || '').slice(0, 60), { at: Number(f.at) || 0, layer: f.layer || 'L2', hasRef: !!f.ref, id: f.id })
+    for (const f of live) {
+      const fid = `fact:${f.id}`
+      addRefEdge(f)
+      if (f.supersedes) {
+        const old = `fact:${f.supersedes}`
+        if (!nodeIds.has(old)) {
+          const oldRec = byId.get(String(f.supersedes))
+          if (oldRec && wbFactVisible(oldRec, includePrivate)) {
+            addNode(old, 'fact', String(oldRec.text || '').slice(0, 60), { at: Number(oldRec.at) || 0, layer: oldRec.layer || 'L2', hasRef: !!oldRec.ref, id: oldRec.id, old: true })
+            addRefEdge(oldRec)
+            addEdge(fid, old, 'supersedes')
+          }
+        } else addEdge(fid, old, 'supersedes')
+      }
+    }
+    // 结构层：规律/原则/卡片/经验（只给计数节点，不拉私密内容）
+    let rules = 0, principles = 0
+    try { const R = loadRules(); rules = Array.isArray(R.rules) ? R.rules.length : 0; principles = Array.isArray(R.principles) ? R.principles.length : 0 } catch { /* ignore */ }
+    let cards = 0
+    try { cards = readdirSync(join(cfg.dir, 'cards')).filter((f) => f.endsWith('.md')).length } catch { /* ignore */ }
+    const exps = expFiles({ includeCandidates: false }).length
+    let diaryDays = 0
+    try { diaryDays = readdirSync(diaryRoot).filter((f) => f.endsWith('.md')).length } catch { /* ignore */ }
+    let letters = 0
+    try { letters = readdirSync(lettersRoot()).filter((f) => f.endsWith('.md')).length } catch { /* ignore */ }
+    let marks = 0
+    try { marks = loadMarks().length } catch { /* ignore */ }
+    return {
+      nodes, edges,
+      counts: {
+        raw: new Set(nodes.filter((n) => n.type === 'raw').map((n) => n.id)).size,
+        facts: live.length, rules, principles, cards, exps, diaryDays, letters, marks,
+      },
+      note: '图上只展示最近的有效事实与它们引用的原话；规律/原则/方法卡/经验/日记/信/里程碑以计数汇总。',
+    }
+  }
+  const wbOrganize = async () => {
+    const distillKeyOk = (() => {
+      try { if (cfg.distillKeyPath) return !!readFileSync(cfg.distillKeyPath, 'utf8').trim() } catch { return false }
+      return !!String(process.env.DASHSCOPE_API_KEY || '').trim()
+    })()
+    let reflectState = null
+    try {
+      const s = readReflectState()
+      const today = dayOf(Date.now())
+      const d = (s.days && s.days[today]) || { completed: 0 }
+      reflectState = {
+        initialized: s.initialized, today, completedToday: Number(d.completed) || 0,
+        maxPerDay: cfg.reflectMaxPerDay, tailThroughAt: s.tail && s.tail.throughAt || null,
+        backfillDone: !!(s.backfill && s.backfill.done), lastRun: s.lastRun || null,
+      }
+    } catch { /* ignore */ }
+    const log = readJsonlTail(organizeLogFile, 200).reverse()
+    const runs = readJsonlTail(reflectLogFile, 50).reverse()
+    const distillDaily = readJsonlTail(join(cfg.dir, 'distill-daily.jsonl'), 20).reverse()
+    const distillState = (() => { try { return JSON.parse(readFileSync(distillStateFile, 'utf8')) } catch { return null } })()
+    let dreamPairs = null
+    try {
+      const d = dream({ dryRun: true, includePrivate: false })
+      dreamPairs = { pairs: d.pairs, live: d.live }
+    } catch { /* ignore */ }
+    return {
+      mode: {
+        reflect: 'local', reflectText: '本地规则（不调模型）',
+        distill: 'model', distillText: cfg.autoDistill || cfg.distillDaily ? '模型模式（已开启自动归纳）' : '模型模式（自动归纳未开启）',
+        distillKeyAvailable: distillKeyOk,
+        autoDistill: cfg.autoDistill, distillDaily: cfg.distillDaily,
+        reflectAuto: cfg.reflectAuto, dreamIdleHours: cfg.dreamIdleHours,
+        distillModuleEnabled: !disabledModules.has('mem_distill'),
+      },
+      available: true,
+      reflectState,
+      pending: dreamPairs,
+      log,
+      runs,
+      distillDaily,
+      distillState,
+      logFile: organizeLogFile,
+    }
+  }
+  const wbStorage = async () => {
+    let dirProbe = { ok: false, error: '探测未执行' }
+    try { dirProbe = probeDirWritable(cfg.dir) } catch (e) { dirProbe = { ok: false, error: String((e && e.message) || e) } }
+    let entries = []
+    try {
+      for (const e of readdirSync(cfg.dir, { withFileTypes: true })) {
+        const p = join(cfg.dir, e.name)
+        let st = null
+        try { st = statSync(p) } catch { /* ignore */ }
+        const isDir = e.isDirectory()
+        const size = isDir ? dirSize(p) : { bytes: st ? st.size : 0, files: 1, dirs: 0, exists: !!st }
+        entries.push({ name: e.name, dir: isDir, bytes: size.bytes, files: size.files, mtimeMs: st ? st.mtimeMs : 0 })
+      }
+    } catch (e) { return { dir: cfg.dir, writable: false, error: String((e && e.message) || e), entries: [] } }
+    entries.sort((a, b) => b.bytes - a.bytes)
+    const total = entries.reduce((s, x) => s + x.bytes, 0)
+    return {
+      dir: cfg.dir, writable: !!dirProbe.ok, writableError: dirProbe.ok ? '' : String(dirProbe.error || ''),
+      totalBytes: total, entries,
+      configFile: workbenchCfgFile,
+    }
+  }
+  const wbBackupList = async () => {
+    const root = backupRoot()
+    let files = []
+    try { files = readdirSync(root).filter((f) => f.endsWith('.tgz')) } catch { return [] }
+    return files.map((f) => {
+      let st = null
+      try { st = statSync(join(root, f)) } catch { /* ignore */ }
+      return { name: f, path: join(root, f), bytes: st ? st.size : 0, mtimeMs: st ? st.mtimeMs : 0 }
+    }).sort((a, b) => b.mtimeMs - a.mtimeMs)
+  }
+  const wbBackupCreate = async (body) => {
+    const t = localTools.get('mem_backup')
+    if (!t) return { ok: false, error: 'mem_backup 不可用' }
+    const label = String(body?.label || '').trim().slice(0, 30)
+    const r = await t.execute({ label })
+    if (r && r.error) return { ok: false, error: r.error }
+    return { ok: true, result: r, backups: await wbBackupList() }
+  }
+  const wbRestorePlan = async (body) => {
+    const path = String(body?.path || '').trim()
+    if (!path) return { ok: false, error: '请选择或填写备份文件路径' }
+    if (!existsSync(path)) return { ok: false, error: `找不到备份：${path}` }
+    const t = localTools.get('mem_restore')
+    if (!t) return { ok: false, error: 'mem_restore 不可用' }
+    const r = await t.execute({ path, dryRun: true })
+    if (r && r.error) return { ok: false, error: r.error, code: r.code || '' }
+    return { ok: true, plan: { path, dryRun: true, wouldAdd: r.wouldAdd, skipped: r.skipped, sample: r.sample || [] } }
+  }
+  const wbRestoreDo = async (body) => {
+    if (body?.confirm !== true) return { ok: false, error: '恢复会写入数据目录，需要确认（confirm: true）' }
+    const path = String(body?.path || '').trim()
+    if (!path) return { ok: false, error: '缺少备份文件路径' }
+    if (!existsSync(path)) return { ok: false, error: `找不到备份：${path}` }
+    const t = localTools.get('mem_restore')
+    if (!t) return { ok: false, error: 'mem_restore 不可用' }
+    const r = await t.execute({ path, dryRun: false })
+    if (r && r.error) return { ok: false, error: r.error, code: r.code || '', result: r }
+    return { ok: true, result: r }
+  }
+  const wbImportList = async () => {
+    // 可导入的候选文件：数据目录下的 import/ 目录（若存在）+ 常见 JSONL
+    const dir = join(cfg.dir, 'imports')
+    let files = []
+    try {
+      files = readdirSync(dir).filter((f) => /\.(jsonl|json)$/i.test(f)).map((f) => {
+        let st = null; try { st = statSync(join(dir, f)) } catch { /* ignore */ }
+        return { name: f, path: join(dir, f), bytes: st ? st.size : 0, mtimeMs: st ? st.mtimeMs : 0 }
+      })
+    } catch { files = [] }
+    return { dir, files }
+  }
+  const wbImportPlan = async (body) => {
+    const path = String(body?.path || '').trim()
+    const sid = String(body?.sid || '').trim()
+    if (!path) return { ok: false, error: '请填写要导入的文件绝对路径' }
+    if (!existsSync(path)) return { ok: false, error: `文件不存在：${path}` }
+    const t = localTools.get('mem_import')
+    if (!t) return { ok: false, error: 'mem_import 不可用' }
+    const r = await t.execute({ path, dryRun: true, ...(sid ? { sid } : {}) })
+    if (r && r.error) return { ok: false, error: r.error }
+    return { ok: true, plan: { path, sid, dryRun: true, read: r.read, written: r.written, skipped: r.skipped } }
+  }
+  const wbImportDo = async (body) => {
+    if (body?.confirm !== true) return { ok: false, error: '导入会写入原文轨，需要确认（confirm: true）' }
+    const path = String(body?.path || '').trim()
+    const sid = String(body?.sid || '').trim()
+    if (!path) return { ok: false, error: '缺少文件路径' }
+    if (!existsSync(path)) return { ok: false, error: `文件不存在：${path}` }
+    const t = localTools.get('mem_import')
+    if (!t) return { ok: false, error: 'mem_import 不可用' }
+    const r = await t.execute({ path, dryRun: false, ...(sid ? { sid } : {}) })
+    if (r && r.error) return { ok: false, error: r.error }
+    return { ok: true, result: r }
+  }
+  const wbExportList = async () => {
+    let files = []
+    try {
+      files = readdirSync(exportRoot).filter((f) => /\.(md|jsonl|tgz)$/i.test(f)).map((f) => {
+        let st = null; try { st = statSync(join(exportRoot, f)) } catch { /* ignore */ }
+        return { name: f, path: join(exportRoot, f), bytes: st ? st.size : 0, mtimeMs: st ? st.mtimeMs : 0 }
+      })
+    } catch { files = [] }
+    return files.sort((a, b) => b.mtimeMs - a.mtimeMs)
+  }
+  const wbExportDo = async (body) => {
+    const t = localTools.get('mem_export')
+    if (!t) return { ok: false, error: 'mem_export 不可用' }
+    const r = await t.execute({ days: Math.max(1, Math.min(365, Number(body?.days) || 30)) })
+    if (r && r.error) return { ok: false, error: r.error }
+    return { ok: true, result: r, exports: await wbExportList() }
+  }
+  const wbIndexStatus = async () => {
+    let invOk = false
+    try { invOk = await ensureRawInventory() } catch { invOk = false }
+    const s = rawIndex.status()
+    let cacheFileBytes = 0
+    try { cacheFileBytes = statSync(s.cachePath).size } catch { /* ignore */ }
+    return {
+      ...s, cacheFileBytes, inventoryOk: invOk,
+      ready: rawIndexUsable(),
+    }
+  }
+  const wbIndexRebuild = async (body) => {
+    if (body?.confirm !== true) return { ok: false, error: '重建索引会丢弃并重写 index/ 缓存（不改动 raw/ 与 facts.jsonl），需要确认（confirm: true）' }
+    let ok = false
+    try { ok = await rawIndex.rebuild() } catch { ok = false }
+    const s = rawIndex.status()
+    return { ok: true, rebuilt: ok, index: { ...s } }
+  }
+
+  const wb = createWorkbench({
+    uiDir: WB_UI_DIR,
+    readFileAsset: wbReadAsset,
+    existsAsset: wbExistsAsset,
+    meta: wbMeta,
+    overview: wbOverview,
+    modules: wbModules,
+    setModule: wbSetModule,
+    rawList: wbRawList,
+    rawDetail: wbRawDetail,
+    factsList: wbFactsList,
+    factDetail: wbFactDetail,
+    graph: wbGraph,
+    organize: wbOrganize,
+    storage: wbStorage,
+    indexStatus: wbIndexStatus,
+    indexRebuild: wbIndexRebuild,
+    backupCreate: wbBackupCreate,
+    backupList: wbBackupList,
+    restorePlan: wbRestorePlan,
+    restoreDo: wbRestoreDo,
+    importList: wbImportList,
+    importPlan: wbImportPlan,
+    importDo: wbImportDo,
+    exportDo: wbExportDo,
+    exportList: wbExportList,
+  })
+
   // ── 让用户自己在 DSH 里点开：插件起一个只读小页面（127.0.0.1:webPort/memory）
   try {
     const webPort = Number(cfg.webPort || 18800)
@@ -4741,6 +6289,17 @@ ${rows || '<tr><td colspan="5">还没有有效事实。</td></tr>'}
       const fullUrl = req.url || '/'
       const url = fullUrl.split('?')[0]
       const q = new URL(fullUrl, 'http://127.0.0.1').searchParams
+
+      // 大众版工作台：/ui 静态资源 + /api/wb/* 本地接口（仅 127.0.0.1）
+      try {
+        if (await wb.handle(req, res, url, q)) return
+      } catch (e) {
+        try {
+          if (!res.headersSent) res.writeHead(500, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' })
+          if (!res.writableEnded) res.end(JSON.stringify({ ok: false, error: `工作台内部错误：${String((e && e.message) || e)}` }))
+        } catch { /* ignore */ }
+        return
+      }
 
       // 记忆本：动态页（优先于静态 memory.html）
       if (url === '/memory' && (req.method || 'GET').toUpperCase() === 'GET') {
@@ -4762,6 +6321,7 @@ ${rows || '<tr><td colspan="5">还没有有效事实。</td></tr>'}
           loadFacts()
           const old = facts.find((f) => f.id === id)
           if (!old) msg = '找不到这条事实'
+          else if (old.ns === 'isolated') msg = '隔离事实不在本页显示或改正'
           else if (old.ns === 'private' && !includePrivate) msg = '私密事实默认不能在此页改正（勾选显示私密后再试）'
           else {
             const newId = `f${Date.now().toString(36)}`
@@ -4775,8 +6335,12 @@ ${rows || '<tr><td colspan="5">还没有有效事实。</td></tr>'}
               src: 'memory-page',
               ns: old.ns,
             }
-            appendFact(rec)
-            msg = `已改正：${id} → ${newId}（旧的留着，标成被取代）`
+            try {
+              appendFact(rec)
+              msg = `已改正：${id} → ${newId}（旧的留着，标成被取代）`
+            } catch (e) {
+              msg = `改正没写成：${(e && e.message) || e}`
+            }
           }
         }
         const loc = `/memory?${includePrivate ? 'include_private=1&' : ''}msg=${encodeURIComponent(msg)}`
@@ -4790,7 +6354,7 @@ ${rows || '<tr><td colspan="5">还没有有效事实。</td></tr>'}
           res.writeHead(200, { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store' })
           res.end(html)
         } catch (e) {
-          res.writeHead(500, { 'content-type': 'text/plain; charset=utf-8' })
+          res.writeHead(404, { 'content-type': 'text/plain; charset=utf-8' })
           res.end('年轮还没有生成：请配置可选的 genScript 后运行 mem_vault；记忆本页面在 /memory。')
         }
         return
@@ -4828,13 +6392,24 @@ ${rows || '<tr><td colspan="5">还没有有效事实。</td></tr>'}
       }
       res.writeHead(404); res.end('no')
     })
-    srv.on('error', (e) => ctx.logger?.warn?.('memory-tracks: vault server ' + (e?.message || e)))
+    webState.port = webPort
+    webState.status = 'starting'
+    webState.error = null
+    srv.on('listening', () => { webState.status = 'listening'; webState.error = null })
+    srv.on('error', (e) => {
+      webState.status = 'error'
+      webState.error = (e && (e.code || e.message)) ? `${e.code ? e.code + ' ' : ''}${e.message || ''}`.trim() : String(e)
+      ctx.logger?.warn?.('memory-tracks: 年轮页面端口被占用/不可用（127.0.0.1:' + webPort + '）：' + webState.error)
+    })
     srv.listen(webPort, '127.0.0.1')
     // 热重载/卸载时把端口还回去，否则旧实例占着端口，新配置永远绑不上
-    try { ctx.on?.('dispose', () => { try { srv.close() } catch {} }) } catch {}
-    try { ctx.effect?.(() => () => { try { srv.close() } catch {} }) } catch {}
+    const closeSrv = () => { try { srv.close() } catch {} }
+    try { ctx.on?.('dispose', closeSrv) } catch {}
+    try { ctx.effect?.(() => closeSrv) } catch {}
     ctx.logger?.info?.('memory-tracks: 年轮页面 http://127.0.0.1:' + webPort + '/vault')
   } catch (e) {
+    webState.status = 'error'
+    webState.error = String((e && (e.code ? e.code + ' ' : '') + (e.message || e)) || e)
     ctx.logger?.warn?.('memory-tracks: 年轮页面没起来 ' + (e?.message || e))
   }
   // ---- 定时自检：每 6 小时一次，只读数据、错了才记告警。

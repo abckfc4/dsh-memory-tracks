@@ -1,7 +1,7 @@
 {
   "name": "dsh-memory-tracks",
-  "version": "1.0.2",
-  "description": "多轨记忆：本地原文轨、事实轨、线索、日记、经验库与反思报告；支持字面检索与可选的本地语义检索。",
+  "version": "1.1.0",
+  "description": "多轨记忆：把原话和事实留在本地，压缩后仍能一字不差取回原话；大众核心 14 工具（edition: core），可选全功能 35 工具（edition: full）；支持字面检索与可选的本地语义检索。",
   "type": "module",
   "main": "index.js",
   "exports": {
@@ -19,9 +19,13 @@
     "docs",
     "icon.svg",
     "README.md",
+    "CHANGELOG.md",
     "LICENSE",
     "tests",
+    "bench/gen-corpus.mjs",
+    "bench/m4-baseline.mjs",
     "lib",
+    "ui",
     "models"
   ],
   "keywords": [
@@ -30,6 +34,8 @@
     "memory",
     "raw-archive",
     "recall",
+    "verbatim",
+    "local-first",
     "knowledge-base",
     "reflection"
   ],
@@ -44,7 +50,7 @@
   "homepage": "https://github.com/abckfc4/dsh-memory-tracks#readme",
   "engines": {
     "node": ">=22",
-    "dsh": ">=0.2.1-rc.1"
+    "dsh": ">=0.2.2-rc.2 <0.4.0-0"
   },
   "dsh": {
     "bundle": {
@@ -62,14 +68,18 @@
     "test": "node tests/selftest.mjs"
   },
   "peerDependencies": {
-    "@deepseek-ai/dsh-llm": ">=0.2.1-rc.1"
+    "@huggingface/transformers": "^4.3.2",
+    "@deepseek-ai/dsh-llm": ">=0.2.2-rc.2 <0.4.0-0",
+    "@deepseek-ai/dsh-compaction": ">=0.2.2-rc.2 <0.4.0-0"
+  },
+  "peerDependenciesMeta": {
+    "@huggingface/transformers": {
+      "optional": true
+    }
   },
   "allowScripts": {
     "onnxruntime-node@1.30.0": true,
     "sharp@0.35.6": true,
     "protobufjs@7.6.6": true
-  },
-  "dependencies": {
-    "@huggingface/transformers": "^4.3.2"
   }
 }
