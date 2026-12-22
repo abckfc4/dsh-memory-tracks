@@ -11,6 +11,19 @@
 
 运行库：`@huggingface/transformers`（可选 peer dependency，没有被本包捆绑，也不会随核心安装自动拉取）。在插件所在的 profile/Node 模块环境中自行准备，使 `lib/embed.mjs` 能解析到它。原生依赖（onnxruntime-node 等）是否可安装取决于你的平台；装不上时照旧退回字面检索，不影响核心。
 
+## 一键准备（推荐）
+
+工作台「自动整理 → 模型归纳设置 → 语义召回（可选增强）」卡片：查看状态 → 勾选同意 → 点「准备」。或命令行（默认只读，`prepare` 必须显式 `--yes` 才联网）：
+
+```bash
+node scripts/semantic-setup.mjs status            # 只读探测（不联网）
+node scripts/semantic-setup.mjs verify            # 校验本地文件哈希（不联网）
+node scripts/semantic-setup.mjs prepare --yes     # 安装可选运行库 + 下载并校验模型
+node scripts/semantic-setup.mjs clean             # 清理未完成的 .part
+```
+
+默认装到 `<数据目录>/semantic-runtime/`（运行库）与 `<数据目录>/models/`（模型）；可用 `--runtime` / `--cache` 指定。运行库与模型都是可选的，不装不影响核心。
+
 ## 放哪里
 
 默认读取当前插件的记忆数据目录，也就是你的 `config.dir`（默认 `~/.dsh/memory-tracks`）下的：

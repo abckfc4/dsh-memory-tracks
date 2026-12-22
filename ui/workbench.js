@@ -1846,11 +1846,12 @@
   }
 
   async function renderOrganize(seq, sub) {
-    const [data, dist, cand, comp] = await Promise.all([
+    const [data, dist, cand, comp, sem] = await Promise.all([
       apiGet('organize'),
       apiGet('distill').catch((e) => ({ ok: false, error: String((e && e.message) || e) })),
       apiGet('organize/candidates').catch(() => ({ ok: false, items: [] })),
       apiGet('compression').catch((e) => ({ ok: false, error: String((e && e.message) || e) })),
+      apiGet('semantic').catch((e) => ({ ok: false, error: String((e && e.message) || e) })),
     ]);
     if (!alive(seq)) return;
     const items = (cand && cand.items) || [];
@@ -1884,8 +1885,8 @@
       return;
     }
     if (sub === 'settings') {
-      // 模型归纳设置：表单只在这里
-      swap(seq, flashBox, distillSettingsCard(dist));
+      // 模型归纳设置：表单只在这里；下方是可选语义召回（本地模型）的状态与显式准备入口
+      swap(seq, flashBox, distillSettingsCard(dist), semanticCard(sem));
       return;
     }
     if (sub === 'compression') {
@@ -1979,6 +1980,91 @@
 
     // 3) 候选审核（稿笺化；升格 / 撤销）
     card.appendChild(candidatesBlock(items, { card: false }));
+    return card;
+  }
+
+  // ── 可选语义召回卡片（自动整理 → 模型归纳设置 内）：状态 + 显式准备（用户点按钮才联网） ──
+  function semanticCard(sem) {
+    const card = el('div', { class: 'card', id: 'semanticCard' });
+    card.appendChild(el('h2', { class: 'card-title' }, '语义召回（可选增强）',
+      el('span', { class: 'hint' }, '本地向量模型；不装也能用（退回字面匹配），默认绝不联网下载')));
+    if (!sem || sem.ok === false) {
+      card.appendChild(el('div', { class: 'error-box', role: 'alert' }, `读取语义召回状态失败：${(sem && sem.error) || '未知原因'}`));
+      return card;
+    }
+    const st = sem.state || {};
+    const job = sem.job || null;
+    const badgeCls = st.state === 'on' ? 'ok' : (st.state === 'literal' ? 'warn' : (st.state === 'off' ? 'muted' : 'muted'));
+    const block = (title, hint, ...kids) => el('div', { class: 'org-block' },
+      el('h3', { class: 'sub-title' }, title, hint ? el('span', { class: 'hint' }, hint) : null), ...kids);
+    const fileList = el('ul', { class: 'log-list', id: 'semanticFiles', style: { margin: '4px 0 0' } },
+      ...(sem.files || []).map((f) => el('li', { class: 'muted' },
+        `${f.path}：${!f.exists ? '缺失' : (f.hashOk ? '已就绪（哈希通过）' : '存在但校验未通过')}${f.exists ? `（${f.bytes ?? f.size} bytes）` : ''}`)));
+    card.appendChild(block('当前状态', '真实探测：只读本地文件，不加载模型、不联网',
+      el('div', { class: 'row' },
+        el('span', { class: 'badge ' + badgeCls, id: 'semanticBadge' }, st.label || st.state || '未知'),
+        el('span', { class: 'muted', id: 'semanticStateText' }, st.text || '')),
+      el('dl', { class: 'kv', style: { marginTop: '8px' } },
+        el('dt', null, '模型'), el('dd', null, `${sem.modelId} / ${sem.dtype}`),
+        el('dt', null, '模型目录'), el('dd', null, sem.cacheDir || '—'),
+        el('dt', null, '运行库目录'), el('dd', null, sem.runtimeDir || '—'),
+        el('dt', null, '运行库'), el('dd', null, sem.runtimeReady ? '已就绪' : '未安装（可选）'),
+        el('dt', null, '准备状态'), el('dd', null, sem.ready ? '模型与运行库已就绪' : `未就绪（模型 ${sem.modelReady ? '✓' : '✗'} / 运行库 ${sem.runtimeReady ? '✓' : '✗'}）`),
+      ),
+      fileList,
+      el('div', { class: 'distill-msg', id: 'semanticNotice', role: 'note' }, sem.notice || '')));
+
+    // 准备：必须勾选同意才可点击；POST semantic/prepare {consent:true}
+    const msg = el('div', { class: 'distill-msg', id: 'semanticMsg', role: 'status', 'aria-live': 'polite', hidden: true });
+    const setMsg = (text, kind) => { msg.textContent = text || ''; msg.className = 'distill-msg' + (kind ? ' ' + kind : ''); msg.hidden = !text; };
+    const consentChk = el('input', { type: 'checkbox', id: 'semanticConsent' });
+    const btnPrep = el('button', { class: 'btn primary', id: 'semanticPrepare', type: 'button', disabled: true }, '准备语义模型与运行库（联网下载）');
+    const btnClean = el('button', { class: 'btn ghost', id: 'semanticClean', type: 'button' }, '清理未完成文件');
+    consentChk.addEventListener('change', () => { btnPrep.disabled = !consentChk.checked; });
+    let pollTimer = null;
+    const renderJob = (j) => {
+      const host = document.getElementById('semanticJob');
+      if (!host) return;
+      clear(host);
+      if (!j) return;
+      const phaseText = j.running ? `进行中：${j.phase || ''} — ${j.detail || ''}` : (j.ok ? '已完成：模型与运行库已就绪' : `失败：${j.error || '未知原因'}`);
+      host.appendChild(el('div', { class: 'distill-msg ' + (j.running ? '' : (j.ok ? 'ok' : 'bad')) }, phaseText));
+      for (const s of (j.steps || []).slice(-8)) host.appendChild(el('div', { class: 'muted', style: { fontSize: '12px' } }, `${fmtTime(s.at)} · ${s.phase} · ${s.detail}`));
+    };
+    const poll = async () => {
+      try {
+        const r = await apiGet('semantic');
+        renderJob(r && r.job);
+        if (r && r.job && r.job.running) { pollTimer = setTimeout(poll, 1500); return; }
+        if (r && r.job && r.job.ok) { toast('语义模型与运行库已就绪'); renderPage(); }
+        else if (r && r.job && !r.job.running && r.job.error) { btnPrep.disabled = !consentChk.checked; }
+      } catch { /* ignore */ }
+    };
+    btnPrep.addEventListener('click', async () => {
+      if (!consentChk.checked) return;
+      btnPrep.disabled = true;
+      setMsg('已开始：将联网安装可选运行库并下载模型（可能需几分钟）…');
+      try {
+        const r = await apiPost('semantic/prepare', { consent: true, installRuntime: true });
+        if (!r.ok) { setMsg(`未开始：${r.error || '失败'}`, 'bad'); btnPrep.disabled = !consentChk.checked; return; }
+        renderJob(r.job);
+        if (pollTimer) clearTimeout(pollTimer);
+        pollTimer = setTimeout(poll, 800);
+      } catch (e) { setMsg(String((e && e.message) || e), 'bad'); btnPrep.disabled = !consentChk.checked; }
+    });
+    btnClean.addEventListener('click', async () => {
+      try { const r = await apiPost('semantic/clean', {}); setMsg(r.ok ? `已清理未完成文件 ${r.removed || 0} 个` : `清理失败：${r.error || ''}`, r.ok ? 'ok' : 'bad'); }
+      catch (e) { setMsg(String((e && e.message) || e), 'bad'); }
+    });
+    const jobHost = el('div', { id: 'semanticJob' });
+    if (job) setTimeout(() => { renderJob(job); if (job.running) poll(); }, 0);
+    card.appendChild(block('准备（需你明确同意才联网）', '不点就不会联网；下载后按官方 sha256 校验，失败自动清理；已就绪的文件会跳过',
+      el('div', { class: 'row' },
+        el('label', { class: 'muted', style: { display: 'flex', gap: '6px', alignItems: 'center' } }, consentChk,
+          `我同意联网下载可选运行库（${sem.runtimePackage || '@huggingface/transformers'}）与模型 ${sem.modelId} / ${sem.dtype}（约 24 MB，来源为官方模型托管站）`)),
+      el('div', { class: 'row', style: { marginTop: '8px' } }, btnPrep, btnClean),
+      el('div', { class: 'muted', style: { marginTop: '6px' } }, '也可以离线自行准备：运行 scripts/semantic-setup.mjs prepare --yes，或按 models/README.md 手动放置文件。'),
+      msg, jobHost));
     return card;
   }
 

@@ -49,7 +49,7 @@ dsh plugin --profile desktop add /path/to/dsh-memory-tracks
 
 > **想参与或发现安全问题？** 贡献方法与测试全景见 [CONTRIBUTING.md](CONTRIBUTING.md)；安全问题请按 [SECURITY.md](SECURITY.md) 走私密渠道报告，不要开公开 issue。
 
-**离线 / 可选语义依赖（不用管也能用）**：核心 14 个工具**不依赖任何需要编译的包**，`npm install --offline --omit=optional --legacy-peer-deps` 只装本插件 1 个包即可跑；`--ignore-scripts` 也不影响核心。**语义模型权重和运行库都不随包分发**，`models/` 只留说明与空位；不准备它们时检索自动退回字面匹配，`mem_status` 会写明「字面模式：缺运行库/模型加载失败（…）」，不报错、不挡核心工具。想要语义检索的人自行准备运行库 `@huggingface/transformers`（可选 peer dependency，不会自动安装）和模型 `Xenova/bge-small-zh-v1.5`，放到 `<数据目录>/models/` 或 `autoRecallModelCache` 指定目录；默认 `autoRecallDtype: q8`。下载地址、目录结构与 SHA-256 见 [models/README.md](models/README.md)。插件本身不会联网下载模型。运行库示例：
+**离线 / 可选语义依赖（不用管也能用）**：核心 14 个工具**不依赖任何需要编译的包**，`npm install --offline --omit=optional --legacy-peer-deps` 只装本插件 1 个包即可跑；`--ignore-scripts` 也不影响核心。**语义模型权重和运行库都不随包分发**，`models/` 只留说明与空位；不准备它们时检索自动退回字面匹配，`mem_status` 会写明「字面模式：缺运行库/模型加载失败（…）」，不报错、不挡核心工具。想要语义检索的人自行准备运行库 `@huggingface/transformers`（可选 peer dependency，不会自动安装）和模型 `Xenova/bge-small-zh-v1.5`，放到 `<数据目录>/models/` 或 `autoRecallModelCache` 指定目录；默认 `autoRecallDtype: q8`。下载地址、目录结构与 SHA-256 见 [models/README.md](models/README.md)。插件本身不会联网下载模型。**更省事的方式**：工作台「自动整理 → 模型归纳设置」底部的「语义召回（可选增强）」卡片显示本地状态与哈希校验结果，勾选同意后点「准备语义模型与运行库」即可自动安装可选运行库（装到 `<数据目录>/semantic-runtime/`）并按官方 sha256 下载模型（先 `.part` 再校验后原子落位，失败清理）；或运行 `node scripts/semantic-setup.mjs prepare --yes`（`status`/`verify` 只读不联网，`prepare` 必须显式 `--yes`）。插件默认绝不静默下载。运行库示例：
 
 ```bash
 npm i @huggingface/transformers
@@ -143,7 +143,7 @@ allowBuilds:
 ## 常见问题 / 排错
 
 - **搜不到旧话？** 先确认数据目录（`mem_status` 的「目录」行）和当时是不是同一个 `dir`。`mem_recall` 是字面匹配：换个更具体的关键词/人名/数字再试；也可以 `mem_timeline` 按天找。真没说过时 `mem_recall` 会明说「没搜到」。
-- **`mem_status` 显示「字面模式」？** 语义增强的运行库和权重都要自己准备；缺 `@huggingface/transformers` 或缺对应精度的模型文件时自动退回字面，核心工具照常可用。按上面「可选语义依赖」及 [models/README.md](models/README.md) 自行准备。
+- **`mem_status` 显示「字面模式」？** 语义增强的运行库和权重都要自己准备；缺 `@huggingface/transformers` 或缺对应精度的模型文件时自动退回字面，核心工具照常可用。按上面「可选语义依赖」及 [models/README.md](models/README.md) 自行准备，或在工作台「自动整理 → 模型归纳设置 → 语义召回」卡片勾选同意后点「准备」（需显式同意才会联网）。
 - **`mem_status` 显示数据目录不可写？** 检查 `dir` 是否被同名文件占用、路径是否存在、是否有写权限；Windows 上注意不要指向受保护目录。不可写期间只读工具仍可用。
 - **`mem_status` 显示网页端口被占用？** 换一个 `webPort`（默认 18800）；只影响本地只读记忆本页面 `/memory`，不影响记忆读写。
 - **升级后工具变少了 / 变多了？** 看 `edition` 与「功能开关」：`edition` 只是初始预设——`core` 默认只注册 14 个大众核心工具，`full` 默认 35 个（含进阶整理、陪伴与个人记录、实验）；在本地工作台 `/ui` 的「功能开关」里可以随时打开/关闭任意自选模块（即时生效、重启保持），实际可用功能以你的开关为准。过渡期不写 `edition` 默认 `full`；写错值会明确报错，不会静默当成 `full`。

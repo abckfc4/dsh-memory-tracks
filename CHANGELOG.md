@@ -12,6 +12,14 @@
 - **隐私与费用**：摘要请求走你当前配置的模型路由（`ctx.llm.stream`，`purpose: 'compaction'`），会把被压缩区间的会话消息发给该模型并产生真实调用/费用；不使用工作台保存的 DPAPI Key；原文仍保留在宿主会话日志与本地 `raw/` 原文轨。
 - **真机验收**：真实 DSH 0.3.0-rc.4 + 全新临时 DSH_HOME/headless profile + 本地 127.0.0.1 OpenAI 兼容 mock（无真实 Key、未真实计费）验证 26 项：冷启长对话、同 session 下一轮 pre-step 自动压缩、压后续轮、重启 `--session-id` 回放不重复压缩、原文落本地轨、注入失败后恢复、连续失败熔断（8 轮仅 3 次压缩请求且对话正常）、切回宿主压缩、真实 `/compact` 命令（经 `ctx.commands.execute`）成功并计入统计。Windows 实测；macOS/Linux 未测。
 
+### 可选语义召回真正可用（G1）
+
+- **工作台「语义召回（可选增强）」卡片**（自动整理 → 模型归纳设置 底部）：只读显示当前状态、模型文件逐项哈希校验结果、运行库是否就绪、准备任务进度；勾选明确同意后才可点「准备语义模型与运行库」（POST `/api/wb/semantic/prepare`，必须 `consent: true`，否则拒绝联网）。GET `/api/wb/semantic` 只读探测，不加载模型、不联网。
+- **CLI `scripts/semantic-setup.mjs`**：`status` / `verify` 只读；`prepare --yes` 安装可选运行库 `@huggingface/transformers` 到 `<数据目录>/semantic-runtime/`（不随包分发、不是核心依赖）并按官方 sha256/字节清单下载 `Xenova/bge-small-zh-v1.5`（q8 约 24 MB）到 `<数据目录>/models/`；`.part` 临时文件 → 哈希校验 → 原子 rename，失败清理，已就绪跳过，支持 Range 续传；`clean` 清理残留。`prepare` 无 `--yes` 拒绝联网。
+- **加载与真实效果**：`lib/embed.mjs` 支持从 `runtimeDir`（配置 `autoRecallRuntimeDir`，默认 `<数据目录>/semantic-runtime`）解析运行库，新增导出 `cosine`；`index.js` 对模块接口缺失做兜底（缺 `cosine` 用本地实现）；默认 `autoRecallSemThreshold` 由 0.55 校准为 0.42（按 bge-small-zh-v1.5 q8 实测：正确项余弦约 0.43–0.63、无关项约 0.16–0.32，旧阈值过严导致语义问法落空）。
+- **实测（临时目录、真实下载与加载，Windows）**：模型 4 个文件哈希全部通过（config 716B / tokenizer_config 367B / tokenizer 439125B / model_quantized.onnx 24010842B）；`@huggingface/transformers@^4.3.2` 安装 42 包约 44s；加载 286ms、512 维、单条向量 6ms；4 条事实 + 8 条语义问法：纯字面命中 3/8，混合命中 8/8（如「最近有什么饮品爱好」→ 乌龙茶事实 0.490，「去哪旅行」→ 北海道 0.434，「我对什么食物忌口」→ 花生过敏 0.479）。失败回退：缺运行库/缺模型/哈希不符/HTTP 404 均明确失败并退回字面，不影响核心。macOS/Linux 未测；真实 provider 未用。
+- **配置**：`autoRecallRuntimeDir`（可选）；`autoRecallSemThreshold` 默认 0.42；`scripts/semantic-setup.mjs` 纳入 `files`。
+
 ## 1.2.1-rc.3（预发布候选，未发布）
 
 > **1.2.1-rc.3 尚未发布**（预发布候选，供安装试用与反馈；正式发布以 npm 为准）。相对 rc.2 **只做安装体积与教程可读性优化**，功能、安全、性能、数据格式与 rc.2 完全相同；相对已发布的 1.2.0 仍是安全加固、大规模性能修复与文档/体验打磨，**不新增功能、不改数据格式**：1.2.0 数据目录直接读写，可降级回 1.2.0 / 1.1.0。

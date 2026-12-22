@@ -21,7 +21,7 @@
 import { existsSync, mkdirSync, appendFileSync, readFileSync, readdirSync, statSync, writeFileSync, rmSync, renameSync, cpSync, copyFileSync, openSync, closeSync, readSync, fstatSync } from 'node:fs'
 import { gzipSync, gunzipSync } from 'node:zlib'
 import { join, dirname, basename, resolve, sep, isAbsolute } from 'node:path'
-import { execFileSync } from 'node:child_process'
+import { execFileSync, spawnSync } from 'node:child_process'
 import { createServer } from 'node:http'
 import { homedir } from 'node:os'
 import { fileURLToPath, pathToFileURL } from 'node:url'
@@ -34,6 +34,7 @@ import { traceStatus, linkStats, traceRef } from './lib/source-trace.mjs'
 import { createShadowObserver, summarizeShadow, SHADOW_FILE } from './lib/source-shadow.mjs'
 import { installOwnerEngine, probeOwnerAvailability, probeHostCapabilities } from './lib/owner-engine.mjs'
 import { writeTgz, readTgzFile, safeEntryPath } from './lib/archive.mjs'
+import { probeSemanticEnv, prepareModel, cleanupParts, DEFAULT_MODEL_ID, DEFAULT_ENDPOINT, RUNTIME_PACKAGE } from './lib/semantic-setup.mjs'
 import { createRawIndex } from './lib/raw-index.mjs'
 import { usefulnessCalibration, usefulnessFactor, rerankByUsefulness } from './lib/usefulness.mjs'
 import {
@@ -169,10 +170,14 @@ function resolveConfig(raw) {
     autoRecallModel: String(o.autoRecallModel || 'Xenova/bge-small-zh-v1.5'),
     // 模型不再随包分发；默认 q8（自备约 24 MB），需要完整精度可显式设 fp32。
     autoRecallDtype: String(o.autoRecallDtype || 'q8'),
-    autoRecallSemThreshold: Math.min(0.95, Math.max(0.35, Number(o.autoRecallSemThreshold ?? 0.55))),
+    // 0.42：按真实 bge-small-zh-v1.5 q8 实测校准（正确项余弦约 0.43–0.63，无关项约 0.16–0.32）；
+    // 旧默认 0.55 过严会让「最近有什么饮品爱好」「去哪旅行」这类语义问法全部落空。可用 autoRecallSemThreshold 覆盖。
+    autoRecallSemThreshold: Math.min(0.95, Math.max(0.35, Number(o.autoRecallSemThreshold ?? 0.42))),
     autoRecallLitWeight: Math.min(1, Math.max(0, Number(o.autoRecallLitWeight ?? 0.4))),
     autoRecallSemWeight: Math.min(1, Math.max(0, Number(o.autoRecallSemWeight ?? 0.6))),
     autoRecallModelCache: str(o.autoRecallModelCache, ''),
+    // 可选语义运行库（@huggingface/transformers）安装目录；默认 <dir>/semantic-runtime，由 scripts/semantic-setup.mjs 准备
+    autoRecallRuntimeDir: str(o.autoRecallRuntimeDir, ''),
     // ---- 反思（0.9.11）：本地规则报告 + 游标留档 + 空闲调度
     reflectAuto: o.reflectAuto !== false,
     reflectIdleMinutes: Math.max(0.001, Number(o.reflectIdleMinutes ?? 15)),
@@ -1595,10 +1600,12 @@ function cleanDebtText(raw) {
   let embStore = null
   let embTried = false
   let embMode = 'literal'
+  const semanticRuntimeDir = () => cfg.autoRecallRuntimeDir || join(cfg.dir, 'semantic-runtime')
   const embedOpts = () => ({
     modelId: cfg.autoRecallModel,
     dtype: cfg.autoRecallDtype,
     cacheDir: modelCacheDir(),
+    runtimeDir: semanticRuntimeDir(),
   })
   const loadEmbStore = () => {
     if (embStore) return embStore
@@ -1635,6 +1642,10 @@ function cleanDebtText(raw) {
       const injected = testing.embedModule
       const url = pathToFileURL(join(dirname(fileURLToPath(import.meta.url)), 'lib', 'embed.mjs')).href
       embApi = injected || await import(url)
+      // 防御：必需接口缺失时按加载失败处理；cosine/textHash 缺了用本地兜底（兼容只提供 loadEmbedder/embedOne 的实现）
+      const missingFns = ['loadEmbedder', 'embedOne'].filter((k) => typeof embApi[k] !== 'function')
+      if (missingFns.length) throw new Error(`语义模块接口不完整，缺少：${missingFns.join(', ')}`)
+      if (typeof embApi.cosine !== 'function') embApi = { ...embApi, cosine: localCosine }
       const st = await embApi.loadEmbedder(embedOpts())
       if (!st || !st.ok) {
         embMode = 'literal'
@@ -1684,6 +1695,13 @@ function cleanDebtText(raw) {
     return { state: 'pending', label: '待加载', text: `待加载（首次自动回忆/抬眼时尝试加载 ${cfg.autoRecallModel} / ${cfg.autoRecallDtype}）`, error: '' }
   }
 
+  const localCosine = (a, b) => {
+    if (!a || !b || a.length !== b.length || !a.length) return 0
+    let dot = 0, na = 0, nb = 0
+    for (let i = 0; i < a.length; i += 1) { dot += a[i] * b[i]; na += a[i] * a[i]; nb += b[i] * b[i] }
+    if (!na || !nb) return 0
+    return dot / Math.sqrt(na * nb)
+  }
   const scoreLiteral = (query, qg, qKeys, text) => {
     const t = String(text || '')
     if (!t) return null
@@ -7193,6 +7211,82 @@ ${rows || '<tr><td colspan="5">还没有有效事实。</td></tr>'}
     }
   }
   const wbCompressionGet = async () => wbCompressionState()
+
+  // ── 可选语义召回（G1）：工作台状态 + 显式准备（用户点按钮才联网；默认绝不静默下载）
+  let semanticJob = null // { running, phase, detail, startedAt, endedAt, ok, error, steps:[] }
+  const semanticStateView = () => {
+    const cacheDir = modelCacheDir()
+    let probe = null
+    try {
+      probe = probeSemanticEnv({ modelId: cfg.autoRecallModel, dtype: cfg.autoRecallDtype, cacheDir, runtimeDir: semanticRuntimeDir() })
+    } catch (e) { probe = { error: String((e && e.message) || e) } }
+    const st = (() => { try { return semanticState() } catch (e) { return { state: 'pending', label: '未知', text: String((e && e.message) || e), error: '' } } })()
+    return {
+      enabled: cfg.autoRecallSemantic,
+      autoRecall: cfg.autoRecall,
+      state: st,
+      modelId: cfg.autoRecallModel,
+      dtype: cfg.autoRecallDtype,
+      cacheDir,
+      runtimeDir: semanticRuntimeDir(),
+      modelReady: !!(probe && probe.modelReady),
+      runtimeReady: !!(probe && probe.runtime && probe.runtime.resolved),
+      ready: !!(probe && probe.ready),
+      files: (probe && probe.files) || [],
+      runtime: (probe && probe.runtime) || null,
+      probeError: (probe && probe.error) || '',
+      endpoint: DEFAULT_ENDPOINT,
+      runtimePackage: RUNTIME_PACKAGE,
+      job: semanticJob ? { ...semanticJob, steps: semanticJob.steps.slice(-20) } : null,
+      notice: '语义模型与运行库是可选增强，不随插件分发；默认绝不联网下载，只有你点「准备」或运行 scripts/semantic-setup.mjs prepare --yes 才会联网。不装也不影响核心检索（退回字面匹配）。',
+    }
+  }
+  const wbSemanticGet = async () => semanticStateView()
+  const wbSemanticPrepare = async (body) => {
+    if (body?.consent !== true) {
+      return { ok: false, code: 'consent_required', error: '需要显式同意（consent: true）才会联网下载可选运行库与模型' }
+    }
+    if (semanticJob && semanticJob.running) return { ok: true, started: false, alreadyRunning: true, job: semanticJob }
+    const steps = []
+    const job = { running: true, phase: 'starting', detail: '准备开始', startedAt: Date.now(), endedAt: 0, ok: false, error: '', steps }
+    semanticJob = job
+    const push = (phase, detail) => { job.phase = phase; job.detail = detail; steps.push({ at: Date.now(), phase, detail }); if (steps.length > 100) steps.shift() }
+    ;(async () => {
+      try {
+        const cacheDir = modelCacheDir()
+        const runtimeDir = semanticRuntimeDir()
+        if (body.installRuntime !== false) {
+          push('runtime', `检查/安装可选运行库 ${RUNTIME_PACKAGE}（可能需几分钟，取决于网络与平台）`)
+          const rt = probeSemanticEnv({ modelId: cfg.autoRecallModel, dtype: cfg.autoRecallDtype, cacheDir, runtimeDir })
+          if (!rt.runtime.resolved) {
+            ensureDir(runtimeDir)
+            const npmCmd = process.platform === 'win32' ? 'npm.cmd' : 'npm'
+            const r = spawnSync(npmCmd, ['install', '--no-save', '--no-audit', '--no-fund', `${RUNTIME_PACKAGE}@^4.3.2`], { cwd: runtimeDir, encoding: 'utf8', timeout: 15 * 60 * 1000, env: { ...process.env, npm_config_update_notifier: 'false' } })
+            if (r.status !== 0) throw new Error(`运行库安装失败（npm exit ${r.status}）：${String(r.stderr || r.stdout || '').split('\n').filter(Boolean).slice(-3).join(' | ').slice(0, 400)}`)
+            push('runtime', '运行库安装完成')
+          } else push('runtime', '运行库已就绪')
+        }
+        push('model', `下载模型 ${cfg.autoRecallModel} / ${cfg.autoRecallDtype} 并校验哈希`)
+        const res = await prepareModel({
+          consent: true, modelId: cfg.autoRecallModel, dtype: cfg.autoRecallDtype, cacheDir, endpoint: body.endpoint || DEFAULT_ENDPOINT,
+          onProgress: (e) => push('model', `${e.phase} ${e.path}${e.bytes != null ? ` (${e.bytes} bytes)` : ''}${e.ms != null ? ` ${e.ms}ms` : ''}`),
+        })
+        if (!res.ok) throw new Error(res.error || '模型准备失败')
+        push('done', '模型与运行库已就绪；下次检索/重启 DSH 后生效')
+        job.ok = true; job.running = false; job.endedAt = Date.now()
+        // 让当前进程下次检索重新尝试加载
+        try { testing.autoRecall && testing.autoRecall.resetEmbTry && testing.autoRecall.resetEmbTry() } catch { /* ignore */ }
+      } catch (e) {
+        job.ok = false; job.running = false; job.error = String((e && e.message) || e); job.endedAt = Date.now()
+        push('error', job.error)
+      }
+    })()
+    return { ok: true, started: true, job: { ...job, steps: steps.slice() } }
+  }
+  const wbSemanticClean = async () => {
+    try { const removed = cleanupParts(modelCacheDir(), cfg.autoRecallModel, cfg.autoRecallDtype); return { ok: true, removed, state: semanticStateView() } }
+    catch (e) { return { ok: false, error: String((e && e.message) || e) } }
+  }
   const wbCompressionToggle = async (body) => {
     if (cfg.edition === 'core') {
       return { ok: false, code: 'core_locked', error: '当前是 core 档位：对话压缩（owner 引擎）在 core 下强制关闭，不能启用' }
@@ -7235,6 +7329,9 @@ ${rows || '<tr><td colspan="5">还没有有效事实。</td></tr>'}
     distillClear: wbDistillClear,
     compressionGet: wbCompressionGet,
     compressionToggle: wbCompressionToggle,
+    semanticGet: wbSemanticGet,
+    semanticPrepare: wbSemanticPrepare,
+    semanticClean: wbSemanticClean,
     storage: wbStorage,
     indexStatus: wbIndexStatus,
     indexRebuild: wbIndexRebuild,
