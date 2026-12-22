@@ -1,6 +1,6 @@
 # dsh-memory-tracks · Quick Start for New Users
 
-> Applies to `dsh-memory-tracks` **1.2.0** (and the 1.2.1 prerelease candidate — same UI and core usage; screenshots ship as WebP to keep the package small). This guide only covers "first time, get it working" — no jargon required.
+> Applies to `dsh-memory-tracks` **1.2.0** (and the 1.2.1 / 1.3.0 prerelease candidates — same UI and core usage; screenshots ship as WebP to keep the package small). **1.3.0-rc.1 is an unpublished developer-preview candidate**; its new "Organize → Conversation compaction" tab (single-owner compaction engine state/toggle) and "Semantic recall (optional)" card are described in section 10; 1.3.0 is not generally available yet. This guide only covers "first time, get it working" — no jargon required.
 > Everything stays on your own computer; all core features work without an API key.
 
 ---
