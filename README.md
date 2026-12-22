@@ -12,14 +12,14 @@
 **English TL;DR** — Local-first durable memory for DeepSeek Harness: raw transcripts stay on disk and can be recalled verbatim, facts carry a `ref` back to the source quote, and `mem_reflect` produces evidence-backed review reports. Public default is `edition: core` with 14 tools; `edition: full` keeps 35 tools (advanced + companion + experimental). No external model is required · MIT. 详见 [English detail](docs/DETAIL.md) 与 [Advanced & experimental](docs/ADVANCED.md)。
 
 <p align="center">
-  <a href="https://github.com/abckfc4/dsh-memory-tracks/releases/tag/v1.1.0"><img alt="GitHub release" src="https://img.shields.io/github/v/release/abckfc4/dsh-memory-tracks"></a>
+  <a href="https://github.com/abckfc4/dsh-memory-tracks/releases/tag/v1.2.0"><img alt="GitHub release" src="https://img.shields.io/github/v/release/abckfc4/dsh-memory-tracks"></a>
   <a href="https://www.npmjs.com/package/dsh-memory-tracks"><img alt="npm" src="https://img.shields.io/npm/v/dsh-memory-tracks"></a>
   <a href="LICENSE"><img alt="License: MIT" src="https://img.shields.io/badge/license-MIT-blue.svg"></a>
   <img alt="Node >= 22" src="https://img.shields.io/badge/node-%3E%3D22-3c873a">
   <img alt="DSH plugin" src="https://img.shields.io/badge/DSH-plugin-8b5cf6">
 </p>
 
-> **发行状态**：npm/GitHub 当前已发布版本 **v1.1.0**；**v1.2.0 尚未发布**——新增工作台视觉主题「纸上天文台」、模型归纳不默认绑定任何厂商（用户自选）、工作台 API Key 系统保护存储（Windows DPAPI CurrentUser）、工作台真实闭环修复、使用反馈参与事实召回、meow-memory 单向导入与主线切换工具。发行说明见 [CHANGELOG](CHANGELOG.md)，发布检查见 [发行检查清单](docs/RELEASE-CHECKLIST.md)。
+> **发行状态**：当前已发布版本 **v1.2.0**——新增工作台视觉主题「纸上天文台」、模型归纳不默认绑定任何厂商（用户自选）、工作台 API Key 系统保护存储（Windows DPAPI CurrentUser）、工作台真实闭环修复、使用反馈参与事实召回、meow-memory 单向导入与主线切换工具。发行说明见 [CHANGELOG](CHANGELOG.md)，发布检查见 [发行检查清单](docs/RELEASE-CHECKLIST.md)。
 
 <p align="center">
   <img src="docs/demo.gif" alt="dsh-memory-tracks: raw quotes, facts with refs, and reflection reports" width="100%">
@@ -32,7 +32,7 @@
 推荐 **Node 24**（`engines.node` 要求 `>=22`）。三种装法任选其一，装完重启一次宿主：
 
 ```bash
-# A. 从 npm 装（最新发布 1.1.0；1.2.0 尚未发布——可用打包出的 tgz 或本地目录安装）
+# A. 从 npm 装（最新发布 1.2.0；也可使用本地打包的 tgz 或克隆目录安装）
 dsh plugin --profile desktop add dsh-memory-tracks
 
 # B. 从 GitHub 作为 bundle 装
@@ -257,7 +257,7 @@ allowBuilds:
 | [docs/RELEASE-CHECKLIST.md](docs/RELEASE-CHECKLIST.md) | 发行检查清单：版本、打包、干净安装、冷启、回归、隐私审查、发布执行 |
 | [docs/SECURITY.zh.md](docs/SECURITY.zh.md) / [docs/SECURITY.md](docs/SECURITY.md) | 安全与隐私说明（中 / 英）：数据是否外发、API Key 存哪怎么保护、威胁模型能防/不能防、本地 HTTP 防线、备份迁移与故障、已知限制 |
 | [docs/FAQ.zh.md](docs/FAQ.zh.md) | 常见问题（面向不写代码的用户）：安装、费用、关闭联网、Key 安全、备份恢复、已知限制 |
-| [CHANGELOG.md](CHANGELOG.md) | 变更记录（1.1.0 已发布 + 1.2.0 待发布） |
+| [CHANGELOG.md](CHANGELOG.md) | 变更记录（含 1.2.0、1.1.0 等版本的发行与兼容说明） |
 
 ## 自测
 

@@ -75,7 +75,7 @@ export const testing = { autoRecall: null }
 
 const PLUGIN_DIR = dirname(fileURLToPath(import.meta.url))
 /** 已发布到 npm 的最新版本（发行时与 package.json 同步；未列出的开发中版本如实显示「未发布」）。 */
-const PUBLISHED_VERSIONS = ['1.1.0']
+const PUBLISHED_VERSIONS = ['1.1.0', '1.2.0']
 /** 插件版本与发行状态（如实显示：已发布版本写「x.y.z 已发布」，开发中版本写「x.y.z 未发布」）。 */
 const PLUGIN_META = (() => {
   let version = '1.1.0'

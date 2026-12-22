@@ -4,7 +4,7 @@
 
 > 压缩可以降采样，原文不许消失。
 
-**发行状态**：npm/GitHub 已发布 **v1.1.0**（大众核心档与自选开关、开箱自检、数据安全与恢复、性能与索引、本地可视化工作台、文档重排）；**v1.2.0 尚未发布**（工作台视觉主题、API Key 系统保护存储、工作台真实闭环、使用反馈召回、主线工具）。发布检查见 [RELEASE-CHECKLIST.md](RELEASE-CHECKLIST.md)。
+**发行状态**：当前已发布 **v1.2.0**（工作台「纸上天文台」、无默认厂商的模型归纳设置、API Key 系统保护存储、工作台真实闭环、使用反馈召回、记忆主线工具）。发布检查见 [RELEASE-CHECKLIST.md](RELEASE-CHECKLIST.md)。
 
 ## 它解决什么
 
@@ -86,4 +86,4 @@ memory-tracks/
 - [FAQ.zh.md](FAQ.zh.md)：常见问题（安装、费用、关闭联网、备份恢复）
 - [DETAIL.md](DETAIL.md)：English version of this page
 - [RELEASE-CHECKLIST.md](RELEASE-CHECKLIST.md)：发行检查清单
-- [CHANGELOG.md](../CHANGELOG.md)：变更记录（1.1.0 已发布 + 1.2.0 待发布）
+- [CHANGELOG.md](../CHANGELOG.md)：变更记录与兼容说明（含 1.2.0）

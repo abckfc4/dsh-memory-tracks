@@ -4,7 +4,7 @@
 
 > Compaction may downsample; the original words may not vanish.
 
-**Release status**: **v1.1.0** is the published release on npm/GitHub; **v1.2.0 is not yet published** (workbench visual theme, OS-protected API key storage, workbench real loops, usefulness-weighted recall, mainline import tools). See [RELEASE-CHECKLIST.md](RELEASE-CHECKLIST.md) for the release checklist.
+**Release status**: **v1.2.0** is the current published release (workbench visual theme, OS-protected API key storage, workbench real loops, usefulness-weighted recall, mainline import tools). See [RELEASE-CHECKLIST.md](RELEASE-CHECKLIST.md) for the release checklist.
 
 ## What it solves
 
@@ -86,4 +86,4 @@ Deleting this directory starts from zero and leaves no host state behind.
 - [SECURITY.md](SECURITY.md) / [SECURITY.zh.md](SECURITY.zh.md): security & privacy (key protection, threat model, local HTTP defense)
 - [FAQ.zh.md](FAQ.zh.md): plain-language FAQ (install, cost, turn off networking, backup/restore)
 - [RELEASE-CHECKLIST.md](RELEASE-CHECKLIST.md): release checklist
-- [CHANGELOG.md](../CHANGELOG.md): change log (1.1.0 published + 1.2.0 pending)
+- [CHANGELOG.md](../CHANGELOG.md): change log and compatibility notes (including 1.2.0)
