@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: 安全与隐私报告
+    url: https://github.com/abckfc4/dsh-memory-tracks/security/policy
+    about: 数据泄露、密钥暴露、越权等安全问题请走私密渠道报告，不要开公开 issue
+  - name: 使用问题与 FAQ
+    url: https://github.com/abckfc4/dsh-memory-tracks/blob/main/docs/FAQ.zh.md
+    about: 常见使用、费用与关闭联网的问题先看 FAQ

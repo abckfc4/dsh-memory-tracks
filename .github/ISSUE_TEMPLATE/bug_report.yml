@@ -1,0 +1,72 @@
+name: Bug 反馈
+description: 复现一个问题时请用这个表单（安全问题请走 SECURITY.md 的私密渠道，不要贴在这里）
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        感谢反馈！填写前请确认：
+        - **安全问题（数据泄露、密钥暴露、越权等）请勿用 issue**，按 [SECURITY.md](../../security/policy) 的私密渠道报告；
+        - 请**不要**粘贴真实 API Key、真实记忆/原话内容、你的个人目录路径或机器名；不确定的内容先整段删掉。
+  - type: input
+    id: version
+    attributes:
+      label: 插件版本
+      description: 工作台「更多状态」里可看到；或 node_modules/dsh-memory-tracks/package.json 的 version
+      placeholder: "例如 1.2.0"
+    validations:
+      required: true
+  - type: dropdown
+    id: os
+    attributes:
+      label: 操作系统
+      options:
+        - Windows
+        - macOS
+        - Linux
+        - 其它（请在补充里说明）
+    validations:
+      required: true
+  - type: input
+    id: node
+    attributes:
+      label: Node 版本
+      description: 终端执行 node -v 的输出
+      placeholder: "例如 v24.18.1"
+    validations:
+      required: false
+  - type: input
+    id: edition
+    attributes:
+      label: 档位（edition）
+      description: YAML 里 memory-tracks 的 edition 配置；不确定就写 core 或 full 或「没配」
+      placeholder: "core / full / 未配置"
+    validations:
+      required: false
+  - type: textarea
+    id: steps
+    attributes:
+      label: 复现步骤
+      description: 做了什么、期望什么、实际发生了什么。数据相关的问题可以用 bench/gen-corpus.mjs 生成合成语料在临时目录复现
+      placeholder: |
+        1. …
+        2. …
+        期望：…
+        实际：…
+    validations:
+      required: true
+  - type: textarea
+    id: evidence
+    attributes:
+      label: 脱敏证据（可选）
+      description: 报错文本、界面截图等。请先自行遮蔽：用户名、机器名、任何 sk- 开头的长串、真实记忆内容
+      placeholder: （已脱敏的报错/截图）
+    validations:
+      required: false
+  - type: checkboxes
+    id: privacy
+    attributes:
+      label: 隐私确认
+      options:
+        - label: 我确认本 issue 不包含真实 API Key、真实记忆/原话内容、个人目录路径或机器名
+          required: true

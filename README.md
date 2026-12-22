@@ -47,6 +47,8 @@ dsh plugin --profile desktop add /path/to/dsh-memory-tracks
 
 也可以在 DSH 的 `plugin_manager` 里用 `install_bundle` 指向这个目录。想装本地开发版，把上面命令里的包名换成本地目录或打包出的 `.tgz`。
 
+> **想参与或发现安全问题？** 贡献方法与测试全景见 [CONTRIBUTING.md](CONTRIBUTING.md)；安全问题请按 [SECURITY.md](SECURITY.md) 走私密渠道报告，不要开公开 issue。
+
 **离线 / 可选语义依赖（不用管也能用）**：核心 14 个工具**不依赖任何需要编译的包**，`npm install --offline --omit=optional --legacy-peer-deps` 只装本插件 1 个包即可跑；`--ignore-scripts` 也不影响核心。**语义模型权重和运行库都不随包分发**，`models/` 只留说明与空位；不准备它们时检索自动退回字面匹配，`mem_status` 会写明「字面模式：缺运行库/模型加载失败（…）」，不报错、不挡核心工具。想要语义检索的人自行准备运行库 `@huggingface/transformers`（可选 peer dependency，不会自动安装）和模型 `Xenova/bge-small-zh-v1.5`，放到 `<数据目录>/models/` 或 `autoRecallModelCache` 指定目录；默认 `autoRecallDtype: q8`。下载地址、目录结构与 SHA-256 见 [models/README.md](models/README.md)。插件本身不会联网下载模型。运行库示例：
 
 ```bash

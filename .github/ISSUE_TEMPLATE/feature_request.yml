@@ -1,0 +1,32 @@
+name: 功能建议
+description: 希望新增或改进的能力
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        感谢建议！先看一眼 [README](../../blob/main/README.md) 与 [CHANGELOG](../../blob/main/CHANGELOG.md)，避免重复。
+        这个项目的边界：本地优先、零新增依赖、不默认绑定任何云厂商、不主动联网；与边界冲突的建议也会被讨论，但请说明理由。
+  - type: textarea
+    id: problem
+    attributes:
+      label: 你想解决什么问题
+      description: 遇到的场景/不便，而不是「想要某个实现」——描述问题本身更容易被采纳
+      placeholder: 我在 … 的时候，希望 …
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: 你期望的形态
+      description: 期望的行为/界面/命令；已有替代方案的话也写上
+      placeholder: 期望能 …
+    validations:
+      required: false
+  - type: checkboxes
+    id: privacy
+    attributes:
+      label: 隐私确认
+      options:
+        - label: 我确认本 issue 不包含真实 API Key、真实记忆/原话内容、个人目录路径或机器名
+          required: true
