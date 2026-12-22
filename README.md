@@ -262,6 +262,7 @@ allowBuilds:
 | [docs/RELEASE-CHECKLIST.md](docs/RELEASE-CHECKLIST.md) | 发行检查清单：版本、打包、干净安装、冷启、回归、隐私审查、发布执行 |
 | [docs/SECURITY.zh.md](docs/SECURITY.zh.md) / [docs/SECURITY.md](docs/SECURITY.md) | 安全与隐私说明（中 / 英）：数据是否外发、API Key 存哪怎么保护、威胁模型能防/不能防、本地 HTTP 防线、备份迁移与故障、已知限制 |
 | [docs/FAQ.zh.md](docs/FAQ.zh.md) | 常见问题（面向不写代码的用户）：安装、费用、关闭联网、Key 安全、备份恢复、已知限制 |
+| [docs/COOKBOOK.zh.md](docs/COOKBOOK.zh.md) | 公共 API 食谱（面向集成/脚本）：每日记录与出处回查、`mem_recall_used` 正确反馈、纠错不覆盖原文、导出/备份/恢复、只读查询与错误处理、关闭自动联网与费用控制 |
 | [CHANGELOG.md](CHANGELOG.md) | 变更记录（含 1.2.0、1.1.0 等版本的发行与兼容说明） |
 
 ## 自测
