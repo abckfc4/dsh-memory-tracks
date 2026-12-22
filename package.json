@@ -24,6 +24,7 @@
     "tests",
     "bench/gen-corpus.mjs",
     "bench/m4-baseline.mjs",
+    "bench/scale-stress.mjs",
     "lib",
     "ui",
     "models"

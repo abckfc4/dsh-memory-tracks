@@ -795,7 +795,15 @@ export function apply(ctx, rawConfig) {
       const b = buckets.get(key)
       if (b) b.push(i); else buckets.set(key, [i])
     }
-    const ceil3 = (a, b) => Math.floor((3 * a + 3) / 4) // ceil(0.75·a)（用 3/4 整数算）
+    const ceil3 = (a) => Math.floor((3 * a + 3) / 4) // ceil(0.75·a)（用 3/4 整数算）
+    // M4 规模优化（100k 语料实测）：内层计数用 Int32Array（每桶复用、touched 列表清位）替代 Map，
+    // 并在核实交集前加两道「数学上不会漏掉达标对」的剪枝：
+    //   1) dice ≥ 0.75 且 A ≤ B ⇒ 2A/(A+B) ≥ 0.75 ⇒ A ≥ 0.6·B（更小的 A 直接跳过）；
+    //   2) A 只有前缀 gram 进了倒排，|A∩B| ≤ 前缀命中数 + (|A| - 前缀长度)，用这个上界提前剪枝；
+    //   3) 核实交集时一旦「已命中 + 剩余可能命中」低于 need 就早退。
+    // 并查集只做 union，顺序无关 → 结果与原算法完全一致（连通分量划分逐项比对相等）。
+    const cnt = new Int32Array(N)
+    const touched = []
     for (const idxs of buckets.values()) {
       if (idxs.length < 2) continue
       idxs.sort((a, b) => gs[a].size - gs[b].size || a - b)
@@ -805,24 +813,40 @@ export function apply(ctx, rawConfig) {
       const pref = new Map() // gram -> 已入桶的前缀记录下标列表
       for (const bi of idxs) {
         const B = gs[bi]
+        const minSize = Math.ceil(B.size * 0.6)
         // 探测：整条 B 的 gram 去查已有前缀
-        const cnt = new Map()
+        touched.length = 0
         for (const g of B.g) {
           const l = pref.get(g)
           if (!l) continue
-          for (const ai of l) cnt.set(ai, (cnt.get(ai) || 0) + 1)
+          for (let k = 0; k < l.length; k++) {
+            const ai = l[k]
+            if (gs[ai].size < minSize) continue
+            if (cnt[ai] === 0) touched.push(ai)
+            cnt[ai]++
+          }
         }
         // 前缀命中只说明可能达标，交集大小要用完整集合核实（前缀里只放了部分 gram）
-        for (const ai of cnt.keys()) {
+        for (let ti = 0; ti < touched.length; ti++) {
+          const ai = touched[ti]
           const A = gs[ai]
-          let inter = 0
-          if (A.size <= B.size) { for (const g of A.g) if (B.g.has(g)) inter++ }
-          else { for (const g of B.g) if (A.g.has(g)) inter++ }
-          if ((2 * inter) / (A.size + B.size) < 0.75) continue
+          const hit = cnt[ai]; cnt[ai] = 0
+          const ub = hit + (A.size - (A.size - ceil3(A.size) + 1))
+          if (2 * ub < 0.75 * (A.size + B.size)) continue
+          const need = Math.ceil(0.375 * (A.size + B.size))
+          const small = A.size <= B.size ? A : B
+          const big = A.size <= B.size ? B : A
+          let got = 0, remaining = small.size
+          for (const g of small.g) {
+            remaining--
+            if (big.g.has(g)) got++
+            if (got + remaining < need) break
+          }
+          if (got < need) continue
           union(ai, bi)
         }
         // 入桶：只把 B 的前缀 gram 放进去
-        const pLen = B.size - ceil3(B.size, 4) + 1
+        const pLen = B.size - ceil3(B.size) + 1
         const gsArr = [...B.g].sort((x, y) => (freq.get(x) || 0) - (freq.get(y) || 0))
         for (let k = 0; k < pLen && k < gsArr.length; k++) {
           const g = gsArr[k]
@@ -6051,15 +6075,27 @@ ${rows || '<tr><td colspan="5">还没有有效事实。</td></tr>'}
     hasRef: !!f.ref, ns: f.ns || '', tidiedBy: f.tidiedBy || '',
   })
   // 与时间线共用可见性规则：隔离记录永不进工作台，私密记录仅显式请求时返回。
-  const wbRawByRef = async (ref, { includePrivate = false } = {}) => {
+  // prepared=true：调用方已在本批次前 ensureRawIndex() 过一次，直接用当前索引查，避免每个 ref 都做一次
+  // 全量列目录 + stat（100k 语料 1440 个文件时，graph 的 60 个 ref 曾因此耗时 ~1.4s）。
+  const wbRawByRef = async (ref, { includePrivate = false, prepared = false } = {}) => {
     const q = String(ref || '').trim()
     if (!q) return null
     const visible = (r) => r && r.ns !== 'isolated' && (includePrivate || r.ns !== 'private')
     try {
-      const hits = await findRawByRef(q)
-      const rec = hits.find(visible)
-      if (rec) return rec
-      if (hits.length) return null // 索引已命中但都不可见时，不再退回扫描碰运气。
+      if (prepared) {
+        if (rawIndexUsable()) {
+          const hits = rawIndex.findByRef(q)
+          const rec = hits.find(visible)
+          if (rec) return rec
+          return null // 索引就绪但未命中/均不可见：不再退回全量扫描
+        }
+        // 索引不可用：落到下面的直接扫描回退
+      } else {
+        const hits = await findRawByRef(q)
+        const rec = hits.find(visible)
+        if (rec) return rec
+        if (hits.length) return null // 索引已命中但都不可见时，不再退回扫描碰运气。
+      }
     } catch { /* 索引不可用时退回直接扫描 */ }
     const hits = scanRawDirect((r) => r.uid === q || r.rid === q, 20, { allowIsolated: false, includeArchive: true })
     return hits.find(visible) || null
@@ -6364,8 +6400,11 @@ ${rows || '<tr><td colspan="5">还没有有效事实。</td></tr>'}
     for (const f of live) if (f.ref) refs.add(String(f.ref))
     for (const f of oldFacts) if (f.ref) refs.add(String(f.ref))
     const rawSeen = new Map()
+    // 整批 ref 只确保一次索引：索引可用时每个 ref 直接查内存索引；不可用则逐条走直接扫描回退。
+    let rawIndexReady = false
+    try { rawIndexReady = await ensureRawIndex() } catch { rawIndexReady = false }
     for (const ref of refs) {
-      const r = await wbRawByRef(ref, { includePrivate })
+      const r = await wbRawByRef(ref, { includePrivate, prepared: rawIndexReady })
       if (r && (includePrivate || (r.ns !== 'private' && r.ns !== 'isolated'))) {
         const nid = `raw:${r.uid || r.rid || ref}`
         rawSeen.set(ref, nid)
