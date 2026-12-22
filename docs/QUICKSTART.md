@@ -1,6 +1,6 @@
 # dsh-memory-tracks · Quick Start for New Users
 
-> Applies to `dsh-memory-tracks` **1.2.0** (and the 1.2.1 prerelease candidate — same UI and core usage). This guide only covers "first time, get it working" — no jargon required.
+> Applies to `dsh-memory-tracks` **1.2.0** (and the 1.2.1 prerelease candidate — same UI and core usage; screenshots ship as WebP to keep the package small). This guide only covers "first time, get it working" — no jargon required.
 > Everything stays on your own computer; all core features work without an API key.
 
 ---
@@ -24,7 +24,7 @@ dsh plugin --profile desktop add dsh-memory-tracks
 
 Open the memory workbench (`/ui`) in DSH. On a fresh install the first screen is an empty "observatory":
 
-![Empty overview on first open](images/quickstart/00-first-run-empty-1280.png)
+![Empty overview on first open](images/quickstart/00-first-run-empty-1280.webp)
 
 *What this picture shows: with no memories yet, the page does not dump a wall of zeros on you. The mascot greets you with a lantern and three steps tell you where to start: ① say something — raw quotes are stored automatically; ② local reflection is free and can run any time; ③ model distillation is optional and never presets any vendor.*
 
@@ -51,13 +51,13 @@ You can also browse it yourself under "Memory Library" in the workbench:
 
 **Raw timeline** — every day, every line, with a role filter and full-text search:
 
-![Raw timeline](images/quickstart/03-raw-timeline-1280.png)
+![Raw timeline](images/quickstart/03-raw-timeline-1280.webp)
 
 *What this picture shows: the "all roles" dropdown is at the top left, the lines are listed in the middle, and the header says "raw quotes are never rewritten" — you can always check whether the assistant misremembered or made something up.*
 
 **Fact list** — only currently active facts, colour-coded by layer (L1 decision / L2 fact / L3 lesson / L4 principle / L5 preference):
 
-![Fact list](images/quickstart/04-facts-1280.png)
+![Fact list](images/quickstart/04-facts-1280.webp)
 
 *What this picture shows: five active facts listed one by one with a layer badge and a timestamp; superseded, expired or audit-failed facts are hidden by default, so what you see is what currently counts.*
 
@@ -67,7 +67,7 @@ You can also browse it yourself under "Memory Library" in the workbench:
 
 ## 5. Reading the overview: four blocks
 
-![Overview with data](images/quickstart/01-overview-1280.png)
+![Overview with data](images/quickstart/01-overview-1280.webp)
 
 *What this picture shows: once there is data, the overview reads in four blocks — ① masthead (date, greeting, mascot, three real status stamps: local storage / optional model not configured / local-only offline); ② today's star report (new raw quotes today, new facts, streak days); ③ three main collectible cards (raw quotes / active facts / days with raw quotes) plus one quiet "shelf" line (rules / lessons / diary / letters / milestones); ④ below: memory tide, memory orbit and the old-day echo.*
 
@@ -85,7 +85,7 @@ A note tucked in the book: one random public quote from **before today**, with a
 
 On a narrow screen (phone width) the navigation collapses into a horizontal scroll and the layout never overflows:
 
-![Overview at phone width](images/quickstart/02-overview-390.png)
+![Overview at phone width](images/quickstart/02-overview-390.webp)
 
 *What this picture shows: at 390px the masthead, number cards and tide are all readable with no horizontal scrollbar (the nav row scrolls sideways).*
 
@@ -95,13 +95,13 @@ On a narrow screen (phone width) the navigation collapses into a horizontal scro
 
 Under "Memory Library → Graph" you get deep-blue night-observatory rings:
 
-![Memory rings](images/quickstart/05-graph-rings-1280.png)
+![Memory rings](images/quickstart/05-graph-rings-1280.webp)
 
 *What this picture shows: each raw quote is a star, each fact is a bead, each day is a ring — rings bulge on days with more words. The "selected memory" panel shows layer, time, sector and source; click any bead to switch.*
 
 The rings also work on a narrow screen (zoom the window or rotate when stars are dense):
 
-![Memory rings at phone width](images/quickstart/10-graph-390.png)
+![Memory rings at phone width](images/quickstart/10-graph-390.webp)
 
 *What this picture shows: at 390px the ring canvas, legend and the "auto-spin" toggle are all present with no horizontal overflow.*
 
@@ -111,7 +111,7 @@ The rings also work on a narrow screen (zoom the window or rotate when stars are
 
 The "Organize" page has four sub-tabs: status, pending candidates, model distillation settings, logs. They show one at a time.
 
-![Organize · status](images/quickstart/06-organize-status-1280.png)
+![Organize · status](images/quickstart/06-organize-status-1280.webp)
 
 *What this picture shows: the organizing desk has three steps — ① pick up raw quotes → ② generate candidates → ③ human review. Without a model, "local reflection (offline, free)" already works; model distillation shows "not configured (optional)".*
 
@@ -123,7 +123,7 @@ Click "立即运行本地反思" (run local reflection now) and the plugin organ
 
 Only if you want smarter summaries do you configure a model service. **The plugin presets no vendor** — you pick it:
 
-![Model distillation settings](images/quickstart/07-distill-settings-1280.png)
+![Model distillation settings](images/quickstart/07-distill-settings-1280.webp)
 
 *What this picture shows: ① the provider field is a "请选择模型服务" (choose a model service) placeholder — nothing is chosen behind your back; ② the model name is yours to type; ③ the API key box is write-only and shows only a tail after saving; ④ the four buttons Save / Test connection / Replace key / Clear key are ranked, with Clear as a quiet danger action; ⑤ "auto candidates" and "daily distillation" are off by default and say clearly that they cause model calls and possibly fees.*
 
@@ -142,7 +142,7 @@ Candidates from model distillation or local reflection land in the "pending cand
 
 ## 8. Feature toggles: you decide how many tools
 
-![Feature toggles](images/quickstart/08-modules-1280.png)
+![Feature toggles](images/quickstart/08-modules-1280.webp)
 
 *What this picture shows: the top lists the 14 "public core" tools (always on, cannot be switched off); below are 21 optional modules in three groups (advanced organization / personal records / experimental), each with a switch and one line on what turning it off means. Changes apply immediately and persist across restarts; turning a module off only disables it and never deletes data.*
 
@@ -157,13 +157,13 @@ The "Data & Backup" page has four sub-tabs: storage, backup/restore, import/expo
 
 **Storage**: shows the real data directory path and the size / modified time of each file and folder. Default is `~/.dsh/memory-tracks`.
 
-![Storage](images/quickstart/09-data-backup-1280.png)
+![Storage](images/quickstart/09-data-backup-1280.webp)
 
 *What this picture shows: the data directory, the toggle config file (`workbench-config.json`) and the directory listing at a glance; the "writable" status tells you saving works.*
 
 **Backup / restore**: one click creates a `.tgz` backup under `backup/` in the data directory; before restoring you can run a read-only preview. **Only fills gaps, never overwrites** — restoring never clobbers newer local content.
 
-![Backup and restore](images/quickstart/11-backup-1280.png)
+![Backup and restore](images/quickstart/11-backup-1280.webp)
 
 *What this picture shows: the list of created backups with size and time; the restore area has "预演恢复（只读）" (read-only preview) and, after ticking the confirmation box, "确认恢复（只补缺，不覆盖）" (confirm restore — fill gaps only, no overwrite).*
 

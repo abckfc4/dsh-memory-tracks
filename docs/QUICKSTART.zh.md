@@ -1,6 +1,6 @@
 # 多轨记忆 · 新手快速上手
 
-> 适用于 `dsh-memory-tracks` **1.2.0**（及 1.2.1 预发布候选，界面与核心用法相同）。这篇只讲「第一次用，怎么走通」，不需要懂术语。
+> 适用于 `dsh-memory-tracks` **1.2.0**（及 1.2.1 预发布候选，界面与核心用法相同；截图以 WebP 分发以减小安装包体积）。这篇只讲「第一次用，怎么走通」，不需要懂术语。
 > 所有数据都在你自己的电脑上；不填 API Key 也能完整使用核心功能。
 
 ---
@@ -24,7 +24,7 @@ dsh plugin --profile desktop add dsh-memory-tracks
 
 在 DSH 里打开「多轨记忆」本地工作台（`/ui`）。全新安装第一次看到的是这样的空馆：
 
-![首次打开的空馆总览](images/quickstart/00-first-run-empty-1280.png)
+![首次打开的空馆总览](images/quickstart/00-first-run-empty-1280.webp)
 
 *这张图说明：还没有任何记忆时，页面不会摆一堆「0」让你发懵，而是用团团提灯迎宾 + 三步提示告诉你从哪开始：① 说一句话，原话自动落盘；② 本地规则反思免费、随时可跑；③ 模型归纳可选，不预设任何厂商。*
 
@@ -51,13 +51,13 @@ dsh plugin --profile desktop add dsh-memory-tracks
 
 **原话时间线** —— 每天、每句都在，支持按角色筛选和全库搜索：
 
-![原话时间线](images/quickstart/03-raw-timeline-1280.png)
+![原话时间线](images/quickstart/03-raw-timeline-1280.webp)
 
 *这张图说明：左上角是「全部角色」下拉筛选，中间是逐条原话，顶部写着「原话永不改写」——你随时能核对助手有没有记错、有没有编。*
 
 **事实列表** —— 只展示当前有效的事实，按层级（L1 决定 / L2 事实 / L3 教训 / L4 原则 / L5 偏好）分色：
 
-![事实列表](images/quickstart/04-facts-1280.png)
+![事实列表](images/quickstart/04-facts-1280.webp)
 
 *这张图说明：5 条有效事实一条一条列出来，带层级徽章和时间；被取代、过期或标为无效的事实默认不出现，所以这里看到的就是「现在还算数」的内容。*
 
@@ -67,7 +67,7 @@ dsh plugin --profile desktop add dsh-memory-tracks
 
 ## 5. 看懂总览：四段读完
 
-![有数据时的总览](images/quickstart/01-overview-1280.png)
+![有数据时的总览](images/quickstart/01-overview-1280.webp)
 
 *这张图说明：有记忆之后，总览一屏四段——① 晨报抬头（日期、问候、团团、三枚真实状态印章：本地保存 / 可选模型未配置 / 仅本机离线）；② 今日摘星简报（今天新原话、新事实、连续记录天数）；③ 三张主藏品卡（原话 / 有效事实 / 原文天数）+ 一行「收藏册」小字（规律 / 经验 / 日记 / 信 / 里程碑）；④ 下方的记忆潮汐、记忆轨道图与旧日回声。*
 
@@ -85,7 +85,7 @@ dsh plugin --profile desktop add dsh-memory-tracks
 
 窄屏（手机宽度）下导航会折叠成横向滑动，布局不横向溢出：
 
-![手机宽度总览](images/quickstart/02-overview-390.png)
+![手机宽度总览](images/quickstart/02-overview-390.webp)
 
 *这张图说明：390px 宽度下晨报、数字卡、潮汐都能读，没有横向滚动条（导航行可左右滑）。*
 
@@ -95,13 +95,13 @@ dsh plugin --profile desktop add dsh-memory-tracks
 
 在「记忆库 → 关系图」里，是深蓝夜观台风格的年轮：
 
-![记忆年轮](images/quickstart/05-graph-rings-1280.png)
+![记忆年轮](images/quickstart/05-graph-rings-1280.webp)
 
 *这张图说明：一句原话是一颗星，一条事实是一颗珠，一天一圈——圈鼓的地方那天话多；右侧「选中的记忆」显示层级、时间、所属扇区和来处，点任意星珠都能换。*
 
 窄屏下年轮也能看（星点密集时可放大窗口或用横屏）：
 
-![手机宽度年轮](images/quickstart/10-graph-390.png)
+![手机宽度年轮](images/quickstart/10-graph-390.webp)
 
 *这张图说明：390px 宽度下年轮画布、图例与「自转·开」开关都在，不横向溢出。*
 
@@ -111,7 +111,7 @@ dsh plugin --profile desktop add dsh-memory-tracks
 
 「自动整理」页有四张子页：运行状态、待审候选、模型归纳设置、整理日志。它们互斥显示，不会堆在一起。
 
-![自动整理 · 运行状态](images/quickstart/06-organize-status-1280.png)
+![自动整理 · 运行状态](images/quickstart/06-organize-status-1280.webp)
 
 *这张图说明：整理台分三步——① 拾取原话 → ② 生成候选 → ③ 人审入册。没配模型时「本地反思（不联网、免费）」现在就能用，模型归纳显示「未配置（可选）」。*
 
@@ -123,7 +123,7 @@ dsh plugin --profile desktop add dsh-memory-tracks
 
 想要更聪明的归纳，才需要配一个模型服务。**插件不预设任何厂商**，由你主动选择：
 
-![模型归纳设置](images/quickstart/07-distill-settings-1280.png)
+![模型归纳设置](images/quickstart/07-distill-settings-1280.webp)
 
 *这张图说明：① 模型服务提供商是「请选择模型服务」占位，没选就是没选，不会偷偷帮你选一个；② 模型名要自己填；③ API Key 输入框只写不回显，保存后只显示尾号；④ 「保存设置」「测试连接」「替换密钥」「清除密钥」四个按钮层级分明，清除是低调的危险操作；⑤ 「自动候选」「每日归纳」两个开关默认关闭，并明确写着会产生模型调用/可能费用。*
 
@@ -142,7 +142,7 @@ dsh plugin --profile desktop add dsh-memory-tracks
 
 ## 8. 功能开关：工具多与少，你自己定
 
-![功能开关](images/quickstart/08-modules-1280.png)
+![功能开关](images/quickstart/08-modules-1280.webp)
 
 *这张图说明：顶部列出 14 个「大众核心」工具（固定可用，不能关）；下面按「进阶整理 / 个人记录 / 实验功能」三组列出 21 个自选模块，每个都有开关和一句「关掉会怎样」。切换即时生效、重启保持；关掉只停用、不删数据。*
 
@@ -157,13 +157,13 @@ dsh plugin --profile desktop add dsh-memory-tracks
 
 **存储位置**：显示数据目录的真实路径、每个文件/目录的大小与修改时间。默认在 `~/.dsh/memory-tracks`。
 
-![存储位置](images/quickstart/09-data-backup-1280.png)
+![存储位置](images/quickstart/09-data-backup-1280.webp)
 
 *这张图说明：数据目录、开关配置文件（`workbench-config.json`）和目录明细一目了然；「可写」状态告诉你当前能正常保存。*
 
 **备份恢复**：一键创建 `.tgz` 备份包，落到数据目录的 `backup/` 下；恢复前可以先「预演恢复（只读）」，确认后才写入。**只补缺、不覆盖**——恢复不会把你本地已有的新内容盖掉。
 
-![备份恢复](images/quickstart/11-backup-1280.png)
+![备份恢复](images/quickstart/11-backup-1280.webp)
 
 *这张图说明：已创建的备份包列表、大小与时间；恢复区有「预演恢复（只读）」和勾选确认后的「确认恢复（只补缺，不覆盖）」。*
 
