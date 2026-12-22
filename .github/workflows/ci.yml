@@ -1,0 +1,123 @@
+name: CI
+
+# 公开仓库质量门：零新增依赖、离线、不联网。
+# 分组原则：
+#   - core：自包含套件（临时目录 + mock，Node 22/24 × Ubuntu/Windows 全矩阵）
+#   - browser：需要本机 Edge/Chrome 的 UI 套件（可选 job，装 chromium 后跑；测试自身在无浏览器时如实 skip）
+#   - owner：需要 DSH 宿主模块（@deepseek-ai/dsh-compaction）的套件，无法在公开 runner 上获得，
+#     不进 CI——按设计它会显式失败而不是假绿，所以干脆不排程；本地/维护者环境另行运行。
+# Linux 无 DPAPI：distill-dpapi/distill-key 里 Windows 专属项按测试自身条件 skip（仅 Windows 有 DPAPI），
+# 其余 fail-closed / POSIX chmod 语义照常断言——这正是要在 Linux 上验证的行为。
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  core:
+    name: core (${{ matrix.os }}, node ${{ matrix.node }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+        node: [22, 24]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node }}
+      - name: 语法检查（全部源码 / lib / 前端脚本 / 测试）
+        run: node --check index.js && node --check client.js && node --check ui/workbench.js && node --check scripts/provider-live-smoke.mjs && node --check scripts/verify-published-release.mjs
+        shell: bash
+      - name: lib 语法检查
+        run: for f in lib/*.mjs; do node --check "$f" || exit 1; done
+        shell: bash
+      - name: tests 语法检查
+        run: for f in tests/*.mjs tests/*.test.mjs; do node --check "$f" || exit 1; done
+        shell: bash
+      - name: 自包含套件（selftest + 旧式自计套件）
+        run: |
+          set -e
+          node tests/selftest.mjs
+          for t in workbench edition index doctor recall usefulness reflect safety upgrade shadow bili-import scale meow-import mainline-switch; do
+            echo "== tests/$t.test.mjs"
+            node "tests/$t.test.mjs"
+          done
+        shell: bash
+      - name: node:test 套件（离线 mock，无浏览器依赖的项）
+        run: |
+          set -e
+          for t in distill-key distill-neutral distill-privacy http-defense product-readiness provider-live-smoke; do
+            echo "== tests/$t.test.mjs"
+            node --test "tests/$t.test.mjs"
+          done
+        shell: bash
+        env:
+          WB_SCREENS_DIR: ${{ runner.temp }}/wb-screens
+      - name: Windows 专属 DPAPI 套件（Linux 上测试自身 skip Windows 项）
+        run: |
+          set -e
+          echo "== tests/distill-dpapi.test.mjs"
+          node --test tests/distill-dpapi.test.mjs
+        shell: bash
+
+  browser-ui:
+    name: browser-ui (ubuntu, node 22)
+    runs-on: ubuntu-latest
+    # 可选质量门：UI 套件在无浏览器时会如实 skip；这里装 chromium 让它们真跑。
+    continue-on-error: false
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: 安装 Chrome/Chromium
+        run: |
+          set -e
+          while ! sudo apt-get update -y; do sleep 5; done
+          sudo apt-get install -y chromium-browser || sudo apt-get install -y chromium || true
+          CHROME=$(command -v chromium-browser || command -v chromium || command -v google-chrome || true)
+          echo "CHROME_PATH=$CHROME" >> "$GITHUB_ENV"
+          echo "resolved CHROME_PATH=$CHROME"
+      - name: UI 套件
+        run: |
+          set -e
+          if [ -z "$CHROME_PATH" ]; then
+            echo "未解析到 chromium，UI 套件将按测试自身逻辑 skip（不假绿）"
+          fi
+          for t in visual a11y-ui distill-ui product-readiness-ui; do
+            echo "== tests/$t.test.mjs"
+            node --test "tests/$t.test.mjs"
+          done
+        shell: bash
+        env:
+          CHROME_PATH: ${{ env.CHROME_PATH }}
+          WB_SCREENS_DIR: ${{ runner.temp }}/wb-screens-ui
+      - name: workbench-ui（旧式自计）
+        run: node tests/workbench-ui.test.mjs
+        shell: bash
+        env:
+          CHROME_PATH: ${{ env.CHROME_PATH }}
+          WB_SCREENS_DIR: ${{ runner.temp }}/wb-screens-wui
+
+  pack:
+    name: npm pack (ubuntu, node 22)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: 打包干跑（不落盘，只校验清单）
+        run: npm pack --ignore-scripts --dry-run --json > pack-dry.json && node -e "const j=require('./pack-dry.json')[0];const n=j.entryCount;console.log('files:',n);if(n<80||n>120)throw new Error('包文件数异常: '+n);console.log('size:',j.size,'unpacked:',j.unpackedSize)"
+        shell: bash
+      - name: 包内不含私有产物
+        run: |
+          node -e "const j=require('./pack-dry.json')[0];const bad=j.files.map(f=>f.path).filter(p=>/node_modules|\.tgz$|\.log$|final-acceptance|PRODUCT-READINESS|bench\/results|_promo/.test(p));if(bad.length){console.error('禁止入包:',bad);process.exit(1)};console.log('pack files ok')"
+        shell: bash

@@ -90,13 +90,16 @@ const fxRid = fxOld.ref // sess-m3f#2
   for (const ref of ['v1.0.2', 'HEAD']) {
     try {
       const src = execFileSync('git', ['show', ref + ':index.js'], { cwd: REPO, encoding: 'utf8', maxBuffer: 32 * 1024 * 1024 })
-      headSame = createHash('sha256').update(src).digest('hex') === createHash('sha256').update(v102src).digest('hex')
+      // 比对前统一行尾：git blob 内是 LF，Windows 检出（core.autocrlf=true）的 fixture 是 CRLF；
+      // 归一化后比较内容，不被检出配置影响（CI 的 Linux/Windows runner 均适用）。
+      const norm = (s) => s.replace(/\r\n/g, '\n')
+      headSame = createHash('sha256').update(norm(src)).digest('hex') === createHash('sha256').update(norm(v102src)).digest('hex')
       headRef = ref
       break
     } catch { /* try next */ }
   }
   if (headSame === null) ok(true, '（无 git 环境，跳过 v102-index.js 与已发布 tag 的一致性比对）')
-  else ok(headSame, `v102-index.js 与 git ${headRef}:index.js 字节一致（确实是已发布 v1.0.2 源码）`)
+  else ok(headSame, `v102-index.js 与 git ${headRef}:index.js 内容一致（确实是已发布 v1.0.2 源码；比对前统一 LF）`)
   ok(fxFacts.length === 3 && fxOld && fxNew && fxOther, `fixture 事实 3 条：2 有效 + 1 被取代（${fxFacts.map((f) => f.id).join(',')}）`)
   ok(fxRaw.length === 4 && fxRid === 'sess-m3f#2', `fixture 原文 4 条，rid 为旧式 sess-m3f#N（${fxRaw.map((r) => r.rid).join(',')}）`)
   const files = Object.keys(hashTree(FIX)).sort()
