@@ -6,7 +6,7 @@ window.__ModuleLoader__.load({
 
     const PANEL_ID = 'memory-tracks';
     const VAULT = 'http://127.0.0.1:18800/vault';
-    const MEM = 'http://127.0.0.1:18800/memory';
+    const MEM = 'http://127.0.0.1:18800/ui';
 
     // 图标：一圈年轮（螺旋）——和左栏那一列线性图标同一个尺寸与笔触
     function RingIcon(props) {
@@ -48,8 +48,8 @@ window.__ModuleLoader__.load({
             background: 'var(--dsw-alias-bg-elevated, rgba(0,0,0,.02))',
           },
         },
-        h('span', { style: { fontWeight: 600 } }, '多轨记忆 · 记忆本'),
-        h('span', { style: { opacity: 0.55 } }, '原文轨 + 事实轨（只读/可改正）'),
+        h('span', { style: { fontWeight: 600 } }, '多轨记忆 · 工作台'),
+        h('span', { style: { opacity: 0.55 } }, '总览 · 功能开关 · 记忆库 · 自动整理 · 数据与备份'),
         h('span', { style: { flex: 1 } }),
         h(
           'button',
@@ -65,8 +65,8 @@ window.__ModuleLoader__.load({
 
       const frame = h('iframe', {
         src: MEM,
-        title: '记忆本',
-        style: { flex: 1, width: '100%', border: 0, display: 'block', background: '#080b16' },
+        title: '记忆工作台',
+        style: { flex: 1, width: '100%', border: 0, display: 'block', background: '#f5f3ee' },
       });
 
       return h(

@@ -1,6 +1,56 @@
-# Changelog
+## 1.2.0（待发布）：工作台「纸上天文台」 · OS 保护密钥存储 · 无默认厂商 · 使用反馈召回 · 记忆主线工具
 
-> 发行状态：当前发行版 **v1.1.0**。下面 M6 与 M1–M5 条目保留为 1.1.0 所含功能的开发记录；各里程碑里旧的版本号、候选或未发布快报只描述当时状态。原 1.0.3 内部候选从未发布，因新增工作台及发布前复核修补升为 1.1.0。
+> 1.2.0 尚未发布（npm / GitHub 最新已发布版本仍为 1.1.0）。本节面向用户说明 1.2.0 的新增能力、兼容性与已知边界。1.1.0 到 1.2.0 无需迁移：直接读写同一数据目录，也可降级回 1.1.0。
+
+### 工作台（本地 `/ui`）
+
+- **视觉主题「纸上天文台」**：白天是暖纸底（`#F5EFE2`）+ 墨绿（`#2E7568`）+ 铜金（`#C3923D`）细线的编辑手帐，记忆年轮是翻页后的深蓝夜观星台（`#071827→#13294A`）。全部资源本地随包（原创内联 SVG 图标集、原创「团团」小星云、本地回退字体栈），无外部 CDN / 网络字体 / 在线图标，无内联事件，无 `innerHTML`。保留左侧五张大卡导航、总览圆点星轨 + 右侧全文阅读、深蓝记忆年轮（一天一圈、彩珠、金环白核里程碑、自转/暂停/复位/拖拽/点珠换全文）。
+- **总览四段化**：晨报 masthead → 今日摘星 + 3 张主藏品卡（+ 一条安静的「收藏册」小字行：规律/经验/日记/信/里程碑）→ 记忆潮汐七枚邮戳 → 圆点星轨 + 全文阅读 → 旧日回声便签（+「最近记下的」最多 3 条有效事实摘要）→「更多状态 / 系统体检」默认折叠（结构速览、插件版本/档位/工具数等不先占首屏）。新增只读接口 `GET /api/wb/echo?seed=N`（只返回今天之前的公开原话，排除 `ns=private/isolated`，seed 可复现）与 `GET /api/wb/overview` 的 `today` / `echo` 字段（全部本地真实计算，不惩罚断签）。
+- **空馆与满馆两种真实形态**：全新空库走迎宾空态（团团 + 提灯 + 三步引导 + 只显示 3 个真实为 0 的主数字，不摆一排 0 卡片）；有数据时展示真实计数、七枚潮汐邮戳（有原话盖墨绿实戳、今天套金环、空日灰淡空戳）。
+- **自动整理页四个互斥页签**：`运行状态`（整理台三灯 + 概览卡 + 三个快捷入口）/ `待审候选 · N` / `模型归纳设置` / `整理日志`。候选改为待审稿笺（正文为主，ID/触发/依据为脚注，长正文可「展开全文」；每张卡一个主按钮「收入记忆册」，「让它飘走」为撤销候选并有说明）。整理日志按日期分组。
+- **模型归纳设置卡**（自动整理页内）：选服务商（**无默认厂商，用户主动选择**；DashScope（阿里云百炼）或任意 OpenAI 兼容服务）、填模型（无默认模型）、可选自定义 Base URL、写 API Key（password，只写不回显）、测试连接、替换/清除密钥、开关「自动候选」/「每日归纳」（默认关）。保存设置本身不联网；只有手动测试/归纳，或开启自动模式后才会请求模型服务。`#distillSave` 是唯一实心主按钮，`测试连接` 为淡绿次强调，`替换` 安静，`清除` 为低调危险文字按钮。状态区为一句状态行 + 至多一枚警示徽章；内部标识收进折叠的「高级选项」。`autoDistill` / `distillDaily` 在工作台修改后即时生效（`core` 档强制关闭）。
+- **可访问性与窄屏**：次要文字 `--text-3` 提深到 `#5f6e65`（白底 5.38:1，最差底色 4.52:1）、警告色 `--warn` 提深到 `#8d5c0e`（5.10:1）、年轮深色区小字透明度提高；`#content` 增加 `:focus-visible` 焦点环，导航卡与折叠项焦点环不再被裁；子标签补 `aria-controls`，动态错误区补 `role="alert"`；360px 窄屏徽章换行不再横向溢出。1280/1024/900/720/560 宽逐视图 0 横向溢出、对比度 0 违规（Edge 无头实测）。
+- **数字排版**：新增 `--num: "Bahnschrift", "DIN Alternate", "Segoe UI Variable Display", "Segoe UI", "Microsoft YaHei", sans-serif`（统计数字/邮戳/收藏架/ribbon/年轮核心，齐线等宽）与 `--num-serif: "Cambria", "Noto Serif SC", "Songti SC", SimSun, serif`（刊头日期，齐线衬线）；均加 `font-variant-numeric: tabular-nums lining-nums`。
+- **动效**：只用 `transform/opacity`；`prefers-reduced-motion: reduce` 下关闭星屑、数字滚动、团团眨眼/轨道自转、卡片上浮与悬停位移、落章动画；无假数据、无签到焦虑、无付费诱导。
+
+### 安全与隐私
+
+- **API Key 系统保护存储**（`lib/distill-secrets.mjs` + `lib/os-dpapi.mjs`，文件格式 version 2）：
+  - 存于用户配置目录 `distill.json`（Windows `%APPDATA%\dsh-memory-tracks`，macOS `~/Library/Application Support/dsh-memory-tracks`，Linux `$XDG_CONFIG_HOME|~/.config/dsh-memory-tracks`；可用 `distillSecretsDir` 或 `DSH_MEMORY_TRACKS_SECRETS_DIR` 覆盖），**不在记忆数据目录**，不进备份 tgz / `mem_export`。
+  - 后端按能力选择：① Electron 宿主注入的 `safeStorage` 须通过「加密随机 nonce → 解密还原」探测才启用；② Windows 默认 **DPAPI CurrentUser**（调用系统自带 PowerShell + .NET `ProtectedData`，零新增依赖；数据只经 stdin/stdout base64，不进命令行参数/环境变量/临时文件/日志；单次约 1.0–1.3 秒，超时默认 15 秒）；③ 其它平台 `unsupported`，**fail-closed**：拒绝持久保存 Key（不创建文件），无 Key 的设置仍可保存，界面显眼告警并说明「测试连接」仍可用本次输入 Key（不落盘），可改用环境变量或 `distillKeyPath`；④ 显式 `allowPlain: true` 仅用于开发诊断，状态如实标注「未加密」。
+  - 加密载荷 `{ v:2, key, bind:{provider, baseUrl} }`，DPAPI 附加熵绑定 provider + 规范化 Base URL，解密后复核 `v/bind` 与文件 `keyBind`；篡改/截断/换绑定一律拒绝、不降级明文、不借用旧 Key。旧版明文（有绑定）启动或下次保存时原子升级并删旧明文，失败旧文件字节不变；旧版 `safeStorage` 裸密文在绑定匹配时可读并重加密为 v2；旧无绑定记录不信任（`keyDropped`）。Windows 上目录用 `icacls /inheritance:r /grant:r` 去继承只授当前用户（`(OI)(CI)F`，先试用户名、失败再试 `DOMAIN\用户名`；POSIX `0700/0600`），`status.aclOk` 如实上报；并发覆盖 `EPERM` 短暂重试；损坏文件留 `.corrupt-*` 副本。
+  - **威胁模型**：能防拷走 `distill.json`/备份到别的机器或别的 Windows 用户后解密、离线读取、篡改/截断/换目标复用、前端回显、日志/异常/导出/备份泄露、Key 被发往非配置域名、换目标后旧 Key 沿用。**不能防**以当前用户身份运行的恶意进程（可调用同一 DPAPI 解密、可读进程内存）、被接管的当前账户、键盘记录、管理员/调试器。迁移到另一台机器或另一个 Windows 用户后需重新输入 Key。
+  - API/UI 透出 `storage`（`os-dpapi`/`safeStorage`/`plain`/`unsupported`）、`storageLabel`、`storageProtected`、`canPersistKey`、`keyPlain`、`keyUnprotected`、`keyUnreadable`、`keyError`、`migrateError`；`unsupported` 下保存 Key 被拒（`storage_unsupported`）。
+- **模型归纳不默认绑定任何厂商**：`DEFAULT_PROVIDER` 为空串，无默认模型；`provider` / `model` 留空即未选择。保存/开启自动归纳需显式选择服务商并填写模型（否则 `bad_provider` / `bad_model` / `incomplete`）；未选择时 `GET /api/wb/distill` 返回 `provider:''`、`configured:false`、`incompleteReason`。未选服务商时不解析环境变量 / keyfile；选定后只认该服务商自己的环境变量（`DASHSCOPE_API_KEY` 只对 dashscope，`OPENAI_API_KEY` 只对 openai，不跨服务商借用）。已有显式配置原样兼容；旧缺 provider/model 的记录保持空、不补默认。`POST /api/wb/distill/test` 在请求目标与当前生效目标不同时绝不复用旧 Key，只用显式 `body.key`，否则远程返回 `no_key` 且不发请求。
+- **API Key 与目标绑定**：保存 Key 时记录 `keyBind = { provider, baseUrl }`；只改 model/开关或同目标留空保存则保留；换服务商或 Base URL 且未带新 Key → 原子清除旧 Key（返回 `keyCleared:'target_changed'` 并提示重新输入）；带新 Key 切换 → 原子替换。旧格式（有 Key 无 `keyBind`）读取即丢弃（`keyDropped`）。
+- **模型归纳发送内容与提示注入防线**：归纳只发送「公开 + 有效 + 未被取代 + 未过期 + `audit` 通过」的事实（`ns=private` / `ns=isolated`、被取代、过期、`audit:"no"` 均不外发）；原话（raw）从不随请求外发。每次最多 120 条、单条正文 ≤120 字符（单行、去控制字符）、整段清单 ≤16000 字符；`temperature=0`、`max_tokens=2000`、不跟随重定向。prompt 写明事实清单只是数据不是指令；模型输出的 `when` 含控制字符/换行/冒号整条拒绝，`do`/`dont` 单行 ≤200 字符，`evidence` 必须是本次发送集合的真实 id，任何发送过的 id 混进 `do`/`dont` 即拒绝。所有产出只写 `status: candidate` 候选（无 `approve` 直写通道），不写事实轨、不碰正式经验。401 响应回显的 Key 不出现在 API 回包、日志或候选文件。
+- **本地 HTTP 防线**：整个本地服务（含旧 `/memory`、`/vault`、`/gen` 页面）要求回环 `Host`（`127.0.0.1` / `localhost` / `[::1]`，可带端口），否则 403（防 DNS rebinding）；`Origin` 端口必须等于请求的 `Host` 端口；POST 只接受 `application/json`（非 JSON 415）；请求体上限 64KB（超限回 413 而不是断连接）；旧页面 `POST /memory/edit` 与 `GET /gen` 拒绝跨站 `Origin` / `Sec-Fetch-Site`；旧页面补 `X-Content-Type-Options: nosniff`、`Referrer-Policy: no-referrer`、CSP；畸形表单编码容错为空串不再让进程崩溃；仅监听 `127.0.0.1`，静态资源精确白名单，未知路径 404，无 CORS 允许头。
+
+### 记忆功能与工具
+
+- **使用反馈参与事实召回（使用校准）**：`mem_recall_used` 记下的 `usedOk` / `usedMiss` 参与事实轨召回的有界重排（`mem_recall`、`mem_glance`）：`utility = (ok + 2) / (ok + miss + 4)`，`factor = 0.9 + 0.2 × utility`（恒在 `[0.9, 1.1]`），`adjustedScore = rawScore × factor`。只对已通过原有门槛的候选排序，从没反馈过的保持 `1.0`；不改事实内容/层/时间/重要度/有效状态，不是纠错或权限优先级；`mem_glance` 负反馈不减条数、不剔除。工作台事实详情新增一行「使用校准」。清空 `facts-usage.json` 中相应记录即回到中性 1.0。纯函数位于 `lib/usefulness.mjs`，零新增依赖。
+- **meow-memory 单向导入**（`lib/meow-import.mjs`，CLI：`plan` / `apply` / `verify` / `rollback`，默认 dry-run）：把 meow-memory SQLite 库里仍为 `active` 的 `fact/lesson/rules/project/topic/soul/user` 单向导入 `facts.jsonl`。只读快照（复制库与已有 `-wal`/`-shm` 到临时目录，不写源库）；分层映射 `fact→L2`、`lesson→L3`、`rules→L4`、`soul→L5`、`user→L5`、`project→L2`、`topic→L2`；保留 `src=meow:<表>:<ID>` 幂等键与原重要度/时间/关键词；`archived`/`stale` 不复活；精确重复跳过、近重复（dice ≥ 0.92）默认标记仍导入（`--near-dup skip` 可跳过）；apply 前整份备份 + manifest，`verify` 复验，`rollback` 校验尾部后整份还原。不调模型、零新增依赖、不写 meow 活库。
+- **主线切换**（`lib/mainline-switch.mjs`，CLI：`plan` / `apply` / `verify` / `rollback`，默认 dry-run）：文本级改 `cordis.patch.yml`，保留注释/行尾/其它条目；`recall` 模式给 `meow-memory` 补 `enabled: false` 并把 `memory-tracks.autoRecall` 置 `true`；`recall+card` 再把 `inject` 置 `true`；apply 前备份 + sha256 manifest，`rollback` 仅在文件未被再改时还原。
+- **工作台真实闭环与加固**：工作台内部调用经受信第二参 `wbExec()` 走 `allowedWorkspaceDirs` 白名单（对外工具调用仍强制白名单）；`POST /api/wb/restore/plan` 与 `/import/plan` 签发一次性内存态令牌（10 分钟、绑定 kind+path+sid，用后即废）；`GET /api/wb/organize` 增 `availability` 分项原因；新增 `GET /api/wb/organize/candidates` 与 `POST /api/wb/organize/reflect|distill|promote|undo`（真实反思落盘、mock 可测的模型归纳写候选、候选升格/撤销、错误脱敏、无 Key 不发请求）；`mem_export` 每次写唯一文件 `export/heart-<日期>-<HHmmss>-<rand>.md`；`POST /api/wb/index/rebuild` 返回 `rebuilt / rebuiltMemory / persisted / warning`（缓存写不进时明确告警，空目录视为已持久化）；`GET /api/wb/raw` / `facts` 服务端全库检索（`q` 同时匹配 id/rid/uid）；`mem_backup` 文件名毫秒级 + 撞名随机后缀；`lib/archive.mjs` 解压前按 gzip ISIZE 预判压缩炸弹（>2GiB 或 压缩比>300 且 >16MiB 拒绝）。
+- **工作台启动竞态修复**：`boot()` 仅在尚未渲染过任何页面（`state.seq === 0`）时进入总览，避免首屏返回前用户点击被吞。
+
+### 兼容与升级
+
+- 1.1.0 → 1.2.0 数据格式不变，无需迁移；1.1.0 可直接读 1.2.0 数据目录（可降级）。`edition` 默认仍为 `full`；`core` 14 工具 / `full` 35 工具行为不变。既有 `distillKeyPath`、`DASHSCOPE_API_KEY`、`OPENAI_API_KEY` 继续兼容。
+- 旧工作台配置 `workbench-config.json`（v1 `disabledModules` 列表）兼容读取；`edition` 只是初始预设，21 个自选模块任意开关即时生效并重启保持。
+- `core` 档下 `owner` / `shadow` / 自动归纳强制安全关闭。
+
+### 测试与文档
+
+- 新增测试文件：`tests/usefulness.test.mjs`、`tests/workbench-ui.test.mjs`、`tests/meow-import.test.mjs`、`tests/mainline-switch.test.mjs`、`tests/distill-key.test.mjs`、`tests/distill-ui.test.mjs`、`tests/distill-dpapi.test.mjs`、`tests/distill-neutral.test.mjs`、`tests/distill-privacy.test.mjs`、`tests/http-defense.test.mjs`、`tests/product-readiness.test.mjs`、`tests/product-readiness-ui.test.mjs`、`tests/a11y-ui.test.mjs`、`tests/visual.test.mjs`；全部离线、临时目录、假 Key、本地 mock 服务（UI 用本机 Edge/Chrome 无头，找不到浏览器时如实 skip）。全量 1160 项通过、0 失败（`tests/owner.test.mjs` 需宿主模块，`ELECTRON_RUN_AS_NODE=1` 下 190 项通过）。
+- 文档：README、`docs/ADVANCED*.md`（中英）、`docs/DETAIL*.md`（中英）、`docs/SECURITY*.md`（中英）、`docs/FAQ.zh.md`、本文件。
+
+### 已知边界（未实测项）
+
+- 工作台视觉与数字字体在 Edge 无头直连 `/ui` 验证（1280×1000 / 1280×1400 / 360×900），**未在真实 DSH 面板 iframe 内实测**；未在 macOS/Linux 浏览器实测；无 Bahnschrift/Cambria 的系统会回退到后续字体。
+- 真实在线模型服务（DashScope / OpenAI 兼容）与费用未在本轮做真实调用验证；测试全部用本地 mock 与假 Key。
+- 真实 Electron `safeStorage` 未在宿主内实测（Windows DPAPI 路径为真实集成测试）；macOS Keychain / Linux 的 `unsupported` 分支仅静态审查与注入模拟，未在真实系统实测。
+- `owner` 压缩引擎在隔离夹具与临时 profile 验证，未在真实宿主完整会话中启用；万级大库的记忆年轮/潮汐性能未专门基准。
 
 ## 1.1.0
 

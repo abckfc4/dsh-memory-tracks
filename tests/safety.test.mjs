@@ -132,7 +132,8 @@ const leftovers = (root) => listAll(root).filter((f) => /\.tmp-|\.restore-tmp-|\
   ok(rd.found === true && String(rd.text).includes('周五下午交周报'), '闭环：恢复后 mem_read 按 rid 取回原话')
   const st1 = await T2('mem_status').execute({})
   ok(st1.facts === 1 && st1.live === 1 && st1.rawCount === 1, `闭环：恢复后 mem_status 事实 1 / 原话 1（实际 ${st1.facts}/${st1.rawCount}）`)
-  ok(existsSync(join(dir, 'diary', '2026-12-20.md')) && readFileSync(join(dir, 'diary', '2026-12-20.md'), 'utf8').includes('闭环测试日记'), '闭环：日记恢复')
+  const todayStr = (() => { const d = new Date(); const p = (n) => String(n).padStart(2, '0'); return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}` })()
+  ok(existsSync(join(dir, 'diary', todayStr + '.md')) && readFileSync(join(dir, 'diary', todayStr + '.md'), 'utf8').includes('闭环测试日记'), `闭环：日记恢复（diary/${todayStr}.md）`)
   ok(existsSync(join(dir, 'marks.jsonl')) && readFileSync(join(dir, 'marks.jsonl'), 'utf8').includes('闭环测试里程碑'), '闭环：里程碑恢复')
   ok(existsSync(join(dir, 'cards', 'c.md')) && existsSync(join(dir, 'experiences', 'work', 'backup-copy-out.md')), '闭环：方法卡与经验恢复')
   const card = await T2('mem_card').execute({ q: '闭环备份卡怎么用' })
@@ -310,7 +311,9 @@ const leftovers = (root) => listAll(root).filter((f) => /\.tmp-|\.restore-tmp-|\
     '{"id":"half","text":"半截',
   ].join('\n') // 末尾故意没有换行
   writeFileSync(join(dir, 'facts.jsonl'), factsInit, 'utf8')
-  const rawDay = join(dir, 'raw', '2026-12-20')
+  // 新原话会写到 raw/<今天>/，所以“当天目录”必须按运行日期取，不能写死某一天
+  const todayRaw = (() => { const d = new Date(); const p = (n) => String(n).padStart(2, '0'); return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}` })()
+  const rawDay = join(dir, 'raw', todayRaw)
   mkdirSync(rawDay, { recursive: true })
   const rawInit = [
     JSON.stringify({ rid: 's1#1', uid: 'u1', at: now - 3000, sid: 's1', who: '用户', text: '原文有效一句：周五交周报' }),
@@ -583,7 +586,7 @@ const leftovers = (root) => listAll(root).filter((f) => /\.tmp-|\.restore-tmp-|\
   e1.dispose()
 }
 
-// ================================================================== 8. archive.mjs 回归（独立验收发现的两个缺陷）
+// ================================================================== 8. archive.mjs 回归（PAX 负数长度与截断包处理）
 {
   // 8.1 PAX size 为负数/非法值时必须快速抛错，不能死循环挂死
   const paxRec = (key, value) => {

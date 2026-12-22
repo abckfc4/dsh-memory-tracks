@@ -85,13 +85,18 @@ const fxRid = fxOld.ref // sess-m3f#2
   ok(existsSync(FIX) && existsSync(V102), 'fixture 目录与 v1.0.2 源码固化文件存在')
   const v102src = readFileSync(V102, 'utf8')
   ok(v102src.length > 200000 && /export function apply/.test(v102src), `v102-index.js 是完整插件源码（${v102src.length} 字节）`)
-  let headSame = null
-  try {
-    const head = execFileSync('git', ['show', 'HEAD:index.js'], { cwd: REPO, encoding: 'utf8', maxBuffer: 32 * 1024 * 1024 })
-    headSame = createHash('sha256').update(head).digest('hex') === createHash('sha256').update(v102src).digest('hex')
-  } catch { headSame = null }
-  if (headSame === null) ok(true, '（无 git 环境，跳过 v102-index.js 与 HEAD 的一致性比对）')
-  else ok(headSame, 'v102-index.js 与 git HEAD:index.js 字节一致（确实是已发布 v1.0.2 源码）')
+  // fixture 来源是已发布的 v1.0.2 tag（不是 HEAD：HEAD 已是更新版本）；无 tag 时退到 HEAD 比对
+  let headSame = null, headRef = ''
+  for (const ref of ['v1.0.2', 'HEAD']) {
+    try {
+      const src = execFileSync('git', ['show', ref + ':index.js'], { cwd: REPO, encoding: 'utf8', maxBuffer: 32 * 1024 * 1024 })
+      headSame = createHash('sha256').update(src).digest('hex') === createHash('sha256').update(v102src).digest('hex')
+      headRef = ref
+      break
+    } catch { /* try next */ }
+  }
+  if (headSame === null) ok(true, '（无 git 环境，跳过 v102-index.js 与已发布 tag 的一致性比对）')
+  else ok(headSame, `v102-index.js 与 git ${headRef}:index.js 字节一致（确实是已发布 v1.0.2 源码）`)
   ok(fxFacts.length === 3 && fxOld && fxNew && fxOther, `fixture 事实 3 条：2 有效 + 1 被取代（${fxFacts.map((f) => f.id).join(',')}）`)
   ok(fxRaw.length === 4 && fxRid === 'sess-m3f#2', `fixture 原文 4 条，rid 为旧式 sess-m3f#N（${fxRaw.map((r) => r.rid).join(',')}）`)
   const files = Object.keys(hashTree(FIX)).sort()
@@ -201,8 +206,12 @@ const checkRead = async (label, tools, expectEdition) => {
   const newMood = await TN('mem_mood').execute({ tag: '感谢' })
   const newExp = await TN('mem_exp').execute({ text: '新版经验：周报周五前发', when: '周报', slug: 'weekly' })
   const newBk = await TN('mem_backup').execute({ label: 'downgrade' })
-  ok(newNote.ok && newDiary.count === 3 && newMark.count === 2 && newMood.bond > 45 && newExp.file === 'work/weekly.md' && newBk.file,
-    '新版普通使用成功（事实/日记/里程碑/情绪/经验/备份）')
+  // fixture 的日记是 2026-12-20（两段）；mem_diary 默认写今天。只有运行当天正好是 2026-12-20 才会是第 3 段
+  const dNow = new Date(); const p2 = (n) => String(n).padStart(2, '0')
+  const todayKey = `${dNow.getFullYear()}-${p2(dNow.getMonth() + 1)}-${p2(dNow.getDate())}`
+  const expectDiaryCount = todayKey === '2026-12-20' ? 3 : 1
+  ok(newNote.ok && newDiary.count === expectDiaryCount && newMark.count === 2 && newMood.bond > 45 && newExp.file === 'work/weekly.md' && newBk.file,
+    `新版普通使用成功（事实/日记/里程碑/情绪/经验/备份；日记今天 ${todayKey} 第 ${newDiary.count} 段，期望 ${expectDiaryCount}）`)
   envNew.dispose()
 
   // 旧版 v1.0.2 读同一目录

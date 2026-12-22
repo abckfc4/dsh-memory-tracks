@@ -4,7 +4,7 @@
 
 > Compaction may downsample; the original words may not vanish.
 
-**Release status**: **v1.1.0** is the current release (public core edition and opt-in modules, out-of-the-box self-check, data safety & recovery, performance & index, local visual workbench, docs reorganization). See [RELEASE-CHECKLIST.md](RELEASE-CHECKLIST.md) for verification records.
+**Release status**: **v1.1.0** is the published release on npm/GitHub; **v1.2.0 is not yet published** (workbench visual theme, OS-protected API key storage, workbench real loops, usefulness-weighted recall, mainline import tools). See [RELEASE-CHECKLIST.md](RELEASE-CHECKLIST.md) for the release checklist.
 
 ## What it solves
 
@@ -37,12 +37,25 @@ For ordinary users; the recommended default surface. Install, minimal config, th
 | `mem_restore` | Fill-only restore (`.tgz` or unpacked dir) |
 | `mem_vault` | Open the local read-only memory book (`http://127.0.0.1:<webPort>/memory`) |
 
+### Workbench visuals: The Paper Observatory (1.2.0)
+
+The local workbench (`/ui`) is redesigned as **The Paper Observatory**: warm paper + jade + copper-gold editorial journal by day, a deep-blue night observatory for the memory rings after the page turns. The five large nav cards, the orbit-dot star track with full-text reader, and the deep-blue memory rings are all kept; Overview gains a daily star report (masthead / digest / collectible cards / 7-day tide / old-day echo, all computed from real local data), Organize now has four in-page tabs (status / pending candidates / model distillation settings / logs — key settings one click away), and candidates become review slips. Original SVG icons and the "Tuantuan" nebula mascot ship locally (no external links, no remote fonts, no new framework). `prefers-reduced-motion` disables stardust, count-up, blinking and spin. A second polish pass trims the overview to four blocks (morning masthead → digest + tide stamps → orbit + full-text reader → echo note with a short "recently noted" list) and folds the structure snapshot / plugin diagnostics into a collapsed "More status / system check" details; a brand-new empty library greets with the lantern-carrying mascot, one how-to-start line, only 3 main numbers and a quiet shelf; the four organize tabs became truly mutually exclusive (status = morning-style overview + three quick entries); status pills collapsed into one clear sentence plus at most one warning badge, and buttons are ranked (Save is the only solid primary); candidate slips make the body the hero (≥15px, id/trigger moved to a footnote, one primary "收入记忆册" button per slip, "让它飘走" as a quiet text-danger undo with a note); only three signature playful moments (empty-library lantern guide, seven tide stamps, a light stamp-drop on success — static under reduced motion). Number typography: stats, digest numbers, collectible numbers, orbit core, ribbon, shelf and tide-stamp numbers all use `--num` (Bahnschrift fallback stack, `tabular-nums lining-nums`), and the masthead date uses `--num-serif` (Cambria); old-style Georgia figures are no longer used for counting. See [CHANGELOG](../CHANGELOG.md) and `tests/visual.test.mjs`.
+
+### Use calibration (usage feedback in fact recall)
+
+The `usedOk` / `usedMiss` counts written by `mem_recall_used(ids, ok, note)` now feed a bounded rerank of **fact-track** recall: `mem_recall` and `mem_glance` order candidates that already passed the original gates by `rawScore × factor`. Helpful facts get a small nudge, unhelpful ones a small demotion, never-reviewed ones stay exactly as before (`factor` is exactly `1.0`).
+
+- Formula: `utility = (ok + 2) / (ok + miss + 4)` (prior 4, neutral 0.5); `factor = 0.9 + 0.2 × utility`, always within `[0.9, 1.1]`; negative or non-numeric values count as 0; `hits` is ignored.
+- Scope: fact-track ordering only. Legality, privacy, time window, supersession, `audit:no`, `expired` and the original relevance gates are unchanged, so irrelevant facts can never be pulled in; `mem_search`, `mem_chain`, injection, reflection, merge, archive and graph views are unaffected.
+- Workbench: `/api/wb/facts/detail` adds a read-only `calibration` field (`usedOk`, `usedMiss`, `evidenceTotal`, `utility`, `factor`), and the fact detail row shows one line 「使用校准」, e.g. `帮上忙 2 · 没帮上 0 · 排序系数 ×1.033` or `尚无使用反馈 · 排序系数 ×1.000`; `usedNote` text is never shown.
+- Reset: clear the matching records in `facts-usage.json` (or set the whole file to `{}`) to return to neutral `1.0` and the original order; no fact-deleting API is added.
+
 `edition` (`'core' | 'full'`, transitional default `full`) controls the tool surface: `core` registers only the 14 above, keeps companion/lab text out of the injected card and force-disables `owner` / `shadow` / auto-distillation; `full` keeps 35 tools (core 14 + advanced 7 + companion & personal log 10 + experimental 4). Full tool table, companion, shadow-run, billion-context read-only import, single-owner compaction engine, reflection details, M3 safety details, M4 performance & index, full configuration: see [ADVANCED.md](ADVANCED.md) (Chinese: [ADVANCED.zh.md](ADVANCED.zh.md)).
 
 ## Data & privacy boundaries
 
 - **Local-first**: reads and writes local files only by default; sends no data out; no built-in credentials. Data dir defaults to `~/.dsh/memory-tracks/` (overridable via `dir`), completely separate from DSH profiles; uninstalling never deletes data.
-- **Only opt-in exceptions**: auto-distillation (`autoDistill` / `distillDaily`, off by default, `full` only, needs an API key) calls your configured DashScope-compatible endpoint; the single-owner compaction engine (`owner: true`, off by default, `full` experimental) summarizes via your configured model route and makes real model calls. Both are force-disabled in `core`.
+- **Only opt-in exceptions**: auto-distillation (`autoDistill` / `distillDaily`, off by default, `full` only, needs an API key) calls the model service you explicitly chose and configured (OpenAI-compatible endpoint; no default vendor, no default model); the single-owner compaction engine (`owner: true`, off by default, `full` experimental) summarizes via your configured model route and makes real model calls. Both are force-disabled in `core`.
 - **Optional semantic recall**: `@huggingface/transformers` is an optional peer dependency; weights for `Xenova/bge-small-zh-v1.5` (MIT) are no longer bundled. Users supply the runtime and download the model themselves into `<dataDir>/models/` or `autoRecallModelCache`; inference is local and the plugin downloads nothing. Without the library or model, recall falls back to literal matching and `mem_status` states the reason — core tools keep working. See `models/README.md` for layout, default `q8`, and checksums.
 - **No "absolutely secure" claims**: the data is plain JSONL on your machine; anyone who can read the directory can read it; there is no encryption at rest. `ns=private` / `ns=isolated` are in-plugin filters (kept out of auto reports, health samples and merge suggestions), not encryption.
 - **Never delete / recoverable**: the raw track is never auto-deleted (old days are compressed into `archive/` only after verified success); superseded facts stay; `mem_restore` fills only, never overwrites or deletes; backups live inside the data dir — copy them out before clearing; deleting the data dir resets everything.
@@ -70,5 +83,7 @@ Deleting this directory starts from zero and leaves no host state behind.
 - [README](../README.md): 5-minute quick start, minimal config, backup/restore, FAQ (Chinese)
 - [ADVANCED.md](ADVANCED.md) / [ADVANCED.zh.md](ADVANCED.zh.md): advanced & experimental (EN / ZH)
 - [DETAIL.zh.md](DETAIL.zh.md): Chinese version of this page
-- [RELEASE-CHECKLIST.md](RELEASE-CHECKLIST.md): release candidate acceptance checklist
-- [CHANGELOG.md](../CHANGELOG.md): change log (1.1.0 marked unreleased)
+- [SECURITY.md](SECURITY.md) / [SECURITY.zh.md](SECURITY.zh.md): security & privacy (key protection, threat model, local HTTP defense)
+- [FAQ.zh.md](FAQ.zh.md): plain-language FAQ (install, cost, turn off networking, backup/restore)
+- [RELEASE-CHECKLIST.md](RELEASE-CHECKLIST.md): release checklist
+- [CHANGELOG.md](../CHANGELOG.md): change log (1.1.0 published + 1.2.0 pending)

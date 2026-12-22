@@ -4,7 +4,7 @@
 
 > 压缩可以降采样，原文不许消失。
 
-**发行状态**：当前版本 **v1.1.0**（大众核心档与自选开关、开箱自检、数据安全与恢复、性能与索引、本地可视化工作台、文档重排）。验收记录见 [RELEASE-CHECKLIST.md](RELEASE-CHECKLIST.md)。
+**发行状态**：npm/GitHub 已发布 **v1.1.0**（大众核心档与自选开关、开箱自检、数据安全与恢复、性能与索引、本地可视化工作台、文档重排）；**v1.2.0 尚未发布**（工作台视觉主题、API Key 系统保护存储、工作台真实闭环、使用反馈召回、主线工具）。发布检查见 [RELEASE-CHECKLIST.md](RELEASE-CHECKLIST.md)。
 
 ## 它解决什么
 
@@ -37,12 +37,25 @@
 | `mem_restore` | 只补缺不覆盖的恢复（`.tgz`/`.tar.gz` 任意路径；解压目录限 `<dir>/backup/` 内） |
 | `mem_vault` | 打开本地只读记忆本页面（`http://127.0.0.1:<webPort>/memory`） |
 
+### 工作台视觉：纸上天文台（1.2.0）
+
+本地工作台（`/ui`）在 1.2.0 重做为 **「纸上天文台 / The Paper Observatory」**：白天是暖纸 + 墨绿 + 铜金细线的编辑手帐，记忆年轮是翻页后的深蓝夜观星台。左侧五张大卡、总览圆点星轨 + 右侧全文阅读、深蓝记忆年轮全部保留；总览新增今日星报（晨报/摘星简报/藏品卡/潮汐/旧日回声，数值全部来自本地真实统计）、自动整理改为 4 个页内标签（运行状态/待审候选/模型归纳设置/整理日志，Key 入口一键可达）、候选改为待审稿笺；原创 SVG 图标与「团团」小星云全部本地随包（无外链、无远程字体、无新框架）。`prefers-reduced-motion` 下关闭星屑/数字滚动/眨眼与自转。第二轮精修把总览收敛为四段（晨报 → 摘星+潮汐邮戳 → 星轨+全文 → 旧日回声便签 + 最近回声摘要），把结构速览/插件诊断折叠进「更多状态 / 系统体检」；全新空馆改为团团提灯迎宾 + 只 3 个主数字 + 安静收藏册；自动整理四个页内标签做成真正互斥视图（运行状态只有晨报式概览 + 三个快捷入口）；去胶囊化状态行与按钮层级（保存唯一实心主按钮）；候选稿笺正文为主（≥15px，ID/触发收进脚注，每卡一个主按钮「收入记忆册」，「让它飘走」为低调文字按钮并注明撤销候选）；只保留三个签名趣味瞬间（空馆提灯向导、七枚潮汐邮戳、成功落章，reduced-motion 下静态完成）。数字排版：统计数字、摘星数字、藏品数字、轨道核心、ribbon、收藏架与邮戳数字统一用 `--num` 齐线等宽（Bahnschrift 等回退栈，`tabular-nums lining-nums`），刊头日期用 `--num-serif` 齐线衬线（Cambria）；Georgia 旧式数字不再用于计数。详见 [CHANGELOG](../CHANGELOG.md) 与 `tests/visual.test.mjs`。
+
+### 使用校准（使用反馈参与事实召回）
+
+`mem_recall_used(ids, ok, note)` 记录的 `usedOk` / `usedMiss` 现在会参与**事实轨**召回的有界重排：`mem_recall` 与 `mem_glance` 对**已通过原有门槛**的候选按 `rawScore × factor` 排序，帮上忙的只给一点优先、没帮上的只让一点位、从未反馈过的保持原样（`factor` 恰为 `1.0`）。
+
+- 公式：`utility = (ok + 2) / (ok + miss + 4)`（先验 4 次、中性 0.5）；`factor = 0.9 + 0.2 × utility`，永远在 `[0.9, 1.1]`；负数/非数按 0，`hits` 不参与。
+- 范围：只影响事实轨排序；合法性、隐私、时间窗、取代状态、`audit:no`、`expired` 与原有相关度门槛全部不变，不会把不相关事实捞进来；`mem_search`、`mem_chain`、注入、反思、合并、归档、关系图不受影响。
+- 工作台：`/api/wb/facts/detail` 新增只读 `calibration` 字段（`usedOk`、`usedMiss`、`evidenceTotal`、`utility`、`factor`），「记忆库 → 事实 → 单条详情」显示一行「使用校准」，例如 `帮上忙 2 · 没帮上 0 · 排序系数 ×1.033`，无反馈显示 `尚无使用反馈 · 排序系数 ×1.000`；不展示 `usedNote` 原文。
+- 清零：清空 `facts-usage.json` 中相应记录（或整文件置 `{}`）即回到中性 `1.0`、恢复原序；本功能不提供删除事实的接口。
+
 `edition`（`'core' | 'full'`，过渡期默认 `full`）控制对外工具面：`core` 只注册以上 14 个，注入卡不提陪伴/实验能力，`owner` / `shadow` / 自动归纳强制关闭；`full` 保留 35 个工具（core 14 + 进阶整理 7 + 陪伴与个人记录 10 + 实验 4）。完整工具表、陪伴、shadow-run、billion-context 只读导入、单 owner 压缩引擎、反思细节、M3 安全细节、M4 性能与索引、完整配置，见 [进阶与实验文档](ADVANCED.zh.md)（英文：[ADVANCED.md](ADVANCED.md)）。
 
 ## 数据与隐私边界
 
 - **本地优先**：默认只读写本地文件，不向外部发送数据；没有内置密钥。数据目录默认 `~/.dsh/memory-tracks/`，可用 `dir` 改；与 DSH profile 完全分离，卸载不删数据。
-- **例外只有你显式开启的**：自动归纳（`autoDistill` / `distillDaily`，默认关，仅 `full`，需配置 API Key）会调用你指定的 DashScope 兼容接口；单 owner 压缩引擎（`owner: true`，默认关，仅 `full` 实验能力）摘要走你当前配置的模型路由、产生真实模型调用。两者 `core` 下强制关闭。
+- **例外只有你显式开启的**：自动归纳（`autoDistill` / `distillDaily`，默认关，仅 `full`，需配置 API Key）会调用你主动选择并配置的模型服务（OpenAI 兼容接口；不预设厂商、没有默认模型）；单 owner 压缩引擎（`owner: true`，默认关，仅 `full` 实验能力）摘要走你当前配置的模型路由、产生真实模型调用。两者 `core` 下强制关闭。
 - **可选语义检索**：运行库 `@huggingface/transformers` 是可选 peer dependency，模型 `Xenova/bge-small-zh-v1.5`（MIT）的权重不再随包分发；使用者自行下载后放到 `<数据目录>/models/` 或 `autoRecallModelCache`，由本机推理，插件不联网下载。缺运行库或模型时自动退回字面匹配，`mem_status` 写明原因，核心工具照常可用；目录、默认 `q8` 与校验见 `models/README.md`。
 - **不夸「绝对安全」**：数据是本机明文 JSONL，能读目录的人就能读内容，没有静态加密；`ns=private` / `ns=isolated` 只是插件内过滤（不进自动报告、健康抽检与合并建议），不是加密。
 - **不删 / 可恢复**：原文轨永不自动删（超过 `maxRawDays` 的旧日期压缩进 `archive/`，校验成功才移走）；事实被取代不删；`mem_restore` 只补缺、不覆盖、不删除；备份包在数据目录内，清空前先拷出；删掉数据目录即归零。
@@ -69,6 +82,8 @@ memory-tracks/
 
 - [README](../README.md)：5 分钟上手、最小配置、备份恢复、常见问题
 - [ADVANCED.zh.md](ADVANCED.zh.md) / [ADVANCED.md](ADVANCED.md)：进阶与实验（中 / 英）
+- [SECURITY.zh.md](SECURITY.zh.md) / [SECURITY.md](SECURITY.md)：安全与隐私说明（Key 保护、威胁模型、本地 HTTP 防线）
+- [FAQ.zh.md](FAQ.zh.md)：常见问题（安装、费用、关闭联网、备份恢复）
 - [DETAIL.md](DETAIL.md)：English version of this page
-- [RELEASE-CHECKLIST.md](RELEASE-CHECKLIST.md)：发行候选验收清单
-- [CHANGELOG.md](../CHANGELOG.md)：变更记录（1.1.0 发行说明）
+- [RELEASE-CHECKLIST.md](RELEASE-CHECKLIST.md)：发行检查清单
+- [CHANGELOG.md](../CHANGELOG.md)：变更记录（1.1.0 已发布 + 1.2.0 待发布）

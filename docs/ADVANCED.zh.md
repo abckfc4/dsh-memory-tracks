@@ -28,8 +28,25 @@
 - **向后兼容**：新增字段，不覆盖旧字段；旧配置（不写 `disabledModules`、也没有 `workbench-config.json`）行为不变：`full` 仍 35 个工具、`core` 仍 14 个。核心 14 项固定可用，不可通过开关关闭。
 - **持久化位置（用户覆盖层）**：工作台里的切换写入数据目录的 `<dir>/workbench-config.json`（v2：`{ version: 2, edition, overrides: { <tool>: true|false }, disabledModules: [...], updatedAt }`，临时文件 + rename 原子写）。`overrides` 只记用户手动拨过的模块；未覆盖的模块跟随当前 `edition` 预设（`core` 关、`full` 开）；`disabledModules` 是当前生效的关闭清单（只读派生，便于人看）。该文件优先于配置项 `disabledModules`，删掉即回到 `edition` 预设。旧 v1 文件（只有 `disabledModules` 列表）按「列表里的关、其余跟随预设」兼容读取。关闭只停用，不删任何数据。
 - **即时生效**：工具注册的启停即时生效，任何档位都可用（不返回 `EDITION`、不要求先改 `full`）——关闭时调用宿主 `ctx.tools.register` 返回的 disposer 注销并从可用工具表移除，同时 `execute` 兜底拦截（即使外部还持有旧 def 也返回「已在工作台关闭（tool）」）；开启时若未注册则重新 register。
-- **需重载**：`mem_distill` 的后台自动归纳（`autoDistill` / `distillDaily`）与 `mem_shadow_report` 的 `shadow` 旁听只在启动时挂载，改这些配置需重载宿主；`mem_distill` 被关闭时 `maybeDistill()` 也会跳过。工作台在对应模块行内如实提示。
+- **需重载**：写在 YAML 里的 `mem_distill` 后台自动归纳（`autoDistill` / `distillDaily`）与 `mem_shadow_report` 的 `shadow` 旁听只在启动时读取，改这些配置需重载宿主；但 `autoDistill` / `distillDaily` 可在工作台「自动整理 → 模型归纳设置」里改，保存后即时生效。`mem_distill` 被关闭时 `maybeDistill()` 也会跳过。工作台在对应模块行内如实提示。
 - **测试**：`tests/workbench.test.mjs` 覆盖开关 API 持久化、重启保持、旧 def 拦截、重新开启、`core` 下用户开启/关闭自选模块即时生效且重启保持、核心 14 项不可关、旧配置与 v1 配置文件兼容与 `/ui` 页面/接口安全。
+
+## 使用校准（`mem_recall_used` → 事实召回，1.2.0）
+
+`mem_recall_used(ids, ok, note)` 写入的 `usedOk` / `usedMiss` 现在参与**事实轨**召回的排序（`mem_recall`、`mem_glance`），纯函数在 `lib/usefulness.mjs`，零新增依赖：
+
+```text
+ok      = max(0, usedOk) + max(0, 事实行内旧 usedOk)
+miss    = max(0, usedMiss) + max(0, 事实行内旧 usedMiss)
+utility = (ok + 2) / (ok + miss + 4)      // 先验 4 次、中性 0.5
+factor  = 0.9 + 0.2 * utility             // 永远在 [0.9, 1.1]
+adjustedScore = rawScore * factor         // 无反馈恰为 1.0
+```
+
+- 只对已通过原有门槛的候选重排：`mem_recall` 的合法性/隐私/时间窗/取代状态/`rawScore > 0.06` 不变，原话轨排序不动，返回格式不变；`mem_glance` 的 `rel/sem` 准入、`slice(0, k)`、0.7 相对门槛先按原始分算，只重排最终 `kept`，负反馈不减条数、不剔除，行内多一个可选 `factor` 解释字段。`mem_search`、`mem_chain`、注入、反思、合并、归档、生命周期、隔离/私密过滤、关系图数据都不受影响；`mem_recall_used` 写入语义不变。
+- 负数/非数按 0；`hits` 不参与；重复记账不会突破 `[0.9, 1.1]`；每次召回前按文件版本刷新 `facts-usage.json`。
+- 工作台：`/api/wb/facts/detail` 增加只读 `calibration`（`usedOk`/`usedMiss`/`evidenceTotal`/`utility`/`factor`，最多 4 位小数），详情页显示一行「使用校准」，不展示 `usedNote` 原文。
+- 清零：清空 `facts-usage.json` 中相应记录（或整文件置 `{}`）即回到中性 `1.0`、恢复原序；不提供删除事实的接口。
 
 ## 工具（`edition: full` 35 个）
 
@@ -171,6 +188,7 @@ node bench/m4-baseline.mjs --label before --dir "%TEMP%/m4corpus" --runs 5 --mod
     order: 955                      # 注入卡排序
     recentFacts: 4                  # 卡上带几条最近事实（0–10）
     webPort: 18800                  # 只读记忆本 /memory 端口（只监听 127.0.0.1）
+    allowedWorkspaceDirs: []        # 可选：只允许这些工作区（含子目录）的会话读写/注入/自动回忆；空=旧行为（所有会话）
     maxRawDays: 40                  # 超过的日期压进 archive/（原文不删）
     mergeAt: 0.6                    # 同主题自动合并门槛（0.5–0.95）
     dreamIdleHours: 3               # 多久没对话算「闲下来」跑一次本地整理
@@ -195,8 +213,12 @@ node bench/m4-baseline.mjs --label before --dir "%TEMP%/m4corpus" --runs 5 --mod
     py: python                      # 可选年轮生成器用的 Python
     genScript: ''                   # 可选年轮生成脚本
     # ---- 实验（仅 full 生效，core 强制关闭；默认都关）----
-    autoDistill: false              # 自动归纳候选（需配置 API Key；默认关）
-    distillModel: qwen-plus-latest
+    autoDistill: false              # 自动归纳候选（需配置 API Key；默认关；工作台可改，保存即生效）
+    # 模型归纳不预设厂商：留空 = 未选择（手动归纳与后台自动归纳均不可用；本地规则反思不受影响）
+    # distillProvider: dashscope    # 可选：dashscope（阿里云百炼）| openai（OpenAI 兼容服务）
+    # distillModel: <所选服务商提供的模型名>   # 必填，没有默认模型
+    distillBaseUrl: ''              # 高级：Base URL（选定服务商后空=该服务商默认地址；远程仅 HTTPS，loopback 可 HTTP）
+    distillSecretsDir: ''           # 工作台密钥文件目录（空=用户配置目录，不在数据目录）
     distillKeyPath: ''              # 也可用环境变量 DASHSCOPE_API_KEY / DASHSCOPE_API_KEY_FILE
     distillMinNew: 200
     distillMaxPerDay: 2
@@ -224,9 +246,9 @@ node bench/m4-baseline.mjs --label before --dir "%TEMP%/m4corpus" --runs 5 --mod
   - **prefix 重付口径**：`repay_est_tokens` 只估「与上一条请求的公共前缀断开处 k 到首个命中 `first_hit_index` 之前」那一段消息的 token（即命中之后尾部追加/变化的部分不计入重付）。未命中时估到消息末尾；同 session 首条请求不报 `prefix_changed`（记 null，repay=0）。
   - **shadowDir 口径**：观察器读 `<shadowDir>/blocks.jsonl` 与 `<shadowDir>/msg-index.json`（或回退 `messages.jsonl`），写 `<shadowDir>/shadow.jsonl`。若单独把 `shadowDir` 指到别处，须确认该目录就是 `mem_source_link apply` 的 `trace/` 目录，否则 manifest 缺失、观察器直接跳过（`manifest_missing`）。
 - **billion-context 只读导入（原型）**：`mem_source_status` / `mem_source_link` / `mem_trace` 只读 bili 源库（默认 `~/.local/share/billion-context/sessions/index.db`，可用 `biliDbPath` 或参数 `db` 指定）与 raw 轨，产出只写到本插件自己的 `trace/`（`blocks.jsonl`、`links.jsonl`、`messages.jsonl`、`msg-index.json`）；读活库一律先把 `index.db`（连同已存在的 `-wal`/`-shm`）复制到临时目录再打开副本，不在活库目录创建或触碰任何 sidecar；不改 raw 原文。
-- **单 owner 压缩引擎（实验性，默认关）**：只有 `owner: true` 才注册 `ctx.compaction`；默认 `false` 时行为与旧版完全一致，也不存在隐式抢座。启用时宿主里现有的压缩实现（`compaction-basic` 或 billion-context 压缩）必须先关掉，插件发现座位已被占用会拒绝挂载；单 owner 的语义是这段会话的压缩只由 memory-tracks 负责。它可在 `agent/pre-step`（`ownerAuto: true`）或上下文溢出时触发，摘要请求走当前已配置/已回答的模型路由（可用 `ownerSummarizationProvider` / `ownerSummarizationModel` 固定），会产生真实模型调用。窗口以当前模型解析值为准，摘要目标窗口不足时按预算降级为滚动摘要；摘要请求内容超窗时截断重试，仍失败就不提交半截 surface。被压缩的原话只存在于宿主会话日志和本地原文轨，memory-tracks 不改写 raw，也不修改 system prompt 前缀。真实 DSH 0.3.0-rc.4 临时环境已验证压缩、落盘、回复、重启续跑与回滚；另在隔离副本强制验证普通压力二次压缩与超窗滚动摘要，续聊正常。桌面 live profile 保持未启用。排障可设环境变量 `DSH_OWNER_DEBUG=<日志文件绝对路径>`，引擎把决策点追加到该文件；不设时零开销。
+- **单 owner 压缩引擎（实验性，默认关）**：只有 `owner: true` 才注册 `ctx.compaction`；默认 `false` 时行为与旧版完全一致，也不存在隐式抢座。启用时宿主里现有的压缩实现（`compaction-basic` 或 billion-context 压缩）必须先关掉，插件发现座位已被占用会拒绝挂载；单 owner 的语义是这段会话的压缩只由 memory-tracks 负责。它可在 `agent/pre-step`（`ownerAuto: true`）或上下文溢出时触发，摘要请求走当前已配置/已回答的模型路由（可用 `ownerSummarizationProvider` / `ownerSummarizationModel` 固定），会产生真实模型调用。窗口以当前模型解析值为准，摘要目标窗口不足时按预算降级为滚动摘要；摘要请求内容超窗时截断重试，仍失败就不提交半截 surface。被压缩的原话只存在于宿主会话日志和本地原文轨，memory-tracks 不改写 raw，也不修改 system prompt 前缀。真实 DSH 0.3.0-rc.4 临时环境已验证压缩、落盘、回复、重启续跑与回滚；另在隔离副本强制验证普通压力二次压缩与超窗滚动摘要，续聊正常。默认保持未启用。排障可设环境变量 `DSH_OWNER_DEBUG=<日志文件绝对路径>`，引擎把决策点追加到该文件；不设时零开销。
 - **本地语义检索（可选增强）**：`@huggingface/transformers` 是可选 peer dependency，核心不依赖它；权重不再随包分发，`models/` 只保留 `README.md` 空位说明。想用的人自行准备运行库并下载 `Xenova/bge-small-zh-v1.5`，默认要 `q8`（约 24 MB），放到 `<数据目录>/models/Xenova/bge-small-zh-v1.5/` 或 `autoRecallModelCache`；插件不会自动联网下载。缺运行库、模型缺失或加载失败时自动退回字面匹配（不报错、不挡核心工具），`mem_status` 的「语义回忆」会写明是「已开启 / 已关闭 / 尚未触发 / 字面模式（缺运行库/模型加载失败：原因）」。
-- **自动归纳**：只在显式开启并配置 API Key 时调用 DashScope 兼容接口；默认关闭，不开启就不联网。
+- **自动归纳**：只在显式开启并配置 API Key 时调用你选定的模型服务（OpenAI 兼容 `POST {baseUrl}/chat/completions` 协议；DashScope 兼容模式与 OpenAI 兼容服务都走这个协议）；默认关闭，不开启就不联网。**不预设厂商**：全新安装时服务商与模型都为空，必须由你主动选择服务商并填写模型名（没有默认模型）。**发送范围（1.2.0 起）**：只发公开、有效、未被取代、未过期且 `audit` 通过的事实；`ns=private` / `ns=isolated`、被 `supersedes` 指向的旧条、`audit:"no"`、`expired` 一律不发；原话不外发；每次 ≤120 条、单条正文 ≤120 字符、事实清单 ≤16000 字符。模型输出只写成 `experiences/work/auto-*.md` 且带 `status: candidate`（无直写正式经验的通道）；`when` 含控制字符/换行/冒号、`do`/`dont` >200 字符、`evidence` 不是本次发送集合里的真实 id、事实 id 混进 `do`/`dont` 的整条拒绝（`tests/distill-privacy.test.mjs` P1–P6）。
 - **注入卡**：每轮固定的小段说明，只保留变化很慢的内容，避免每轮改字导致前缀缓存重算。
 
 ## 数据目录完整列表
@@ -250,6 +272,55 @@ node bench/m4-baseline.mjs --label before --dir "%TEMP%/m4corpus" --runs 5 --mod
 
 `rid` 是回读原话的钥匙；`ref` 指向支撑一条事实的那句原话；`supersedes` 指向旧版本。**取代不删**，旧条留在文件里但不再生效。
 
+## meow-memory 单向导入与主线切换（1.2.0，离线、可回滚）
+
+- **`lib/meow-import.mjs`（CLI：`plan` / `apply` / `verify` / `rollback`，默认 dry-run）**：把 meow-memory 的 SQLite 库（`<工作区>/.dsh-meow/memory.db`）里 **仍为 active** 的 `fact/lesson/rules/project/topic/soul/user` 单向导入本插件的 `facts.jsonl`。只读快照：先把库（连同已有 `-wal`/`-shm`）复制到临时目录再打开，不在源库目录新建 sidecar，不写 meow 活库；前后比对源库指纹（大小 + mtime + sha256）。不调模型、零新增依赖。
+  - **分层映射**：`fact→L2`、`lesson→L3`、`rules→L4`、`soul→L5`、`user→L5`、`project→L2`、`topic→L2`；`kind` 同名。`archived` / `stale` / 其它状态**不导入、不复活**；空正文跳过。
+  - **保留来源**：`src = "meow:<表>:<来源ID>"`（同时是幂等键，重复运行新增 0 条）；`imp` 保留原重要度；`meow` 元数据对象保留来源表、来源 ID、原状态、原重要度、`project/subcategory/goal/keywords/sourceSession/infoFrom/hitCount/createdAt/updatedAt/lastAccessedAt/lastVerifiedAt/corrected`；`at` 取 `created_at`（毫秒）。不写 `supersedes`/`audit`/`expired`/`ns`，导入即有效。
+  - **冲突处理**：与自有库规范化后逐字相同 → 跳过并记 `exact-own`；本次内部同文 → 只留第一条并记 `exact-internal`；与自有库 bigram dice ≥ 0.92 → 默认标记 `near-own` 仍导入（`--near-dup skip` 可改为跳过）；0.6–0.92 只记 `similar-own` 供人工复核；冲突记录只给 ID / 哈希 / dice，不含正文。
+  - **apply 与回滚**：写前在 `<目标目录>/backup/meow-import-<时间戳>/` 整份备份 `facts.jsonl` 并写 `manifest.json`（改前字节数、追加行数、追加内容 sha256、逐条记录 ID）；`verify` 复验「再跑新增 0」；`rollback <manifest.json>` 校验目标尾部大小与 sha256 后整份还原（之后又被写过则拒绝，`--force` 强制）。目标若以无换行结尾会自动补一个换行，不粘行。
+  - **用法**：`node lib/meow-import.mjs plan --meow <memory.db> --target <dataDir>`；确认后把 `plan` 换成 `apply`；`verify` 同上；`rollback <manifest.json>`。`--json` 输出机器可读报告，`--report <file>` 落盘。
+- **`lib/mainline-switch.mjs`（CLI：`plan` / `apply` / `verify` / `rollback`，默认 dry-run）**：文本级改 profile 的 `cordis.patch.yml`，不重排、不改注释与行尾风格。`recall` 模式：`meow-memory` 顶层补 `enabled: false`（总开关，注入/反思/工具全停，数据文件完整保留，改回 `true` 即恢复），`memory-tracks.autoRecall: false → true`（自有自动回忆成为主入口）；`recall+card` 模式再把 `memory-tracks.inject: false → true`。`apply` 前把原文件备份到 `../.memory-tracks-backups/before-mainline-switch-<时间戳>/` 并写 `manifest.json`（改前/改后 sha256）；`rollback <manifest.json>` 仅在当前文件仍等于改后 sha256 时还原。只改传入的 `--config` 路径，默认 dry-run。
+- **自测**：`tests/meow-import.test.mjs`（92 项）、`tests/mainline-switch.test.mjs`（43 项）。
+
+## 模型归纳设置（工作台，1.2.0）
+
+工作台「自动整理」页内新增「模型归纳设置」卡片（沿用五卡片布局，不另起界面），让不写 YAML/环境变量的用户也能配置模型归纳；**默认关闭自动调用**：只有手动测试/归纳，或你开启自动模式（自动候选/每日归纳）后才会请求模型服务；**保存设置本身不联网**；无 Key 不联网。既有 `distillKeyPath` / `DASHSCOPE_API_KEY` / `OPENAI_API_KEY` 继续兼容。
+
+- **界面**：标题旁提示「默认关闭自动调用；只有手动测试/归纳，或你开启自动模式后，才会请求模型服务（保存设置本身不联网）」；状态区（已配置·来源+尾号 / 未配置；提供商·模型；自动归纳是否开启；core 锁定；配置损坏；keyfile 读取失败；Key 绑定目标不一致 / 旧版 Key 未绑定被忽略）；费用/隐私提示「测试与归纳会把相关记忆片段发给你配置的模型服务」；字段：提供商（下拉首项为禁用占位「请选择模型服务」，可选项 DashScope（阿里云百炼）/ OpenAI 兼容服务——**不预设、不默认选中任何厂商**，必须由你主动选择）、模型（初始为空，placeholder 中性「请先选择服务商，再填写模型名」，**没有默认模型**）、API Key（`type=password`，只写不回显、不预填）、高级项 Base URL；按钮：保存设置、测试连接、替换密钥（清空输入框后填新值）、清除密钥；两个开关：自动归纳候选（`autoDistill`）与每日归纳（`distillDaily`），默认关、说明开启后发消息会后台触发模型调用/可能费用。忙碌时禁用重复提交；成功/失败/清除/换目标清 Key 有中文状态文案（`role=status`、`aria-live=polite`）。本地规则反思始终不调模型，不受影响。
+- **同源 API**：
+  - `GET /api/wb/distill` → `{ configured, keyConfigured, keySource, keySourceText, allowEmptyKey, keyTail, provider, providerLabel, model, baseUrl, baseUrlIsDefault, baseUrlInvalid, autoDistill, distillDaily, autoDistillDefault, distillDailyDefault, edition, autoLocked, storage, storageLabel, storageProtected, canPersistKey, secretsDir, corrupt, keyfileError, keyBindMismatch, keyDropped, keyPlain, keyUnprotected, keyUnreadable, keyError, providers[], defaultModel, migrateError, runtime:{applyHint} }`。**绝不返回明文或可逆密文**；`keyTail` 仅在 Key 长度 ≥12 时给 `••••` + 后 4 位。`storage` 取值：`os-dpapi`（Windows DPAPI CurrentUser）/ `safeStorage`（Electron safeStorage，需实测可用）/ `plain`（仅显式开发诊断 `allowPlain:true`）/ `unsupported`（无可用保护，fail-closed：`canPersistKey:false`，拒绝保存 Key）。
+  - `POST /api/wb/distill/save`（`{provider?, model?, baseUrl?, key?, autoDistill?, distillDaily?}`；同一服务目标下 `key` 留空/省略 = 不改已有 Key；`autoDistill`/`distillDaily` 传 `null` 表示跟随 YAML）→ `{ ok, saved, ...公开状态 }`；非法输入返回 `{ ok:false, code }`（`bad_provider`/`bad_model`/`bad_url`/`bad_toggle`/`bad_key`/`core_locked`/`write_failed`）。**密钥与目标绑定**：工作台保存的 Key 记录保存时的目标 `keyBind = {provider, baseUrl(规范化后完整地址)}`；仅改 model/开关或同目标留空保存保留 Key；改了 provider 或 Base URL（目标不同）且本次没带新 Key → 原子清除旧 Key，响应带 `keyCleared:'target_changed'` 与 `keyClearedText`（界面显示「服务目标变了，旧 Key 已清除，请重新输入新目标的 API Key」）；带新 Key 切换 → 原子替换（旧密文不留在文件里）。
+  - `POST /api/wb/distill/test`（可带未保存的 `{provider, model, baseUrl, key}`；`key` 省略则用当前已解析的 Key）→ `{ ok, connected, status, ms, model, provider, keySource, message }` 或 `{ ok:false, connected:false, code, status, ms, error }`。**目标隔离**：请求的 provider/Base URL 与当前已生效目标不同时绝不复用已生效的 Key（无论来源 workbench/env/keyfile），只有本次显式 `body.key` 可用于新目标，否则远程端点返回 `code:'no_key'` 且不发请求。只发一条 `ping`、`max_tokens: 1`、`temperature: 0` 的最小鉴权请求，超时 15s 上限；不写事实/候选/计数；loopback 无 Key 照常测。
+  - `POST /api/wb/distill/clear` → `{ ok, cleared, ...公开状态 }`（幂等；只清工作台保存的 Key，保留服务/模型设置，不删 keyfile/env）。
+  - 三个 POST 均沿用既有防护：必须带 `x-wb-request: 1`；带 `Origin` 时必须为 `http://127.0.0.1|localhost(:port)`；请求体上限 64KB。
+- **Base URL 规则**（`lib/distill-provider.mjs` `normalizeBaseUrl`）：空 = 该提供商官方地址，**仅在你已显式选定提供商后生效**（DashScope `https://dashscope.aliyuncs.com/compatible-mode/v1`；OpenAI 兼容 `https://api.openai.com/v1`）；未选提供商且地址为空 → 拒绝；只允许 `https:` 与 `http:`，`http:` 仅限 `localhost`/`127.0.0.1`/`[::1]`；拒绝带用户名密码（userinfo）、查询串、片段、空白/控制字符、长度 >500；规范化尾斜杠并去掉结尾的 `/chat/completions`；请求 `{baseUrl}/chat/completions`；`fetch` 用 `redirect: 'manual'`，3xx 一律当失败（`code:'redirect'`），不跟随重定向，避免把 Key 带去别的域；不通过 shell 拼接 Key 或 URL。
+- **适配**：`callDistillModel` 改走 `chatCompletion()`，按提供商拼 OpenAI 兼容 `POST {baseUrl}/chat/completions`（`Authorization: Bearer <key>`，仅在有 Key 时加；`temperature: 0`、`max_tokens: 2000`、`stream: false`），不再有默认厂商或默认模型（`provider` / `model` 为空直接拒绝，不发请求）、候选/人工闸/只读审计纪律（只读 `audit:ok` 事实、≥3 证据且来自 3 个不同日期、反编造 dice<0.18 丢弃、写 `experiences/work/auto-*.md` + `status: candidate`、不写事实轨）。错误响应体最多读 2MB 且不整段回显，只给中文脱敏提示（401 鉴权失败 / 403 无权限 / 404 接口或模型不存在 / 429 频繁或额度 / 400·422 请求被拒 / 5xx 服务暂不可用 / 超时 / DNS / 连接被拒绝 / 证书 / 网络中断 / 非预期响应）；异常文本里的 Key 一律替换为 `***`。
+- **Key 优先级**（读取时实时解析）：**工作台保存 > 显式 `distillKeyPath`（YAML 或 `DASHSCOPE_API_KEY_FILE`）> 环境变量**。工作台保存的 Key 只在 `keyBind` 与当前生效目标（provider + 规范化 Base URL）一致时才使用，否则不用并按新目标回退到 keyfile / 环境变量。环境变量只认当前 provider 自己的变量：`dashscope` 只用 `DASHSCOPE_API_KEY`，`openai` 只用 `OPENAI_API_KEY`——**不跨 provider 借用**（旧厂商的 env Key 不会发给新端点）。**旧格式记录**（有 Key 但没有 `keyBind` 的 `distill.json`）默认不信任：读取时丢弃（`keyDropped:true`，状态显示「旧版 Key 记录未绑定服务目标，已忽略；请重新输入」），不用于任何请求；下一次保存或点「清除密钥」即把旧密文从文件移除——用户需重新输入一次 Key。loopback 端点无 Key 时按无鉴权调用，状态写明「未配置（本机端点按无鉴权调用）」；远程无 Key 视为未配置（不联网）。
+- **密钥存储与威胁模型（1.2.0 系统保护存储）**（`lib/distill-secrets.mjs` + `lib/os-dpapi.mjs`）：默认放用户配置目录 `distill.json`（Windows `%APPDATA%\dsh-memory-tracks`，macOS `~/Library/Application Support/dsh-memory-tracks`，Linux `$XDG_CONFIG_HOME|~/.config/dsh-memory-tracks`；可被 `distillSecretsDir` 或 `DSH_MEMORY_TRACKS_SECRETS_DIR` 覆盖），**不在 `memory-tracks` 数据目录**，因此不进备份 tgz、不进 `mem_export`、不随数据同步。**文件格式 version 2**：`key = { enc: 'os-dpapi'|'safeStorage'|'plain', value }`，加密载荷为 `JSON { v:2, key:<明文>, bind:{provider,baseUrl} }`。后端选择（先实测，失败一律降级到下一候选，最后 fail-closed）：① Electron 宿主注入的 `safeStorage` 必须通过「加密随机 nonce → 解密还原」探测才启用（`storage:'safeStorage'`）；② Windows 检测到即默认启用 **DPAPI CurrentUser**（`storage:'os-dpapi'`，不依赖 Electron）：调用系统自带 `powershell.exe -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand` + `Add-Type -AssemblyName System.Security` + `ProtectedData::Protect/Unprotect(..., CurrentUser)`，数据只经 stdin/stdout（base64），不进命令行参数/环境变量/临时文件/日志；附加熵 = `sha256('dsh-memory-tracks:distill-key:v2:' + provider + '\n' + baseUrl)` 绑定目标，密文被截断/篡改/换 provider/换 Base URL 都会解密失败；解密后再次复核载荷 `v/bind` 与文件 `keyBind` 一致；单次调用约 1.0–1.3 秒（PowerShell 冷启动），超时默认 15 秒（`timeoutMs` 可配），超时/非 0 退出/空输出一律抛错拒绝保存，不降级明文；③ 其它平台（或 ①② 都不可用）→ `storage:'unsupported'`，**fail-closed**：`save` 带 Key 抛 `storage_unsupported`、不创建文件；无 Key 的 provider/model/开关仍可保存；旧版明文 Key 不信任（`keyUnprotected`）；界面显眼红色告警并说明「测试连接」仍可用本次输入 Key（不落盘），或改用环境变量 / `distillKeyPath`；④ 显式开发诊断 `createDistillStore({ allowPlain:true })`（仅测试/本地调试，默认绝不开）→ `storage:'plain'` 且状态/界面如实标注「未加密」。**旧格式迁移**：v1.2 明文 Key（有 `keyBind`）在可加密平台启动时 `migrate()` 或下次保存时原子升级为当前后端 + v2 载荷并删旧明文，失败抛错且旧文件字节不变（不丢 Key、不留两份、无临时残留）；旧版 v1.2 `safeStorage` 裸密文（加密的是裸 Key 字符串）在绑定匹配时仍可读，保存/迁移时重加密为 v2 载荷；旧无绑定记录继续不信任（`keyDropped`）。原子写：临时文件 0600 + `icacls` 目录去继承只授当前用户 + rename（Windows 并发覆盖 EPERM 短暂重试），失败不破坏旧设置；损坏文件留 `.corrupt-<时间戳>` 副本后回退默认值。**威胁模型**——能防：拷走 `distill.json`/备份/别的机器无法解密（DPAPI 绑定本机当前用户凭据）；其它 Windows 用户与离线读取解不开；篡改/截断密文或把密文换到另一个 provider/Base URL 复用被拒；跨用户读取、前端回显、日志/异常/导出/备份泄露、Key 被发往非配置域名、换目标旧 Key 沿用。**不能防**：以**当前 Windows 用户身份**运行的恶意进程（可调用同一 DPAPI 解密、可读进程内存）、被接管的当前账户、键盘记录、管理员/调试器、同步/漫游该目录的工具（拿到的是密文但同用户可解）。**备份注意**：`distill.json` 不在记忆数据备份里；迁移到另一台机器/另一个 Windows 用户后密文解不开，需要重新输入 Key。**故障处理**：界面显示「已保存的密钥无法解密」→ 清除后重新输入，或改用环境变量/keyfile；绝不静默降级明文。
+- **即时生效**：保存后 `distillRuntime()` 每次读 `distill.json`，无需重载；`autoDistill`/`distillDaily` 在工作台改后即时生效，下一次满足条件（每日一次 / 新事实达到 `distillMinNew` 且未超 `distillMaxPerDay`）的用户消息触发 `maybeDistill()`。写在 YAML 里的 `autoDistill`/`distillDaily` 仍只在启动读取（工作台保存的布尔值优先于 YAML）。`core` 档位下两者强制 `false`（工作台文件被手改成 `true` 也不生效，保存接口返回 `core_locked`），但 Key 仍可在 core 下保存。
+- **自测**：`tests/distill-key.test.mjs`（25 项 node:test：URL 校验规范化、存储/优先级/损坏回退、测试连接成功与 401/403/404/429/500 脱敏、重定向不跟随/超时/连接拒绝、3MB 错误体不泄露、归纳调用参数、工作台 API 防护与不回显、数据目录/备份/导出/日志无 Key、core/full 与默认关、保存即生效触发 mock 调用、无 Key 不联网不写状态；**H1–H5 密钥与目标绑定**：DashScope→OpenAI 默认、DashScope→自定义域名、自定义域名→另一域、仅改 model 保留、同目标留空保留、带新 Key 切换成功且旧密文不在文件、解析层目标不匹配不用旧 Key、旧格式无绑定记录默认不信任并在保存/清除后移除、`test` 目标不同不复用旧 Key 不发请求、显式新 Key 可用、env Key 不跨 provider 借用；**I1–I8 存储/解析反例**：假 safeStorage 加解密 roundtrip、encrypt 抛错或返回空缓冲一律拒绝且不降级明文、解密失败不借用旧 provider/env、连续部分保存/只开关/只改 model/同目标不同写法保留、显式空 baseUrl 与 `cfg.distillBaseUrl` 回退、clear 幂等与旧无绑定密文迁移、工作台 API 跨目标 test 不带出任何来源的 Key 且响应/文件无明文密文、本机回环无 Key 可测且不带 Authorization）；`tests/distill-ui.test.mjs`（2 项 node:test + 本机 Edge 无头 CDP + 本地 mock 模型服务：七态截图含「换目标旧 Key 已清除」、文案准确性、password 掩码、标签可读、键盘可操作、iframe 内可用、整页 DOM 不含 Key、无 console/CSP 错误；旧格式无绑定 + 非法 Base URL 的 keyDropped / baseUrlInvalid 徽章、保存失败不误报成功、清除提示）；`tests/distill-dpapi.test.mjs`（10 项 node:test，Windows 上为**真实 DPAPI 集成测试**非 mock，其它平台如实 skip：J1 Protect→Unprotect roundtrip + 错误熵/篡改/截断拒绝 + 错误不泄密 + 记录耗时；J2 v2 封装 `enc=os-dpapi` + 落盘扫描无明文/base64/hex + status/public 不泄密；J3 篡改/截断/换绑定拒绝且不降级、按当前 provider 回退 env；J4 旧明文迁移成功/失败回滚（旧文件字节不变、无临时残留）；J5 unsupported 分支仅注入模拟：拒绝保存 Key 不落明文、无 Key 设置可存、旧明文不信任；J6 allowPlain 仅显式诊断；J7 worker_threads 并发保存原子性；J8 旧版 v1.2 safeStorage 裸密文 → v2 载荷重加密；J9 工作台 API storage/label 透出 + unsupported 下 test 可用本次输入 Key 不落盘；J10 目录 ACL 真正收紧：status.aclOk=true、icacls 只剩当前用户无继承 ACE）。全部离线、只用假 Key 与本地 mock。
+
+## 产品就绪：工作台真实闭环与安全加固（1.2.0）
+
+- **受信内部调用（修 P0）**：`reg()` 包装原先对工作台内部 `localTools.get(name).execute(args)` 也做 `allowedWorkspaceDirs` 会话白名单校验；配了白名单后「备份/恢复/导入/导出/索引重建」六个写入口必拒。现在工作台内部调用统一经 `wbExec(tool, args)` 带 `{ __wbTrusted: true }` 标记；**对外工具调用（模型/单参调用、无会话）仍强制白名单**，标记在第二参、模型无法伪造。`index/rebuild` 的写入口同样走 `wbExec`。**内部别名转发**（`mem_distill` 的 `review/undo`、`mem_reflect` 的 `merge/recap`、反思内部调 `mem_health`/`mem_conflict`、工作台升格/撤销）同样带第二参受信标记——它们已先通过外层工具的白名单校验，不重复校验，否则白名单开启时会被误拒（反思报告 health 变 `undefined`）。
+- **搜索 `q` 同时匹配 id**：`GET /api/wb/facts?q=` 匹配正文或 `id`；`GET /api/wb/raw?q=` 匹配正文或 `rid`/`uid`（页面「在事实页查看」「在原话时间线定位」填的是 id/ref）。仍是包含匹配。
+- **一次性预演令牌**：`POST /api/wb/restore/plan` 与 `POST /api/wb/import/plan` 成功时返回 `{ token, expiresInSec: 600, plan }`；`token` 形如 `pt-…`，内存态、10 分钟有效、**用后即废**、绑定 `kind`（restore/import）+ `path` + `sid`（导入）。`POST /api/wb/restore` 与 `POST /api/wb/import` 必须带 `token` 且与本次 `path`（及 `sid`）一致，否则返回 `{ ok:false, code }`：`plan_missing`（未预演/已用过/不存在）、`plan_expired`（过期）、`plan_mismatch`（kind/path/sid 不符，不消费原令牌）。进程重启后令牌失效属预期，重新预演即可。前端在路径/会话输入变化时立即作废本地令牌并禁用确认按钮。
+- **自动整理写路由（新增）**：
+  - `GET /api/wb/organize/candidates` → `{ items:[{slug, zone, when, body, evidence, mtimeMs}], count }`（`experiences/work|him` 中 `status: candidate` 的候选，按修改时间倒序）。
+  - `POST /api/wb/organize/reflect`（`{ mode: 'auto'|'recent'|'backfill' }`）→ 真实运行本地规则反思：成功 `{ ok:true, status:'done', runId, mode, count, user, assistant, conflicts, suggestions, file, message }`；无新原话 `{ ok:true, status:'nothing', message }`；并发 `{ ok:false, code:'busy' }`；日上限 `{ ok:false, code:'limit' }`；异常 `{ ok:false, code:'reflect_failed' }`。
+  - `POST /api/wb/organize/distill`（`{ theme?, max?: 1..3 }`）→ 模块关 `module_off`、无 Key `no_key`、URL 非法 `bad_url`（三者**均不发请求**）；否则调 `distillOnce({ theme, max, approve:false })` 写候选并记日志 `by:'mem_distill'`；无产出 `distill_empty`；失败 `distill_failed`（错误脱敏、不泄露 Key/响应体）。
+  - `POST /api/wb/organize/promote`（`{ slug }`）→ `mem_distill_review({ slug })` 去掉 `status: candidate`；写日志 `by:'wb-promote'`；缺 slug `bad_slug`。
+  - `POST /api/wb/organize/undo`（`{ slug }`，**必须带 slug**，不允许一键清空当天全部）→ `mem_distill_undo({ slug })` 只删 `source: auto-distill` 的该候选文件；`removed===0` → `not_found`；写日志 `by:'wb-undo'`。
+  - 以上 4 个 POST 与既有变更请求同防护：`x-wb-request: 1`、`Origin` 必须本机、请求体上限 64KB。
+- **`GET /api/wb/organize` 新字段**：`availability: { localReflect, manualDistill, autoDistill, distillDaily, autoReflect }`，每项 `{ enabled, text, reason? }`；`mode.distillText` 拆为「模型模式 · 自动候选 已/未开启 · 每日归纳 已/未开启」；`mode` 增 `autoDistillDefault / distillDailyDefault / baseUrlInvalid`。`available` 保留（= `localReflect.enabled`）。
+- **`GET /api/wb/facts` 新字段**：`q`、`matched`（命中总数）、`limit`；支持 `q`（关键字或 id）、`layer`、`since`、`before`、`limit ≤ 500`，服务端全库检索后再截断并给 `truncated`。`GET /api/wb/raw` 既有 `q / role / limit ≤ 200` 同样服务端全库检索。
+- **`POST /api/wb/index/rebuild` 新字段**：`{ ok:true, rebuilt, rebuiltMemory, persisted, warning, index }`。`rebuilt` = 缓存真的写进 `index/` 目录（兼容旧调用）；`rebuiltMemory` = 内存索引可用；`persisted` 同 `rebuilt`；空数据目录（`files===0`，还没有原话可落盘）视为已持久化、不告警；写不进去时 `warning` 说明原因，前端显示告警（不再报假成功）；不改 `raw/` 与 `facts.jsonl`。
+- **导出**：`mem_export` 每次写唯一文件 `export/heart-<YYYY-MM-DD>-<HHmmss>-<rand4>.md`（不再同日追加同一文件），`atomicWrite` 落盘，返回 `bytes = statSync(file).size`。
+- **备份**：`mem_backup` 文件名 `memtracks-<ISO 毫秒>-<label>.tgz`，若撞名再追加 `-<rand4>`（不覆盖已有备份）。`lib/archive.mjs` 的 `readTgzBuffer` 在解压前读 gzip 尾部 ISIZE 预判压缩炸弹：声明解压体积 > 2GiB 拒绝；压缩比 > 300 且声明体积 > 16MiB 拒绝（错误信息含「过大」或「解压比异常」）；原有 gzip 魔数、`maxOutputLength`、条目数上限 50000、链接/设备条目整包拒绝、路径穿越校验、tar 截断检测保留。
+- **前端文案与交互**：总览星轨按钮由「完整关系图 ↗」改为「打开记忆年轮 ↗」；年轮图例写明「覆盖全部可见记录；阅读卡里一条原话最多列 8 条关联事实，其余在「事实」页可查」；事实详情出处区提供「在原话时间线定位 ↗」（跳原话页并填 `ref` 搜索），出处不可见时明确说明；原话/事实搜索 300ms 防抖、服务端下推。
+- **自测**：`tests/product-readiness.test.mjs`（8 项 node:test：白名单非空六写入口 + 对外拒绝、plan token 缺失/不匹配/复用/只补缺、导出唯一文件名与字节数、索引被占位 `rebuilt:false + warning` 且内存检索可用、organize 分项可用性 + 反思落盘 + mock 归纳出候选 + 升格/撤销 + 失败脱敏 + 无 Key 不联网、搜索下推、备份同毫秒不撞名 + 压缩炸弹拒绝 + 功能开关端到端持久化、organize 写接口 CSRF 403）；`tests/product-readiness-ui.test.mjs`（1 项 node:test + 本机 Edge 无头 CDP：自动整理操作卡/分项可用性/未配 Key 禁用/本地反思成功/mock 归纳出候选/升格、备份→预演令牌→确认禁用、导出成功、服务端搜索、事实→原话跳转、年轮范围说明、索引未持久化告警，共 11 张截图；截图写到环境变量 `WB_SCREENS_DIR`，未设时写到系统临时目录 `dsh-memory-tracks-screens/…`）。全部离线、临时目录、假 Key、本地 mock。
+
 ## 自测与回归
 
 ```bash
@@ -265,8 +336,24 @@ node tests/upgrade.test.mjs
 node tests/safety.test.mjs
 node tests/index.test.mjs
 node tests/scale.test.mjs
+node tests/usefulness.test.mjs
+node tests/workbench-ui.test.mjs
+node tests/meow-import.test.mjs
+node tests/mainline-switch.test.mjs
+node tests/distill-key.test.mjs
+node tests/distill-dpapi.test.mjs
+node tests/distill-ui.test.mjs
+node tests/product-readiness.test.mjs
+node tests/product-readiness-ui.test.mjs
+node tests/a11y-ui.test.mjs
+node tests/distill-privacy.test.mjs
+node --test tests/http-defense.test.mjs
+node --test tests/distill-neutral.test.mjs
+node --test tests/visual.test.mjs
 ```
 
-用假 ctx 起一遍真实调用序列，覆盖注册、注入、落盘、欠账、原文取回、事实取代、导入导出、归档、情绪、里程碑、晚安曲、冰箱贴、纪念日、备份恢复等断言；`edition.test.mjs` 专项覆盖 `edition` 档位（默认 full 35 个 / core 14 个逐名匹配 / 隐藏工具不可调用 / 非法值抛错 / core 核心路径可用 / 注入不泄露隐藏工具名 / core 下 owner·shadow·自动归纳安全关闭）；`reflect.test.mjs` 专项覆盖尾部/历史回填游标、每日上限、私密跳过、留档、显式 commit 和空闲 timer；`doctor.test.mjs` 覆盖开箱自检与 `mem_status` 诊断（最小配置 core / 语义四态 / 加载失败回退字面 / 数据目录不可写 / 端口占用 / 最小 core 路径 note→recall→read）；`recall.test.mjs` 覆盖 `mem_recall` 跳过被取代 / `audit: "no"` / `expired` 事实；`upgrade.test.mjs` 覆盖 v1.0.2 升级/降级兼容（旧版真实源码生成的 fixture、full/core 读取、字节哈希不变、旧版回读新版数据、无迁移）；`safety.test.mjs` 覆盖备份→清空→恢复闭环（中文/空格路径、dryRun、只补缺不覆盖、0 字节占位补齐）、恶意/坏包（路径穿越、符号链接、坏 tgz → EUNSAFEPATH/EBADARCHIVE）、PATH 前置失败 tar 不影响备份恢复、坏数据/半截行保留、不可写目录（同名文件占位、单文件只读）、单进程 40 并发 + 3 进程跨进程并发、隔离 profile 的卸载/重装；`shadow.test.mjs` 与 `bili-import.test.mjs` 覆盖 shadow-run 观察器（含 msg-index.json 优先、老 trace 回退）与 billion-context 只读导入（含 WAL 库/干净库快照不触碰活库 sidecar、同 wireIndex 混排噪音过滤、traceRef 语义、损坏 payload 与旧 schema 容错）；`index.test.mjs`（41 项）覆盖原文索引的构建/命中/重建幂等、删 `index/` 重建、缓存坏/半截/版本不匹配/字段缺失自动重建、索引目录不可写回退、只读不改 raw/facts 字节、`mem_status.index` 诊断；`scale.test.mjs`（34 项）覆盖 `bench/gen-corpus.mjs` 路径守卫与确定性、万级语料（10,500 原话 / 3,200 事实）下的 status/recall/read/glance/search、导出不截断、新实例缓存命中且结果一致（可用 `M4_SCALE_RECORDS` / `M4_SCALE_FACTS` 调小规模）。
+`tests/visual.test.mjs`（2 项 node:test：**工作台视觉「纸上天文台」**——静态：五张 nav-card 仍在且各带原创内联 SVG、团团小星云、HTML 资源全本地（仅 `/ui/` 与 `data:`）、零内联事件、CSS 无 `@import`/`url()`、JS 无 `innerHTML` 且无意外外链、暖纸/墨绿/铜金/夜观台 token 与离线 serif 回退栈、`prefers-reduced-motion` 关闭团团眨眼/轨道自转/卡片上浮、星屑与数字滚动在 reduced-motion 下短路、自动整理页内 4 tab、候选稿笺 `.cand-row.cand-paper`、整理台 `.org-flow`、年轮 `.ring-compass`、无假数据/付费诱导文案；真实渲染：今日星报 masthead/摘星简报/3 张主藏品卡 + 5 项收藏册/7 枚潮汐邮戳（今天金环）/回声便签纸胶带回形针/`details.more-status` 默认折叠/与 `/api/wb/overview` 的 `rawCount`/`live`/`today.raw`/`today.facts`/`today.streak`/`week` 逐项一致、点圆点换全文、旧日回声「再翻一页」只出公开旧原话、页面无外部资源请求、自动整理 4 tab 为互斥视图（运行状态只有概览卡与 `#orgGoCandidates/#orgGoSettings/#orgGoLogs` 三个快捷入口，逐个点击直达对应 tab；设置 tab 才有 `#distillCard`、候选 tab 才有 `#organizeCard`）、整理台三灯、候选每卡仅一个 `.primary`（「收入记忆册」）、「让它飘走」为 `.text-danger` 且注明撤销候选、无层候选 `.cand-star`/`.cand-neutral`、正文 ≥15px、候选可「展开全文」、点「收入记忆册」真实升格（文件移除 `status: candidate`、reduced-motion 下不生成星屑、toast 反馈）、年轮 canvas/aria-label/罗盘/图例计数/自转复位、reduced-motion 媒体查询生效、空库旧日回声团团空态与真实 0 值、全新空馆（0 条）团团提灯迎宾 + 只 3 个主数字 + 七枚灰淡空戳（V9b）、`/api/wb/echo` 40 个 seed 只出 5 条公开旧原话且不含私密/隔离、同 seed 可复现、空库返回 null）。`tests/distill-neutral.test.mjs`（10 项 node:test：**模型归纳不默认绑定任何厂商**——fresh 安装 provider/model 为空且 configured=false、未选 provider / 空 model / 只提交 auto 标志不能 save/test/auto、显式选择 DashScope / OpenAI 兼容后正常且 Key 绑定目标、旧显式配置兼容、旧记录缺 provider/model 保持中性、环境变量 Key 不反向决定厂商、本地规则反思仍默认可用）；`tests/http-defense.test.mjs`（10 项 node:test：本地 HTTP 防线——只监听 `127.0.0.1`（`::1` 不可达）、`Host` 白名单防 DNS rebinding、`Origin` 端口必须与 `Host` 一致、POST 只接受 `application/json`（否则 415）、请求体 64KB 上限回 413、`PUT` 405 / 未知接口 404 / `OPTIONS` 不回 CORS 允许头、`/ui` 与 `/api/wb/*` 安全响应头、旧 `/memory` 补 `nosniff`+`no-referrer`+CSP、旧 `POST /memory/edit` 与 `GET /gen` 跨站 403 且不写文件/不执行脚本、畸形百分号编码不崩进程、旧表单请求体 64KB 上限）。
+
+`tests/distill-privacy.test.mjs`（5 项 node:test：模型归纳发送范围——私密/隔离/被取代/audit=no/过期事实与原话不外发，条数 ≤120、单条 ≤120 字符、清单 ≤16000 字符；模型输出只进 `status: candidate` 候选、不写事实/不改正式经验；`when` 换行注入/超长 `do`/伪造或不足 `evidence`/事实 id 混入 `do` 均被拒；401 回显 Key 不进回包与日志）。`tests/a11y-ui.test.mjs`（2 项 node:test：静态规则按 CSS 变量算 `--text-3` / `--warn` 在 8 种底色上的对比度均 ≥4.5:1、年轮深色区小字透明度、`.content:focus-visible` / `nav-card` / `item-head` 焦点环、窄屏 badge 换行、子标签 `aria-controls`、全部 `error-box` 带 `role="alert"`；真实渲染 1280/360 宽 13 个页面视图（含自动整理 `candidates` / `settings` 两个子页）横向溢出 0、1280 宽逐视图对比度不达标 0、Tab 到 `#content` 有可见焦点环且焦点环不被父级 overflow 裁切、子标签与按钮名称完整、无 console/CSP 错误）。用假 ctx 起一遍真实调用序列，覆盖注册、注入、落盘、欠账、原文取回、事实取代、导入导出、归档、情绪、里程碑、晚安曲、冰箱贴、纪念日、备份恢复等断言；`edition.test.mjs` 专项覆盖 `edition` 档位（默认 full 35 个 / core 14 个逐名匹配 / 隐藏工具不可调用 / 非法值抛错 / core 核心路径可用 / 注入不泄露隐藏工具名 / core 下 owner·shadow·自动归纳安全关闭）；`reflect.test.mjs` 专项覆盖尾部/历史回填游标、每日上限、私密跳过、留档、显式 commit 和空闲 timer；`doctor.test.mjs` 覆盖开箱自检与 `mem_status` 诊断（最小配置 core / 语义四态 / 加载失败回退字面 / 数据目录不可写 / 端口占用 / 最小 core 路径 note→recall→read）；`recall.test.mjs` 覆盖 `mem_recall` 跳过被取代 / `audit: "no"` / `expired` 事实；`upgrade.test.mjs` 覆盖 v1.0.2 升级/降级兼容（旧版真实源码生成的 fixture、full/core 读取、字节哈希不变、旧版回读新版数据、无迁移）；`safety.test.mjs` 覆盖备份→清空→恢复闭环（中文/空格路径、dryRun、只补缺不覆盖、0 字节占位补齐）、恶意/坏包（路径穿越、符号链接、坏 tgz → EUNSAFEPATH/EBADARCHIVE）、PATH 前置失败 tar 不影响备份恢复、坏数据/半截行保留、不可写目录（同名文件占位、单文件只读）、单进程 40 并发 + 3 进程跨进程并发、隔离 profile 的卸载/重装；`shadow.test.mjs` 与 `bili-import.test.mjs` 覆盖 shadow-run 观察器（含 msg-index.json 优先、老 trace 回退）与 billion-context 只读导入（含 WAL 库/干净库快照不触碰活库 sidecar、同 wireIndex 混排噪音过滤、traceRef 语义、损坏 payload 与旧 schema 容错）；`index.test.mjs`（41 项）覆盖原文索引的构建/命中/重建幂等、删 `index/` 重建、缓存坏/半截/版本不匹配/字段缺失自动重建、索引目录不可写回退、只读不改 raw/facts 字节、`mem_status.index` 诊断；`scale.test.mjs`（34 项）覆盖 `bench/gen-corpus.mjs` 路径守卫与确定性、万级语料（10,500 原话 / 3,200 事实）下的 status/recall/read/glance/search、导出不截断、新实例缓存命中且结果一致（可用 `M4_SCALE_RECORDS` / `M4_SCALE_FACTS` 调小规模）。
 
 `tests/owner.test.mjs` 需要宿主模块（`DSH_HOST_NODE_MODULES` 或默认路径），其余测试只用临时目录与假 ctx，不联网、不下载模型、不碰真实 `~/.dsh/memory-tracks`。

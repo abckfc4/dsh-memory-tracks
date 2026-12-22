@@ -25,9 +25,11 @@
       ],
     },
     organize: {
-      title: '自动整理', sub: '只读查看运行状态与整理日志，无需人工处理队列',
+      title: '自动整理', sub: '整理台：运行状态 · 待审候选 · 模型归纳设置（API Key / 服务 / 自动开关）· 整理日志',
       tabs: [
         { id: 'status', label: '运行状态' },
+        { id: 'candidates', label: '待审候选', dyn: 'candCount' },
+        { id: 'settings', label: '模型归纳设置' },
         { id: 'logs', label: '整理日志' },
       ],
     },
@@ -47,7 +49,9 @@
     sub: {},
     seq: 0,
     meta: null,
+    candCount: null, // 待审候选数量（由 organize 接口真实返回后更新，显示在页内标签上）
   };
+  let stopActiveRings = null; // 记忆年轮 canvas 的动画/监听清理钩子
   for (const k of Object.keys(PAGES)) state.sub[k] = PAGES[k].tabs[0].id;
 
   const $ = (id) => document.getElementById(id);
@@ -65,7 +69,14 @@
         else if (k === 'text') node.textContent = String(v);
         else if (k === 'on') for (const [ev, fn] of Object.entries(v)) node.addEventListener(ev, fn);
         else if (k === 'dataset') for (const [dk, dv] of Object.entries(v)) node.dataset[dk] = String(dv);
-        else if (k === 'style' && typeof v === 'object') Object.assign(node.style, v);
+        else if (k === 'style' && typeof v === 'object') {
+          // CSS 自定义属性（--x）必须走 setProperty，直接赋到 style 对象上不生效。
+          for (const [sk, sv] of Object.entries(v)) {
+            if (sv === undefined || sv === null) continue;
+            if (sk.startsWith('--')) node.style.setProperty(sk, String(sv));
+            else node.style[sk] = sv;
+          }
+        }
         else if (k === 'disabled' || k === 'checked' || k === 'selected' || k === 'hidden' || k === 'open') node[k] = !!v;
         else if (k === 'value') node.value = v;
         else node.setAttribute(k, String(v));
@@ -94,6 +105,15 @@
     const p = (n) => String(n).padStart(2, '0');
     return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`;
   }
+  // 使用校准的一行文案：只显示计数与排序系数，不展示 usedNote 原文。
+  function calibrationText(c) {
+    const ok = Math.max(0, Number(c && c.usedOk) || 0);
+    const miss = Math.max(0, Number(c && c.usedMiss) || 0);
+    const f = Number(c && c.factor);
+    const factor = Number.isFinite(f) ? f.toFixed(3) : '1.000';
+    if (!ok && !miss) return `尚无使用反馈 · 排序系数 ×${factor}`;
+    return `帮上忙 ${ok} · 没帮上 ${miss} · 排序系数 ×${factor}`;
+  }
   function fmtBytes(n) {
     n = Number(n) || 0;
     if (n < 1024) return `${n} B`;
@@ -108,10 +128,106 @@
     t.hidden = false;
     clearTimeout(toast._t);
     toast._t = setTimeout(() => { t.hidden = true; }, 3200);
+    if (!bad) {
+      try {
+        const r = t.getBoundingClientRect();
+        stardust(r.left + r.width / 2, r.top + 6);
+        if (STAMP_RE.test(String(msg))) stampDrop(r.right - 16, r.top - 4);
+      } catch { /* ignore */ }
+    }
   }
+  // 只有「真正落定」的成功动作才盖一枚小邮票：升格入册、备份/恢复、导入导出、索引重建、撤销候选。
+  const STAMP_RE = /已升格|备份完成|恢复完成|导出完成|导入完成|索引重建完成|已撤销|反思完成/;
   function loadingBox(text) { return el('div', { class: 'loading' }, text || '加载中…'); }
-  function emptyBox(title, desc) { return el('div', { class: 'empty' }, el('strong', null, title), desc || ''); }
+  function emptyBox(title, desc) { return el('div', { class: 'empty' }, tuantuan(46, 'empty-art'), el('strong', null, title), desc || ''); }
   function errorBox(msg) { return el('div', { class: 'error-box', role: 'alert' }, `出错了：${msg}`); }
+
+  // ── 纸上天文台：原创 SVG 图标（24 网格 / 1.8 圆头描边）、团团小星云、星屑 ──
+  // 全部本地生成，无外链、无图片文件；沿用 svgEl（createElementNS），不写 innerHTML。
+  const ICON_DEFS = {
+    compass: [['circle', { cx: 12, cy: 12, r: 8.5 }], ['path', { d: 'M12 5.2l1.5 4.6 4.7 1.4-4.7 1.4L12 18.8l-1.5-4.6L5.8 12.8l4.7-1.4z' }], ['circle', { cx: 12, cy: 12, r: 1.4, fill: 'currentColor', stroke: 'none' }]],
+    bottle: [['path', { d: 'M10 3h4M10.5 3v4.2L7.4 13a3 3 0 0 0-.4 1.5V18a3 3 0 0 0 3 3h4a3 3 0 0 0 3-3v-3.5a3 3 0 0 0-.4-1.5L13.5 7.2V3' }], ['path', { d: 'M8 15.5h8' }], ['circle', { cx: 11, cy: 18, r: 1, fill: 'currentColor', stroke: 'none' }], ['circle', { cx: 13.6, cy: 17.2, r: 0.8, fill: 'currentColor', stroke: 'none' }]],
+    beads: [['path', { d: 'M4 18c3-8 5-11 8-11s5 3 8 11' }], ['circle', { cx: 6.6, cy: 12.4, r: 2.2 }], ['circle', { cx: 12, cy: 7.6, r: 2.2 }], ['circle', { cx: 17.4, cy: 12.4, r: 2.2 }]],
+    quill: [['path', { d: 'M20 4c-7 0-12 4-13.6 10.2L5 20l5.8-1.4C17 17 20 11 20 4z' }], ['path', { d: 'M5 20L14 11' }], ['path', { d: 'M11.5 13.5h5' }]],
+    envelope: [['rect', { x: 3.5, y: 6, width: 17, height: 13, rx: 2.5 }], ['path', { d: 'M4.5 7.5L12 13l7.5-5.5' }], ['circle', { cx: 12, cy: 15.4, r: 1.9, fill: 'currentColor', stroke: 'none' }]],
+    stamp: [['circle', { cx: 12, cy: 12, r: 8.5, 'stroke-dasharray': '2.4 2.4' }], ['circle', { cx: 12, cy: 12, r: 4.6 }], ['path', { d: 'M12 9.4v5.2M9.4 12h5.2' }]],
+    book: [['path', { d: 'M5 5.5A2.5 2.5 0 0 1 7.5 3H19v16.5H7.5A2.5 2.5 0 0 0 5 22z' }], ['path', { d: 'M5 19.5V5.5' }], ['path', { d: 'M15.2 3v6l1.9-1.5L19 9V3' }], ['path', { d: 'M8.5 12h4.2M8.5 15.4h3' }]],
+    chest: [['rect', { x: 3.5, y: 7, width: 17, height: 12.5, rx: 3 }], ['path', { d: 'M3.5 11.5h17' }], ['path', { d: 'M8 7V5.2A2.2 2.2 0 0 1 10.2 3h3.6A2.2 2.2 0 0 1 16 5.2V7' }], ['rect', { x: 10.2, y: 10, width: 3.6, height: 3.4, rx: 1, fill: 'currentColor', stroke: 'none' }]],
+    sparkle: [['path', { d: 'M12 3.5l1.9 5.6 5.6 1.9-5.6 1.9L12 18.5l-1.9-5.6L4.5 11l5.6-1.9z' }], ['path', { d: 'M18.5 16.5l.6 1.7 1.7.6-1.7.6-.6 1.7-.6-1.7-1.7-.6 1.7-.6z' }]],
+    flame: [['path', { d: 'M12 3.2c.6 3 3.6 4.6 4.7 7.6 1.2 3.2-.6 7.4-4.7 7.4s-5.9-4.2-4.7-7.4c.6-1.6 1.8-2.6 2.6-3.4.2 1.4.9 2.2 1.6 2.6.3-2.2-.2-4.4.5-6.8z' }], ['path', { d: 'M12 20.8v.6' }]],
+    moon: [['path', { d: 'M19.5 14.5A7.6 7.6 0 0 1 9.5 4.5a7.6 7.6 0 1 0 10 10z' }], ['path', { d: 'M17 5.5l.5 1.5 1.5.5-1.5.5-.5 1.5-.5-1.5L15 7.5l1.5-.5z' }]],
+    cloud: [['path', { d: 'M7 18.5h10a4 4 0 0 0 .6-7.95A5.5 5.5 0 0 0 7 9.6 4.5 4.5 0 0 0 7 18.5z' }], ['path', { d: 'M12 7.4V4.6' }]],
+    save: [['path', { d: 'M5 4.5h11l3 3V19.5a1 1 0 0 1-1 1H6a1 1 0 0 1-1-1z' }], ['path', { d: 'M8 4.5v5h7v-5' }], ['rect', { x: 8.5, y: 13.5, width: 7, height: 5.2, rx: 1 }]],
+    arrowR: [['path', { d: 'M5 12h13' }], ['path', { d: 'M13 6.5l5.5 5.5-5.5 5.5' }]],
+    check: [['path', { d: 'M5 12.5l4.5 4.5L19 7.5' }]],
+    x: [['path', { d: 'M6.5 6.5l11 11M17.5 6.5l-11 11' }]],
+    clock: [['circle', { cx: 12, cy: 12, r: 8.5 }], ['path', { d: 'M12 7.4V12l3.2 2' }]],
+    doc: [['path', { d: 'M6.5 3.5h7l4 4V20.5h-11z' }], ['path', { d: 'M13.5 3.5v4h4' }], ['path', { d: 'M9 12.5h6M9 16h4' }]],
+    shield: [['path', { d: 'M12 3.2l7 2.6v5.4c0 4.2-2.8 7.6-7 9.6-4.2-2-7-5.4-7-9.6V5.8z' }], ['path', { d: 'M8.6 12.2l2.4 2.4 4.4-4.6' }]],
+    lantern: [['path', { d: 'M9 3.5h6' }], ['path', { d: 'M12 3.5v2' }], ['path', { d: 'M7.5 9.5a4.5 4.5 0 0 1 9 0' }], ['path', { d: 'M8 9.5h8v8a2 2 0 0 1-2 2h-4a2 2 0 0 1-2-2z' }], ['path', { d: 'M12 12.4c.9.9 1.3 1.7 1.3 2.4a1.3 1.3 0 0 1-2.6 0c0-.7.4-1.5 1.3-2.4z', fill: 'currentColor', stroke: 'none' }], ['path', { d: 'M10 21.5h4' }]],
+    telescope: [['path', { d: 'M3.5 14.5l11-8 3 4.2-11 8z' }], ['path', { d: 'M14.5 6.5l3.2-2.2 2 2.8-2.6 2.2' }], ['path', { d: 'M9.5 13.5l-1 6.5' }], ['path', { d: 'M9.5 13.5l4.2 5.5' }], ['circle', { cx: 17.6, cy: 5.2, r: 0.9, fill: 'currentColor', stroke: 'none' }]],
+  };
+  function icon(name, size, cls) {
+    const defs = ICON_DEFS[name] || ICON_DEFS.sparkle;
+    const s = svgEl('svg', { viewBox: '0 0 24 24', width: size || 18, height: size || 18, class: cls || 'ico', 'aria-hidden': 'true', fill: 'none', stroke: 'currentColor', 'stroke-width': 1.8, 'stroke-linecap': 'round', 'stroke-linejoin': 'round' });
+    for (const [tag, attrs] of defs) s.appendChild(svgEl(tag, attrs));
+    return s;
+  }
+  // 团团：一小团深靛星云，外绕一道不闭合金轨道，两点眼偶尔眨眼；只做品牌章/空状态/提示的小主角。
+  function tuantuan(size, cls) {
+    const s = svgEl('svg', { viewBox: '0 0 64 64', width: size || 40, height: size || 40, class: cls || 'mascot', 'aria-hidden': 'true' });
+    s.appendChild(svgEl('ellipse', { class: 'mascot-orbit', cx: 32, cy: 32, rx: 28, ry: 10, fill: 'none', stroke: '#C3923D', 'stroke-width': 2, 'stroke-linecap': 'round', 'stroke-dasharray': '108 40' }));
+    s.appendChild(svgEl('circle', { cx: 32, cy: 32, r: 15, fill: '#1E3A4F' }));
+    s.appendChild(svgEl('circle', { cx: 27, cy: 27, r: 5, fill: '#2E5A6B', opacity: '.55' }));
+    s.appendChild(svgEl('circle', { cx: 32, cy: 32, r: 15, fill: 'none', stroke: '#8DB8AA', 'stroke-width': 1.4, opacity: '.7' }));
+    s.appendChild(svgEl('circle', { class: 'mascot-eye', cx: 26.5, cy: 32, r: 2.1, fill: '#FFF6DE' }));
+    s.appendChild(svgEl('circle', { class: 'mascot-eye', cx: 37.5, cy: 32, r: 2.1, fill: '#FFF6DE' }));
+    s.appendChild(svgEl('circle', { cx: 45.5, cy: 25, r: 1.6, fill: '#FFD479' }));
+    return s;
+  }
+  const reducedMotion = () => !!(window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches);
+  // 星屑：成功保存后 2–4 枚小星点散开即收（约 500ms）；reduced-motion 下不出现。
+  function stardust(x, y) {
+    try {
+      if (reducedMotion()) return;
+      const layer = el('div', { class: 'sparkle-layer', 'aria-hidden': 'true' });
+      document.body.appendChild(layer);
+      for (let i = 0; i < 4; i++) {
+        const a = -Math.PI / 2 + (i - 1.5) * 0.6;
+        const d = 20 + Math.random() * 24;
+        const sp = el('span', { class: 'sparkle', style: { left: `${x}px`, top: `${y}px`, animationDelay: `${i * 28}ms`, backgroundColor: i % 2 ? '#E6B85C' : '#C3923D' } });
+        sp.style.setProperty('--dx', `${(Math.cos(a) * d).toFixed(1)}px`);
+        sp.style.setProperty('--dy', `${(Math.sin(a) * d).toFixed(1)}px`);
+        layer.appendChild(sp);
+      }
+      setTimeout(() => { try { layer.remove(); } catch { /* ignore */ } }, 700);
+    } catch { /* ignore */ }
+  }
+  // 小邮票落章：成功落定后，在提示旁盖一枚小邮票（约 460ms，transform/opacity）；reduced-motion 下不生成动画。
+  function stampDrop(x, y) {
+    try {
+      if (reducedMotion()) return;
+      const layer = el('div', { class: 'sparkle-layer', 'aria-hidden': 'true' });
+      const st = el('span', { class: 'stamp-drop', style: { left: `${x}px`, top: `${y}px` } }, icon('stamp', 20));
+      layer.appendChild(st);
+      document.body.appendChild(layer);
+      setTimeout(() => { try { layer.remove(); } catch { /* ignore */ } }, 900);
+    } catch { /* ignore */ }
+  }
+  // 轻量数字滚动：只在首次渲染时从 0 滚到真实值；reduced-motion 下直接显示。
+  function countUp(node, target) {
+    const n = Number(target) || 0;
+    node.textContent = String(n);
+    if (reducedMotion() || n <= 0 || n > 100000) return;
+    const t0 = performance.now();
+    const tick = (t) => {
+      const p = Math.min(1, (t - t0) / 420);
+      const v = Math.round(n * (1 - Math.pow(1 - p, 3)));
+      node.textContent = String(v);
+      if (p < 1 && node.isConnected) requestAnimationFrame(tick);
+    };
+    requestAnimationFrame(tick);
+  }
 
   // ── API ──────────────────────────────────────────────────
   async function apiGet(path) {
@@ -161,13 +277,16 @@
     clear(subtabs);
     for (const t of p.tabs) {
       const on = state.sub[state.page] === t.id;
+      const dynN = t.dyn && typeof state[t.dyn] === 'number' ? state[t.dyn] : null;
+      const countText = dynN !== null ? `· ${dynN}` : (t.count ? `· ${t.count}` : null);
       const btn = el('button', {
         class: 'tab', role: 'tab', type: 'button',
+        'aria-controls': 'content',
         'aria-selected': on ? 'true' : 'false',
         tabindex: on ? '0' : '-1',
         dataset: { sub: t.id },
         on: { click: () => setSub(t.id) },
-      }, t.label, t.count ? el('span', { class: 'count' }, `· ${t.count}`) : null);
+      }, t.label, countText ? el('span', { class: 'count' }, countText) : null);
       subtabs.appendChild(btn);
     }
   }
@@ -200,7 +319,7 @@
     if (btn) btn.focus();
   });
   $('btnRefresh').addEventListener('click', () => renderPage(true));
-  // 左侧五张大卡：点击切换页面（真实浏览器验收发现此前只绑了键盘事件，点击无响应）。
+  // 左侧五张大卡：点击切换页面（同时绑定点击与键盘事件）。
   navCards.addEventListener('click', (e) => {
     const card = e.target && e.target.closest ? e.target.closest('.nav-card') : null;
     if (!card) return;
@@ -210,6 +329,7 @@
 
   // ── 页面渲染入口 ─────────────────────────────────────────
   function renderPage(force) {
+    if (stopActiveRings) { try { stopActiveRings(); } catch { /* ignore */ } stopActiveRings = null; }
     const seq = ++state.seq;
     const page = state.page;
     const sub = state.sub[page];
@@ -238,18 +358,236 @@
   // ══════════════════════════════════════════════════════════
   // 总览
   // ══════════════════════════════════════════════════════════
-  async function renderOverview(seq) {
-    const [ov, graph] = await Promise.all([
-      apiGet('overview'),
-      apiGet('graph?facts=28').catch(() => null),
-    ]);
-    if (!alive(seq)) return;
-    const nodes = [];
-
-    // 状态卡
+  // 今日星报：日期、问候与真实状态印章（不写天气/占星，不用假数据）
+  const WEEKDAYS = ['星期日', '星期一', '星期二', '星期三', '星期四', '星期五', '星期六'];
+  function greetingText(d) {
+    const h = d.getHours();
+    if (h < 5) return '夜深了，纸上还亮着一盏小灯';
+    if (h < 9) return '清晨好，把昨夜的星点收进手帐';
+    if (h < 12) return '上午好，慢慢记，慢慢看';
+    if (h < 14) return '午间好，翻翻今天摘下的星';
+    if (h < 18) return '午后好，手帐在等你写下一行';
+    if (h < 22) return '傍晚好，今天也有值得留下的话';
+    return '夜里好，观星台只为你亮着';
+  }
+  function mastheadCard(ov, dist) {
+    const d = new Date();
+    const dateText = `${d.getFullYear()}年${d.getMonth() + 1}月${d.getDate()}日 · ${WEEKDAYS[d.getDay()]}`;
+    const stamps = [];
+    stamps.push(el('span', { class: 'stamp ' + (ov.dirWritable ? 'on' : 'off') }, el('i'), ov.dirWritable ? '本地保存正常' : '数据目录不可写'));
+    if (dist) {
+      stamps.push(dist.configured
+        ? el('span', { class: 'stamp on' }, el('i'), `模型归纳 · ${dist.providerLabel || dist.provider}`)
+        : el('span', { class: 'stamp off' }, el('i'), '可选模型未配置'));
+    }
+    stamps.push(el('span', { class: 'stamp night' }, el('i'), '世界沉睡 · 仅本机离线'));
+    return el('div', { class: 'masthead' },
+      el('div', { class: 'mast-left' },
+        tuantuan(52, 'mascot mast-mascot'),
+        el('div', null,
+          el('div', { class: 'mast-date' }, dateText),
+          el('div', { class: 'mast-greet' }, greetingText(d), ' · 纸上天文台'),
+        ),
+      ),
+      el('div', { class: 'mast-right' }, stamps),
+    );
+  }
+  // 今日摘星简报：一句真实生成的文案 + 三段真实数字（今日新原话 / 今日新事实 / 连续记录天数）
+  function digestCard(today) {
+    const raw = Number(today && today.raw) || 0;
+    const facts = Number(today && today.facts) || 0;
+    const streak = Number(today && today.streak) || 0;
+    let line;
+    if (raw === 0 && facts === 0) line = '今天的纸页还很安静，想说话时再来落一笔就好。';
+    else if (facts > 0 && raw > 0) line = `今天落下 ${raw} 条新原话，整理出 ${facts} 条新事实。`;
+    else if (raw > 0) line = `今天落下 ${raw} 条新原话，等你和模型一起慢慢整理。`;
+    else line = `今天新收下 ${facts} 条事实，都是被认真留下的句子。`;
+    const streakSub = streak > 0 ? '有记录的日子（今天没记也不扣）' : '今天或昨天还没有记录，不惩罚';
+    const nums = [
+      ['今日新原话', raw, '条'],
+      ['今日新事实', facts, '条'],
+      ['连续记录', streak, '天'],
+    ];
+    return el('div', { class: 'digest' },
+      el('div', { class: 'digest-eyebrow' }, '今日摘星简报 · DAILY DIGEST'),
+      el('div', { class: 'digest-line' }, line),
+      el('div', { class: 'digest-nums' },
+        ...nums.map(([lbl, val, unit]) => {
+          const b = el('b', null, '0');
+          countUp(b, val);
+          return el('div', { class: 'digest-num' }, b, el('span', null, `${lbl}（${unit}）${lbl === '连续记录' ? ' · ' + streakSub : ''}`));
+        }),
+      ),
+      el('span', { class: 'digest-star', 'aria-hidden': 'true' }, icon('sparkle', 22)),
+    );
+  }
+  // 藏品：只把三个主数字做成小藏品（原话 / 有效事实 / 原文天数）；其余计数收进一条安静的收藏册
+  function collectGrid(ov) {
+    const s = ov.structure || {};
+    const items = [
+      ['bottle', '原话', ov.rawCount, '来自 raw/ 与 archive/，永不改写'],
+      ['beads', '有效事实', ov.live, '只算当前有效、未被取代的'],
+      ['clock', '原文天数', ov.rawDays, '有原话落笔的天数'],
+    ];
+    const shelf = [
+      ['quill', '规律', s.rules || 0],
+      ['sparkle', '经验', s.exps || 0],
+      ['envelope', '日记', s.diaryDays || 0],
+      ['doc', '信', s.letters || 0],
+      ['stamp', '里程碑', s.marks || 0],
+    ];
+    return el('div', { class: 'collect-strip', role: 'group', 'aria-label': '藏品卡：关键计数' },
+      el('div', { class: 'collect-grid' },
+        ...items.map(([ic, lbl, val, sub]) => {
+          const b = el('div', { class: 'collect-num' }, '0');
+          countUp(b, Number(val) || 0);
+          return el('div', { class: 'collect-card' },
+            el('div', { class: 'collect-ico', style: { color: 'var(--accent-ink)' } }, icon(ic, 22)),
+            el('div', null,
+              b,
+              el('div', { class: 'collect-lbl' }, lbl),
+              el('div', { class: 'collect-sub' }, sub),
+            ),
+          );
+        }),
+      ),
+      el('div', { class: 'collect-shelf', 'aria-label': '其余收藏' },
+        el('span', { class: 'shelf-title' }, '收藏册'),
+        ...shelf.map(([ic, lbl, val]) => el('span', { class: 'shelf-item' }, icon(ic, 14), `${lbl} `, el('b', null, String(Number(val) || 0)))),
+      ),
+    );
+  }
+  // 记忆潮汐：近 7 天每日原话数，做成七枚邮戳 —— 有原话盖墨印、今天套金环、空日留灰淡空戳；点击跳到原话时间线
+  function tideCard(today) {
+    const week = (today && Array.isArray(today.week)) ? today.week : [];
+    if (!week.length) return null;
+    const dow = ['日', '一', '二', '三', '四', '五', '六'];
+    const todayKey = today && today.date;
+    const total = week.reduce((a, d) => a + (Number(d.raw) || 0), 0);
+    const seals = week.map((d) => {
+      const n = Number(d.raw) || 0;
+      const dt = new Date(`${d.date}T00:00:00`);
+      const label = isNaN(dt.getTime()) ? d.date : `周${dow[dt.getDay()]} ${dt.getMonth() + 1}/${dt.getDate()}`;
+      const isToday = d.date === todayKey;
+      return el('button', {
+        class: 'tide-day' + (isToday ? ' today' : '') + (n > 0 ? ' inked' : ' blank'), type: 'button',
+        'aria-label': `${label}：${n} 条原话，点击查看原话时间线`,
+        title: `${label} · ${n} 条原话 · 点击跳到原话时间线`,
+        on: { click: () => { state.sub.memory = 'raw'; setPage('memory', true); } },
+      },
+        el('span', { class: 'tide-seal', 'aria-hidden': 'true' },
+          el('span', { class: 'tide-seal-dow' }, isToday ? '今' : dow[isNaN(dt.getTime()) ? 0 : dt.getDay()]),
+          el('span', { class: 'tide-seal-n' }, n > 0 ? String(n) : '·'),
+        ),
+        el('span', { class: 'tide-dow' }, isToday ? '今天' : label.split(' ')[0]),
+        el('span', { class: 'tide-n' }, n > 0 ? `${n} 条` : '空'),
+      );
+    });
+    return el('div', { class: 'card tide-card' },
+      el('h2', { class: 'card-title' }, '记忆潮汐', el('span', { class: 'hint' }, `近 7 天共 ${total} 条原话 · 有原话的日期盖了戳 · 点一枚跳到原话时间线`)),
+      el('div', { class: 'tide', role: 'group', 'aria-label': '近 7 天每日原话数（邮戳）' }, ...seals),
+    );
+  }
+  // 旧日回声：随机一条今天之前的公开原话（夹在书里的便签）；只读本地、私密/隔离永不出现；可「再翻一页」
+  function echoCard(echo, recent) {
+    const box = el('div', { class: 'echo-slot' });
+    const draw = (e) => {
+      clear(box);
+      if (!e) {
+        box.appendChild(el('div', { class: 'echo-empty' }, tuantuan(40, 'empty-art'), el('div', null, '还没有更早的原话可以回声', el('div', { class: 'muted' }, '等你写下一些日子，这里会随机翻出一句旧话。'))));
+        return;
+      }
+      const dt = new Date(Number(e.at) || 0);
+      const dateText = isNaN(dt.getTime()) ? '' : `${dt.getFullYear()}年${dt.getMonth() + 1}月${dt.getDate()}日`;
+      box.appendChild(el('div', { class: 'echo-card' },
+        el('span', { class: 'echo-tape', 'aria-hidden': 'true' }),
+        el('span', { class: 'echo-clip', 'aria-hidden': 'true' }),
+        el('div', { class: 'echo-text' }, e.text || ''),
+        el('div', { class: 'echo-meta' },
+          el('span', null, `—— ${e.who || '当时的你'} · ${dateText}`),
+          e.total ? el('span', { class: 'muted' }, `从 ${e.total} 条旧原话里随机翻出`) : null,
+        ),
+      ));
+    };
+    draw(echo);
+    const btn = el('button', {
+      class: 'btn ghost small', type: 'button',
+      on: { click: async () => {
+        btn.disabled = true;
+        try {
+          const r = await apiGet(`echo?seed=${Math.floor(Math.random() * 1e9) + 1}`);
+          draw(r.echo || null);
+        } catch (err) {
+          toast('翻页失败：' + String((err && err.message) || err), true);
+        } finally { btn.disabled = false; }
+      } },
+    }, icon('sparkle', 15), '再翻一页');
+    const list = Array.isArray(recent) ? recent.slice(0, 3) : [];
+    return el('div', { class: 'card echo-wrap' },
+      el('h2', { class: 'card-title' }, '旧日回声', el('span', { class: 'hint' }, '随机翻出一条今天之前的公开原话'), btn),
+      box,
+      list.length ? el('div', { class: 'recent-mini' },
+        el('div', { class: 'recent-mini-title' }, '最近记下的'),
+        ...list.map((f) => el('div', { class: 'mini' },
+          el('span', { class: `layer-tag ${f.layer}` }, f.layer), ' ',
+          el('span', { class: 'fact-text' }, f.text),
+          el('div', { class: 'ref-line' }, `${fmtTime(f.at)}${f.ref ? ` · 出处 ${f.ref}` : ' · 无出处'}`),
+        )),
+      ) : null,
+    );
+  }
+  // 空馆迎宾：0 条原话时，团团提灯当向导 —— 一句怎么开始 + 只展示三个主数字 + 安静收藏册（不摆一排 0 卡片）
+  function emptyWelcome(ov) {
+    const d = new Date();
+    const dateText = `${d.getFullYear()}年${d.getMonth() + 1}月${d.getDate()}日 · ${WEEKDAYS[d.getDay()]}`;
+    const hero = el('div', { class: 'welcome-hero' },
+      el('div', { class: 'welcome-art', 'aria-hidden': 'true' },
+        tuantuan(104, 'mascot welcome-mascot'),
+        el('span', { class: 'welcome-lantern' }, icon('lantern', 34)),
+      ),
+      el('div', { class: 'welcome-copy' },
+        el('div', { class: 'welcome-date' }, dateText, ' · 纸上天文台'),
+        el('h2', { class: 'welcome-title' }, '纸页还是空的，从第一句话开始'),
+        el('p', { class: 'welcome-line' }, '在对话里和模型说「记住：……」，或照常聊天——原话会自动落进手帐；之后可以到「自动整理」里把它们整理成事实与经验。'),
+        el('div', { class: 'welcome-steps' },
+          el('span', { class: 'welcome-step' }, el('b', null, '①'), '说一句话，原话自动落盘'),
+          el('span', { class: 'welcome-step' }, el('b', null, '②'), '本地规则反思免费，随时可跑'),
+          el('span', { class: 'welcome-step' }, el('b', null, '③'), '模型归纳可选，不预设任何厂商'),
+        ),
+      ),
+    );
+    const b1 = el('div', { class: 'collect-num' }, '0'); countUp(b1, Number(ov.rawCount) || 0);
+    const b2 = el('div', { class: 'collect-num' }, '0'); countUp(b2, Number(ov.live) || 0);
+    const b3 = el('div', { class: 'collect-num' }, '0'); countUp(b3, Number(ov.rawDays) || 0);
+    const nums = el('div', { class: 'collect-strip welcome-nums', role: 'group', 'aria-label': '藏品卡：关键计数' },
+      el('div', { class: 'collect-grid' },
+        el('div', { class: 'collect-card' }, el('div', { class: 'collect-ico', style: { color: 'var(--accent-ink)' } }, icon('bottle', 22)), el('div', null, b1, el('div', { class: 'collect-lbl' }, '原话'), el('div', { class: 'collect-sub' }, '等你落下第一句'))),
+        el('div', { class: 'collect-card' }, el('div', { class: 'collect-ico', style: { color: 'var(--accent-ink)' } }, icon('beads', 22)), el('div', null, b2, el('div', { class: 'collect-lbl' }, '有效事实'), el('div', { class: 'collect-sub' }, '整理后才会出现'))),
+        el('div', { class: 'collect-card' }, el('div', { class: 'collect-ico', style: { color: 'var(--accent-ink)' } }, icon('clock', 22)), el('div', null, b3, el('div', { class: 'collect-lbl' }, '原文天数'), el('div', { class: 'collect-sub' }, '有记录的日子'))),
+      ),
+    );
+    return { hero, nums };
+  }
+  // 系统体检：结构速览 + 插件诊断默认折叠，普通用户首页不用先看到版本/工具数/YAML 参数
+  function moreStatusCard(ov) {
+    const s = ov.structure || {};
+    const layerText = Object.entries(s.byLayer || {}).map(([k, v]) => `${k} ${v}`).join(' · ') || '暂无';
     const st = ov.plugin || {};
-    const statusCard = el('div', { class: 'card' },
-      el('h2', { class: 'card-title' }, '插件状态', el('span', { class: 'hint' }, '来自插件自身诊断')),
+    const box = el('details', { class: 'card more-status' },
+      el('summary', null, icon('shield', 17), '更多状态 / 系统体检', el('span', { class: 'hint' }, '记忆结构速览 · 插件版本与工具数 · 语义模式（排查时才需要展开）')),
+      el('h3', { class: 'sub-title' }, '记忆结构速览', el('span', { class: 'hint' }, '原话 → 事实/决定/教训 → 规律/经验；另有日记/信/里程碑')),
+      el('div', { class: 'track-chain' },
+        el('div', { class: 'row' },
+          chainChip('原话', s.raw || 0, '来自 raw/ 与 archive/，永不改写'),
+          arrow(),
+          chainChip('事实 · 决定 · 教训', s.facts || 0, layerText),
+          arrow(),
+          chainChip('规律 · 经验', (s.rules || 0) + (s.exps || 0), `规律 ${s.rules || 0} · 原则 ${s.principles || 0} · 方法卡 ${s.cards || 0} · 经验 ${s.exps || 0}`),
+          arrow(),
+          chainChip('日记 · 信 · 里程碑', (s.diaryDays || 0) + (s.letters || 0) + (s.marks || 0), `日记 ${s.diaryDays || 0} 天 · 信 ${s.letters || 0} 封 · 里程碑 ${s.marks || 0}`),
+        ),
+      ),
+      el('h3', { class: 'sub-title' }, '插件状态', el('span', { class: 'hint' }, '来自插件自身诊断')),
       el('dl', { class: 'kv' },
         el('dt', null, '插件'), el('dd', null, st.name || 'dsh-memory-tracks'),
         el('dt', null, '版本'), el('dd', null,
@@ -278,67 +616,42 @@
         ),
       ),
     );
-    nodes.push(statusCard);
+    return box;
+  }
 
-    // 关键计数
-    const s = ov.structure || {};
-    const statCard = el('div', { class: 'card' },
-      el('h2', { class: 'card-title' }, '关键计数'),
-      el('div', { class: 'grid cols-4' },
-        statBox(ov.rawCount, '原话（条）'),
-        statBox(ov.live, '有效事实（条）'),
-        statBox(s.rules || 0, '规律'),
-        statBox(s.exps || 0, '经验'),
-        statBox(s.diaryDays || 0, '日记（天）'),
-        statBox(s.letters || 0, '信（封）'),
-        statBox(s.marks || 0, '里程碑'),
-        statBox(ov.rawDays, '原文天数'),
-      ),
-    );
-    nodes.push(statCard);
+  async function renderOverview(seq) {
+    const [ov, graph, dist] = await Promise.all([
+      apiGet('overview'),
+      apiGet('graph?facts=28').catch(() => null),
+      apiGet('distill').catch(() => null),
+    ]);
+    if (!alive(seq)) return;
+    const nodes = [];
+    const isEmpty = (Number(ov.rawCount) || 0) === 0 && (Number(ov.live) || 0) === 0;
 
-    // 记忆结构速览
-    const layerText = Object.entries(s.byLayer || {}).map(([k, v]) => `${k} ${v}`).join(' · ') || '暂无';
-    const structCard = el('div', { class: 'card' },
-      el('h2', { class: 'card-title' }, '记忆结构速览', el('span', { class: 'hint' }, '原话 → 事实/决定/教训 → 规律/经验；另有日记/信/里程碑')),
-      el('div', { class: 'track-chain' },
-        el('div', { class: 'row' },
-          chainChip('原话', s.raw || 0, '来自 raw/ 与 archive/，永不改写'),
-          arrow(),
-          chainChip('事实 · 决定 · 教训', s.facts || 0, layerText),
-          arrow(),
-          chainChip('规律 · 经验', (s.rules || 0) + (s.exps || 0), `规律 ${s.rules || 0} · 原则 ${s.principles || 0} · 方法卡 ${s.cards || 0} · 经验 ${s.exps || 0}`),
-          arrow(),
-          chainChip('日记 · 信 · 里程碑', (s.diaryDays || 0) + (s.letters || 0) + (s.marks || 0), `日记 ${s.diaryDays || 0} 天 · 信 ${s.letters || 0} 封 · 里程碑 ${s.marks || 0}`),
-        ),
-      ),
-    );
-    nodes.push(structCard);
+    // 四段：晨报 masthead → 今日摘星 + 潮汐 → 星轨 + 全文 → 旧日回声 / 最近回声摘要（结构速览与插件诊断折叠到「更多状态」）
+    if (isEmpty) {
+      const w = emptyWelcome(ov);
+      nodes.push(w.hero, w.nums);
+    } else {
+      nodes.push(mastheadCard(ov, dist));
+      nodes.push(digestCard(ov.today || {}));
+      nodes.push(collectGrid(ov));
+    }
+    const tide = tideCard(ov.today || {});
+    if (tide) nodes.push(tide);
 
-    // 记忆轨道 / 关系可视化
+    // 记忆轨道 / 关系可视化（保留圆点星轨 + 右侧全文阅读）
     if (graph && graph.nodes && graph.nodes.length) {
-      nodes.push(renderTrackCard(graph, ov));
+      nodes.push(renderOrbitCard(graph, ov));
     } else {
       nodes.push(el('div', { class: 'card' }, el('h2', { class: 'card-title' }, '记忆轨道'), emptyBox('暂无关系数据', '记下事实并带 ref 后，这里会画出 原话 → 事实 的关系图。')));
     }
 
-    // 最近有效事实
-    const recent = ov.recentFacts || [];
-    nodes.push(el('div', { class: 'card' },
-      el('h2', { class: 'card-title' }, '最近有效事实', el('span', { class: 'hint' }, '只展示当前有效、非私密内容')),
-      recent.length
-        ? el('div', { class: 'list' }, recent.map((f) => el('div', { class: 'mini', style: { padding: '8px 10px', borderRadius: '8px', background: 'var(--panel-2)', border: '1px solid var(--line)', marginBottom: '6px' } },
-          el('span', { class: `layer-tag ${f.layer}` }, f.layer), ' ',
-          el('span', { class: 'fact-text' }, f.text),
-          el('div', { class: 'ref-line' }, `${fmtTime(f.at)}${f.ref ? ` · 出处 ${f.ref}` : ' · 无出处'}`),
-        )))
-        : emptyBox('还没有事实', '和模型说「记住：……」后，mem_note 会把事实记在这里。'),
-    ));
+    nodes.push(echoCard(ov.echo || null, ov.recentFacts || []));
+    nodes.push(moreStatusCard(ov));
 
     swap(seq, nodes);
-  }
-  function statBox(num, lbl) {
-    return el('div', { class: 'stat' }, el('div', { class: 'num' }, String(num ?? 0)), el('div', { class: 'lbl' }, lbl));
   }
   function arrow() { return el('span', { class: 'muted', 'aria-hidden': 'true' }, '→'); }
   function chainChip(title, num, sub) {
@@ -351,6 +664,154 @@
   function kindLabel(k) {
     return { merge: '合并去重', reflect: '反思报告', commit: '提交取代', distill: '自动归纳' }[k] || String(k || '整理');
   }
+
+  // 总览记忆星轨：每条近期事实缩成一颗圆点，越靠内越新；长文只在右侧阅读卡完整展开。
+  const ORBIT_LAYERS = {
+    L1: { name: '决定', color: '#c88a24', ink: '#83550c', soft: '#fbf1dc' },
+    L2: { name: '事实', color: '#548bb0', ink: '#2f6487', soft: '#e8f1f8' },
+    L3: { name: '教训', color: '#41966f', ink: '#23684b', soft: '#e3f1e9' },
+    L4: { name: '原则', color: '#8a6fbb', ink: '#614694', soft: '#f0e9f8' },
+    L5: { name: '偏好', color: '#4a9aa5', ink: '#2d717b', soft: '#e4f3f5' },
+  };
+  function orbitLayer(n) {
+    return ORBIT_LAYERS[n && n.layer] || { name: '记录', color: '#74857a', ink: '#4f6056', soft: '#edf1ee' };
+  }
+  function renderOrbitCard(graph, ov) {
+    const facts = graph.nodes.filter((n) => n.type === 'fact');
+    const live = facts.filter((n) => !n.old);
+    const old = facts.filter((n) => n.old);
+    const ordered = live.concat(old);
+    const rawCount = graph.nodes.filter((n) => n.type === 'raw').length;
+
+    const map = el('div', { class: 'orbit-map', role: 'group', 'aria-label': '近期记忆轨道：越靠内越新，圆点颜色代表层级' });
+    // 三条等距轨道。默认把最新 8 条放内圈，其余向外铺开；数据少时自动减少圈数。
+    const cut1 = Math.min(live.length, 8);
+    const cut2 = Math.min(ordered.length, cut1 + 10);
+    const groups = ordered.length <= 10
+      ? [{ radius: 38, items: ordered.slice(0), offset: -Math.PI / 2 }]
+      : ordered.length <= 20
+        ? [{ radius: 31, items: ordered.slice(0, cut1), offset: -Math.PI / 2 }, { radius: 46, items: ordered.slice(cut1), offset: -Math.PI / 2 + 0.18 }]
+        : [{ radius: 26, items: ordered.slice(0, cut1), offset: -Math.PI / 2 }, { radius: 38, items: ordered.slice(cut1, cut2), offset: -Math.PI / 2 + 0.18 }, { radius: 48, items: ordered.slice(cut2), offset: -Math.PI / 2 - 0.1 }];
+    const ringSizes = groups.length === 3 ? [24, 12, 2] : groups.length === 2 ? [14, 4] : [16];
+    groups.forEach((g, gi) => {
+      map.appendChild(el('div', { class: 'orbit-ring', style: { inset: `${ringSizes[gi]}%` }, 'aria-hidden': 'true' }));
+    });
+    map.appendChild(el('div', { class: 'orbit-glow', 'aria-hidden': 'true' }));
+    map.appendChild(el('div', { class: 'orbit-core', 'aria-hidden': 'true' },
+      el('strong', null, String(live.length)),
+      el('span', null, '近期有效'),
+    ));
+
+    const layerBadge = el('span', { class: 'orbit-layer-badge' });
+    const readerText = el('div', { class: 'orbit-reader-text', 'aria-live': 'polite' });
+    const readerRel = el('div', { class: 'orbit-reader-rel', hidden: true });
+    const readerMeta = el('div', { class: 'orbit-reader-meta' });
+    const reader = el('div', { class: 'orbit-reader' },
+      el('div', { class: 'orbit-reader-head' },
+        el('span', { class: 'orbit-eyebrow' }, '选中的记忆'),
+        layerBadge,
+        el('span', { class: 'orbit-reader-hint' }, '点左侧圆点切换'),
+      ),
+      readerText,
+      readerRel,
+      readerMeta,
+    );
+
+    const dots = [];
+    let pickedId = null;
+    let pickToken = 0;
+    async function pick(n) {
+      pickedId = n.id;
+      for (const x of dots) {
+        const on = x.n.id === n.id;
+        x.dot.classList.toggle('selected', on);
+        x.dot.setAttribute('aria-pressed', on ? 'true' : 'false');
+      }
+      const token = ++pickToken;
+      const layer = orbitLayer(n);
+      reader.style.setProperty('--dot', layer.color);
+      reader.style.setProperty('--dot-soft', layer.soft);
+      layerBadge.textContent = `${n.layer || '—'} · ${layer.name}${n.old ? ' · 已取代' : ''}`;
+      layerBadge.style.background = layer.soft;
+      layerBadge.style.color = layer.ink;
+      clear(readerMeta);
+      readerMeta.appendChild(el('span', null, `时间 · ${fmtTime(n.at)}`));
+      readerMeta.appendChild(el('span', null, n.hasRef ? '有原话出处' : '独立留存 · 暂无引用原话'));
+      clear(readerRel); readerRel.hidden = true;
+      readerText.textContent = n.label || '（空）';
+      readerText.scrollTop = 0;
+      const factId = String(n.id).replace(/^fact:/, '');
+      try {
+        const d = await apiGet(`facts/detail?id=${encodeURIComponent(factId)}`);
+        if (token !== pickToken || !d.found) return;
+        readerText.textContent = d.fact.text || n.label || '（空）';
+        clear(readerMeta);
+        readerMeta.appendChild(el('span', null, `时间 · ${fmtTime(d.fact.at || n.at)}`));
+        readerMeta.appendChild(el('span', null, `层级 · ${d.fact.layer || n.layer || '—'}`));
+        readerMeta.appendChild(el('span', null, d.raw ? '有原话出处' : '独立留存 · 暂无引用原话'));
+        if (d.fact.ref) readerMeta.appendChild(el('span', { class: 'mono' }, `出处 ${d.fact.ref}`));
+        const older = d.supersedesChain || [];
+        const newer = d.supersededBy || [];
+        if (older.length || newer.length || (d.cards || []).length) {
+          clear(readerRel); readerRel.hidden = false;
+          if (older.length) readerRel.appendChild(el('div', null, `这条新记录取代了 ${older.length} 条旧记录`, el('span', { class: 'orbit-rel-text' }, older[0].text || '')));
+          if (newer.length) readerRel.appendChild(el('div', null, `这条旧记录已被 ${newer.length} 条新记录取代`, el('span', { class: 'orbit-rel-text' }, newer[0].text || '')));
+          if ((d.cards || []).length) readerRel.appendChild(el('div', null, `有 ${d.cards.length} 张方法卡支撑这条记忆`));
+        }
+      } catch (e) {
+        if (token !== pickToken) return;
+        // 详情接口偶发失败时保留已经拿到的摘要，不把阅读区变成报错白块。
+        readerMeta.appendChild(el('span', { class: 'orbit-meta-warn' }, '全文读取失败，当前显示摘要'));
+      }
+    }
+
+    groups.forEach((g, gi) => {
+      g.items.forEach((n, i) => {
+        const angle = g.offset + (i * Math.PI * 2) / Math.max(1, g.items.length);
+        const x = 50 + Math.cos(angle) * g.radius;
+        const y = 50 + Math.sin(angle) * g.radius;
+        const layer = orbitLayer(n);
+        const dot = el('button', {
+          class: `orbit-dot${n.old ? ' old' : ''}`,
+          type: 'button',
+          title: n.label || '',
+          'aria-pressed': 'false',
+          'aria-label': `${n.old ? '已取代旧记录' : '有效事实'}，${outputLayerName(layer)}，${fmtTime(n.at)}：${n.label || ''}`,
+          style: { left: `${x.toFixed(2)}%`, top: `${y.toFixed(2)}%` },
+        });
+        dot.style.setProperty('--dot', layer.color);
+        dot.style.setProperty('--dot-soft', layer.soft);
+        dot.addEventListener('click', () => pick(n));
+        map.appendChild(dot);
+        dots.push({ dot, n });
+      });
+    });
+    if (dots.length) pick(dots[0].n);
+
+    const counts = new Map();
+    for (const n of live) counts.set(n.layer || '—', (counts.get(n.layer || '—') || 0) + 1);
+    const legend = el('div', { class: 'orbit-legend' },
+      ...Array.from(counts.entries()).sort((a, b) => a[0].localeCompare(b[0])).map(([key, num]) => {
+        const layer = orbitLayer({ layer: key });
+        return el('span', { class: 'orbit-key' }, el('i', { style: { background: layer.color } }), `${layer.name} ${key} · ${num}`);
+      }),
+      old.length ? el('span', { class: 'orbit-key' }, el('i', { class: 'hollow' }), `旧记录 · ${old.length}`) : null,
+      el('span', { class: 'orbit-note' }, `越靠内越新 · 近期 ${live.length} 条有效事实${rawCount ? ` · 关联原话 ${rawCount}` : ''}`),
+    );
+    const more = el('button', {
+      class: 'btn ghost small orbit-more', type: 'button',
+      on: { click: () => { state.sub.memory = 'graph'; setPage('memory', true); } },
+    }, '打开记忆年轮 ↗');
+
+    return el('div', { class: 'card orbit-card' },
+      el('h2', { class: 'card-title' }, '记忆轨道图', el('span', { class: 'hint' }, '越靠内越新 · 点圆点读全文'), more),
+      facts.length
+        ? el('div', { class: 'orbit-grid' }, el('div', { class: 'orbit-map-wrap' }, map), reader)
+        : emptyBox('暂无记忆轨道', '记下带出处的有效事实后，这里会出现它们的轨道。'),
+      legend,
+    );
+  }
+  function outputLayerName(layer) { return layer && layer.name ? layer.name : '记录'; }
 
   // 关系轨道图：四列布局，点击节点高亮关联链
   function renderTrackCard(graph, ov) {
@@ -512,15 +973,19 @@
     const reloadHint = el('div', { class: 'muted', style: { marginBottom: '12px' } }, data.reloadHint || '');
 
     const list = el('div');
+    const GROUP_META = {
+      advanced: ['drawer', '进阶整理', '合并、反思、归纳、导出这些「整理记忆」的动作，按需开'],
+      personal: ['book', '个人记录', '日记、信件、里程碑这些写给自己看的东西'],
+      experimental: ['sparkle', '实验功能', '还在打磨的能力；开了可能变，关掉不影响基础记忆'],
+    };
+    const gm = GROUP_META[groupId] || ['drawer', grp ? grp.name : '模块', ''];
+    if (grp) list.appendChild(el('div', { class: 'group-head' }, icon(gm[0], 18), el('strong', null, gm[1]), el('span', null, gm[2] || '')));
     for (const m of (grp ? grp.modules : [])) {
       const row = el('div', { class: 'mod-row', dataset: { tool: m.tool } });
       const expandBtn = el('button', { class: 'mod-expand', type: 'button', 'aria-expanded': 'false', 'aria-label': `展开 ${m.name} 详情` },
         (() => { const s = svgEl('svg', { viewBox: '0 0 24 24', width: 14, height: 14, 'aria-hidden': 'true' }); s.appendChild(svgEl('path', { d: 'M9 6l6 6-6 6', fill: 'none', stroke: 'currentColor', 'stroke-width': 2, 'stroke-linecap': 'round', 'stroke-linejoin': 'round' })); return s; })(),
       );
-      const stateBadge = el('span', { class: `badge ${m.state === 'on' ? 'ok' : m.state === 'off' ? 'muted' : 'warn'}` }, m.stateText);
-      const overrideBadge = m.overridden
-        ? el('span', { class: 'badge info' }, '已手动设置')
-        : el('span', { class: 'badge muted' }, m.preset ? '预设：开' : '预设：关');
+      const stateBadge = el('span', { class: `badge ${m.state === 'on' ? 'ok' : m.state === 'off' ? 'muted' : 'warn'}` }, m.state === 'on' ? '已开启' : m.state === 'off' ? '已关闭' : m.stateText);
       const sw = el('label', { class: 'switch', title: m.stateText },
         el('input', {
           type: 'checkbox', role: 'switch', checked: m.enabled,
@@ -532,13 +997,14 @@
       const head = el('div', { class: 'mod-head' },
         expandBtn,
         el('div', null,
-          el('div', { class: 'mod-name' }, m.name, el('span', { class: 'mod-tool' }, m.tool), stateBadge, overrideBadge),
+          el('div', { class: 'mod-name' }, m.name, stateBadge),
           el('div', { class: 'mod-purpose' }, m.purpose),
         ),
         sw,
       );
       const body = el('div', { class: 'mod-body' },
         el('dl', null,
+          el('dt', null, '内部标识'), el('dd', null, el('span', { class: 'mono' }, m.tool)),
           el('dt', null, '依赖'), el('dd', null, m.deps || '—'),
           el('dt', null, '关掉影响'), el('dd', null, m.impact || '—'),
           el('dt', null, '当前状态'), el('dd', null, m.stateText),
@@ -595,26 +1061,37 @@
     if (sub === 'graph') return renderGraph(seq);
   }
 
-  // 原话时间线
+  // 原话时间线（搜索/角色筛选下推到服务端全库检索，不再只过滤已加载的 80 条）
+  const RAW_PAGE_LIMIT = 80;
   async function renderRaw(seq) {
-    const data = await apiGet('raw?limit=80');
-    if (!alive(seq)) return;
     const roleSel = el('select', { class: 'select', style: { width: 'auto' }, 'aria-label': '按角色筛选' },
       el('option', { value: '' }, '全部角色'),
       el('option', { value: '用户' }, '用户'),
       el('option', { value: '助手' }, '助手'),
     );
-    const search = el('input', { class: 'input', type: 'search', placeholder: '搜原话关键字…', style: { maxWidth: '280px' }, 'aria-label': '搜索原话' });
+    const search = el('input', { class: 'input', type: 'search', placeholder: '搜原话关键字（全库检索）…', style: { maxWidth: '280px' }, 'aria-label': '搜索原话' });
+    const info = el('span', { class: 'muted', id: 'rawSearchInfo' }, '');
     const listWrap = el('div', { class: 'list' });
-    let items = data.records || [];
+    const bar = el('div', { class: 'row', style: { marginBottom: '12px' } }, roleSel, search, el('span', { class: 'spacer' }), info);
+    swap(seq, el('div', { class: 'card' }, bar, listWrap));
 
-    function draw() {
+    let reqSeq = 0;
+    async function load() {
+      const my = ++reqSeq;
+      clear(listWrap); listWrap.appendChild(loadingBox('检索原话…'));
+      const qs = new URLSearchParams({ limit: String(RAW_PAGE_LIMIT) });
+      const kw = search.value.trim(); const role = roleSel.value;
+      if (kw) qs.set('q', kw);
+      if (role) qs.set('role', role);
+      let data;
+      try { data = await apiGet('raw?' + qs.toString()); }
+      catch (e) { if (my !== reqSeq || !alive(seq)) return; clear(listWrap); listWrap.appendChild(errorBox(String((e && e.message) || e))); return; }
+      if (my !== reqSeq || !alive(seq)) return;
+      const items = data.records || [];
+      info.textContent = `服务端全库检索 · 已加载 ${items.length} 条${data.truncated ? `（上限 ${RAW_PAGE_LIMIT}，还有更多，请加关键字或按角色缩小）` : '（已到末尾）'} · 私密/隔离原话不展示`;
       clear(listWrap);
-      const kw = search.value.trim().toLowerCase();
-      const role = roleSel.value;
-      const shown = items.filter((r) => (!role || r.who === role) && (!kw || String(r.text).toLowerCase().includes(kw)));
-      if (!shown.length) { listWrap.appendChild(emptyBox('没有符合条件的原话', '原话由对话自动落盘；原文轨永不改写。')); return; }
-      for (const r of shown) listWrap.appendChild(rawItem(r));
+      if (!items.length) { listWrap.appendChild(emptyBox('没有符合条件的原话', '原话由对话自动落盘；原文轨永不改写。')); return; }
+      for (const r of items) listWrap.appendChild(rawItem(r));
     }
     function rawItem(r) {
       const isUser = r.who === '用户';
@@ -646,6 +1123,7 @@
             body.appendChild(el('div', { class: 'mini' },
               el('span', { class: `layer-tag ${f.layer}` }, f.layer), ' ', f.text, ' ',
               f.active ? el('span', { class: 'badge ok' }, '有效') : el('span', { class: 'badge muted' }, '已被取代'),
+              ' ', el('button', { class: 'btn ghost small', type: 'button', on: { click: () => { state.sub.memory = 'facts'; setPage('memory'); setTimeout(() => { const elx = document.getElementById('factSearch'); if (elx) { elx.value = String(f.id); elx.dispatchEvent(new Event('input')); elx.focus(); } }, 300); } } }, '在事实页查看'),
             ));
           }
         } catch (e) {
@@ -658,34 +1136,42 @@
       item.appendChild(head); item.appendChild(body);
       return item;
     }
-    roleSel.addEventListener('change', draw);
-    search.addEventListener('input', draw);
-    const bar = el('div', { class: 'row', style: { marginBottom: '12px' } },
-      roleSel, search,
-      el('span', { class: 'spacer' }),
-      el('span', { class: 'muted' }, `已加载 ${items.length} 条${data.truncated ? '（仅显示最近的部分）' : ''} · 私密/隔离原话不展示`),
-    );
-    swap(seq, el('div', { class: 'card' }, bar, listWrap));
-    draw();
+    let tmr = 0;
+    search.addEventListener('input', () => { clearTimeout(tmr); tmr = setTimeout(load, 300); });
+    roleSel.addEventListener('change', load);
+    await load();
   }
 
-  // 事实（只展示当前有效）
+  // 事实（只展示当前有效；搜索/按层筛选下推到服务端全库）
+  const FACTS_PAGE_LIMIT = 300;
   async function renderFacts(seq) {
-    const data = await apiGet('facts?limit=300');
+    const first = await apiGet(`facts?limit=${FACTS_PAGE_LIMIT}`);
     if (!alive(seq)) return;
     const layerSel = el('select', { class: 'select', style: { width: 'auto' }, 'aria-label': '按层筛选' },
-      el('option', { value: '' }, `全部层（${data.total}）`),
-      ...Object.entries(data.layers || {}).sort().map(([k, v]) => el('option', { value: k }, `${k}（${v}）`)),
+      el('option', { value: '' }, `全部层（${first.total}）`),
+      ...Object.entries(first.layers || {}).sort().map(([k, v]) => el('option', { value: k }, `${k}（${v}）`)),
     );
-    const search = el('input', { class: 'input', type: 'search', placeholder: '搜事实关键字…', style: { maxWidth: '280px' }, 'aria-label': '搜索事实' });
+    const search = el('input', { class: 'input', id: 'factSearch', type: 'search', placeholder: '搜事实关键字（全库检索，或输入 id）…', style: { maxWidth: '280px' }, 'aria-label': '搜索事实' });
+    const info = el('span', { class: 'muted', id: 'factSearchInfo' }, '');
     const listWrap = el('div', { class: 'list' });
-    const facts = data.facts || [];
+    const bar = el('div', { class: 'row', style: { marginBottom: '12px' } }, layerSel, search, el('span', { class: 'spacer' }), info);
+    swap(seq, el('div', { class: 'card' }, bar, listWrap));
 
-    function draw() {
+    let reqSeq = 0;
+    async function load() {
+      const my = ++reqSeq;
+      clear(listWrap); listWrap.appendChild(loadingBox('检索事实…'));
+      const qs = new URLSearchParams({ limit: String(FACTS_PAGE_LIMIT) });
+      const kw = search.value.trim(); const layer = layerSel.value;
+      if (kw) qs.set('q', kw);
+      if (layer) qs.set('layer', layer);
+      let data;
+      try { data = await apiGet('facts?' + qs.toString()); }
+      catch (e) { if (my !== reqSeq || !alive(seq)) return; clear(listWrap); listWrap.appendChild(errorBox(String((e && e.message) || e))); return; }
+      if (my !== reqSeq || !alive(seq)) return;
+      const shown = data.facts || [];
+      info.textContent = `服务端全库检索 · 共 ${data.total} 条有效事实，命中 ${data.matched ?? shown.length} 条${data.truncated ? `（列表上限 ${FACTS_PAGE_LIMIT}，请加关键字/按层缩小）` : ''} · 被取代/缺出处/重复项不展示`;
       clear(listWrap);
-      const kw = search.value.trim().toLowerCase();
-      const layer = layerSel.value;
-      const shown = facts.filter((f) => (!layer || f.layer === layer) && (!kw || f.text.toLowerCase().includes(kw)));
       if (!shown.length) { listWrap.appendChild(emptyBox('没有符合条件的事实', '重复、被取代或缺出处的条目已交给后台整理，不在这里展示。')); return; }
       for (const f of shown) listWrap.appendChild(factItem(f));
     }
@@ -710,9 +1196,14 @@
           if (!d.found) { body.appendChild(emptyBox('未找到这条事实', '')); return; }
           body.appendChild(el('div', { class: 'fact-text' }, d.fact.text));
           body.appendChild(el('div', { class: 'ref-line' }, `id ${d.fact.id} · ${d.fact.layer} · ${fmtTime(d.fact.at)}${d.fact.hasRef ? ` · 出处 ${d.fact.ref}` : ' · 暂无出处'}`));
+          if (d.calibration) body.appendChild(el('div', { class: 'calibration-line' }, calibrationText(d.calibration)));
           if (d.raw) {
-            body.appendChild(el('h4', { class: 'muted', style: { margin: '10px 0 4px' } }, '出处原话（永不改写）'));
+            body.appendChild(el('h4', { class: 'muted', style: { margin: '10px 0 4px' } }, '出处原话（永不改写）',
+              ' ', el('button', { class: 'btn ghost small', type: 'button', id: `gotoRaw-${f.id}`, on: { click: () => { state.sub.memory = 'raw'; setPage('memory'); setTimeout(() => { const elx = document.querySelector('input[aria-label="搜索原话"]'); if (elx) { elx.value = String(d.fact.ref || ''); elx.dispatchEvent(new Event('input')); elx.focus(); } }, 350); } } }, '在原话时间线定位 ↗')));
             body.appendChild(el('div', { class: 'mini' }, el('div', { class: 'muted' }, `${d.raw.who || ''} · ${fmtTime(d.raw.at)}`), el('div', { class: 'raw-text' }, d.raw.text)));
+          } else if (d.fact.hasRef) {
+            body.appendChild(el('h4', { class: 'muted', style: { margin: '10px 0 4px' } }, '出处原话（永不改写）'));
+            body.appendChild(el('div', { class: 'mini muted' }, `出处 ${d.fact.ref} 当前不可见（原话可能属于私密/隔离记录或已被归档），仅展示事实摘要。`));
           }
           if ((d.supersedesChain || []).length) {
             body.appendChild(el('h4', { class: 'muted', style: { margin: '10px 0 4px' } }, '取代链（旧 → 新）'));
@@ -736,76 +1227,666 @@
       item.appendChild(head); item.appendChild(body);
       return item;
     }
-    layerSel.addEventListener('change', draw);
-    search.addEventListener('input', draw);
-    const bar = el('div', { class: 'row', style: { marginBottom: '12px' } },
-      layerSel, search,
-      el('span', { class: 'spacer' }),
-      el('span', { class: 'muted' }, `共 ${data.total} 条有效事实${data.truncated ? '（列表已截断）' : ''} · 被取代/缺出处/重复项不展示`),
-    );
-    swap(seq, el('div', { class: 'card' }, bar, listWrap));
-    draw();
+    let tmr = 0;
+    search.addEventListener('input', () => { clearTimeout(tmr); tmr = setTimeout(load, 300); });
+    layerSel.addEventListener('change', load);
+    await load();
   }
 
-  // 关系图
+  // 记忆库 · 关系图：把旧「记忆年轮」搬进工作台，数据接当前记忆库而不是旧静态页。
+  const RING_LAYERS = {
+    L1: { name: '决定', color: '#ff9f7f', soft: '#fff0e8', ink: '#98523a' },
+    L2: { name: '事实', color: '#ffd479', soft: '#fff6dd', ink: '#8a6518' },
+    L3: { name: '教训', color: '#a8e6a1', soft: '#ebf8e9', ink: '#3f7a3a' },
+    L4: { name: '原则', color: '#9fd0ff', soft: '#e9f3ff', ink: '#356c9f' },
+    L5: { name: '偏好', color: '#d7b3ff', soft: '#f4ebff', ink: '#7048a0' },
+  };
+  const RING_CATS = [
+    { k: '端口与入口', c: '#7fd1ff', re: /端口|入口|7227|18800|5200|5100|网关|反向代理|宿主|转发|监听/i },
+    { k: '插件与配置', c: '#9fb8ff', re: /插件|plugin|bundle|cordis|配置|config|profile|模块|module|yml|yaml|package\.json/i },
+    { k: '进程与服务', c: '#7fe0c0', re: /进程|pid|PID|启动|重启|服务|热重载|stop|process|看门狗/i },
+    { k: '编码与文件', c: '#ffd479', re: /编码|BOM|UTF|乱码|文件|路径|备份|目录|读写|\.py|\.js|\.mjs|\.json/i },
+    { k: '画图与提示词', c: '#ffb0d0', re: /画|图|prompt|LoRA|ckpt|ComfyUI|姿势|表情|出图|lora|seed|cfg/i },
+    { k: '记忆与台账', c: '#c9a6ff', re: /记忆|台账|事实|原文|brain|facts|raw|经验|压缩|摘要|召回/i },
+    { k: '网络与代理', c: '#8fd3ff', re: /代理|proxy|clash|mihomo|节点|订阅|DNS|网络|CDN|机场/i },
+    { k: '雨课堂与刷课', c: '#ffd0a0', re: /雨课堂|刷课|视频|课件|作业|测验|学堂|yuketang/i },
+    { k: '浏览器自动化', c: '#a8e6a1', re: /浏览器|Edge|Chrome|Playwright|CDP|9222|标签页|自动化|iframe/i },
+    { k: '语音与声音', c: '#ffc4a0', re: /语音|TTS|音色|SoVITS|IndexTTS|移调|合成|mp3|silk/i },
+    { k: '他的口味', c: '#ffe08a', re: /喜欢|口味|偏好|难受|哄|抱|亲|爱吃|甜|咸|奶茶|豆腐脑/i },
+    { k: '其它', c: '#93a4b8', re: /$^/ },
+  ];
+  const RING_TZ = 480 * 60000, RING_DAY = 86400000, RING_TAU = Math.PI * 2;
+  const ringDayKey = (ms) => new Date(ms + RING_TZ).toISOString().slice(0, 10);
+  const ringJitter = (s) => { let h = 0; for (const ch of String(s || '')) h = (h * 31 + ch.charCodeAt(0)) % 997; return h / 997 - 0.5; };
+  const ringCat = (text) => { for (let i = 0; i < RING_CATS.length; i++) if (RING_CATS[i].re.test(text)) return i; return RING_CATS.length - 1; };
+  const ringExcerpt = (s, n = 88) => { const t = String(s || '').replace(/\s+/g, ' ').trim(); return t.length > n ? t.slice(0, n) + '…' : t; };
+  function fmtRingTime(item) {
+    if (!item.at) return '—';
+    if (item.dateOnly) return new Date(item.at + RING_TZ).toISOString().slice(0, 10);
+    return fmtTime(item.at);
+  }
+
   async function renderGraph(seq) {
-    const graph = await apiGet('graph?facts=80');
+    const data = await apiGet('rings');
     if (!alive(seq)) return;
-    const side = el('div', { class: 'graph-side' },
-      el('h2', { class: 'card-title' }, '节点统计'),
-    );
-    const c = graph.counts || {};
-    for (const [label, val] of [['原话（被引用）', c.raw], ['有效事实', c.facts], ['规律', c.rules], ['原则', c.principles], ['方法卡', c.cards], ['经验', c.exps], ['日记（天）', c.diaryDays], ['信（封）', c.letters], ['里程碑', c.marks]]) {
-      side.appendChild(el('div', { class: 'mini' }, el('div', { class: 'row between' }, el('span', null, label), el('strong', null, String(val ?? 0)))));
+    const rawData = Array.isArray(data.raw) ? data.raw : [];
+    const facts = Array.isArray(data.facts) ? data.facts : [];
+    const oldFacts = Array.isArray(data.old) ? data.old : [];
+    const marks = Array.isArray(data.marks) ? data.marks : [];
+    if (!rawData.length) {
+      swap(seq, el('div', { class: 'card' }, el('h2', { class: 'card-title' }, '记忆年轮'), emptyBox('还没有可以点亮的星', '等原文轨里有了记录，年轮就会一圈圈长出来。')));
+      return;
     }
-    const card = renderTrackCard(graph, null);
-    // 移除卡片内重复标题
-    swap(seq, el('div', { class: 'graph-wrap' }, card, el('div', { class: 'card' }, side)));
+
+    // ── 几何：一天一圈，话多的那天鼓起来；同一类事实落在同一个扇区。
+    const groups = new Map();
+    for (const r of rawData) {
+      const t = Number(r[0]) || 0; if (!t) continue;
+      const k = ringDayKey(t); if (!groups.has(k)) groups.set(k, []);
+      groups.get(k).push(r);
+    }
+    const dayList = [...groups.keys()].sort();
+    const D = dayList.length;
+    const DAYRISE = Math.min(92, 800 / Math.max(1, D));
+    const TURNS = 0.82, SLICE = RING_TAU / RING_CATS.length, D0 = 2200;
+    const dayInfo = dayList.map((k) => {
+      const arr = groups.get(k);
+      return { k, arr, R: 122 + 205 * Math.sqrt(Math.min(1, arr.length / 420)) };
+    });
+    const dayIndex = new Map(dayList.map((k, i) => [k, i]));
+    const nearestDay = (ms) => {
+      const exact = dayIndex.get(ringDayKey(ms));
+      if (exact !== undefined) return exact;
+      let best = 0, dist = Infinity;
+      for (let i = 0; i < D; i++) { const d = Math.abs(new Date(dayInfo[i].k + 'T00:00:00+08:00').getTime() - ms); if (d < dist) { dist = d; best = i; } }
+      return best;
+    };
+    const rawPts = [];
+    let maxR = 0;
+    for (let di = 0; di < D; di++) {
+      const { k, arr, R } = dayInfo[di];
+      const start = new Date(k + 'T00:00:00+08:00').getTime();
+      const span = Math.max(1, Math.min(RING_DAY, (arr[arr.length - 1][0] - start) + 1));
+      for (let j = 0; j < arr.length; j++) {
+        const r = arr[j];
+        const frac = arr.length > 1 ? Math.max(0, Math.min(1, (r[0] - start) / span)) : 0;
+        const a = di * TURNS * RING_TAU + frac * TURNS * RING_TAU * 0.98;
+        const rr = R * (1 + 0.06 * Math.sin(j * 0.7));
+        maxR = Math.max(maxR, rr);
+        rawPts.push({ x: Math.cos(a) * rr, z: Math.sin(a) * rr, y: (di - (D - 1) / 2) * DAYRISE + (j / arr.length) * DAYRISE * 0.9 - DAYRISE * 0.45, a, di, t: r[0], w: r[1], text: r[2], rid: r[3], uid: r[4] || '' });
+      }
+    }
+    const rawByRef = new Map();
+    rawPts.forEach((p, i) => { if (p.rid) rawByRef.set(String(p.rid), i); if (p.uid) rawByRef.set(String(p.uid), i); });
+    const factPts = facts.map((f, i) => {
+      const di = nearestDay(f.at), base = dayInfo[di], ci = ringCat(f.text);
+      const a = -Math.PI / 2 + ci * SLICE + SLICE * 0.92 * ringJitter(f.id || f.text);
+      const R = base.R + 62 + (ci % 2) * 16 + ringJitter((f.id || '') + 'r') * 30 + ringJitter((f.id || '') + 'R') * 16;
+      maxR = Math.max(maxR, R + 4);
+      return { ...f, x: Math.cos(a) * R, z: Math.sin(a) * R, y: (di - (D - 1) / 2) * DAYRISE + ringJitter((f.id || '') + 'Y') * Math.min(22, DAYRISE * 1.35), a, di, R, ci };
+    });
+    const factById = new Map(factPts.map((p, i) => [String(p.id), i]));
+    const factsByRef = new Map();
+    for (let i = 0; i < factPts.length; i++) {
+      const ri = rawByRef.get(String(factPts[i].ref || ''));
+      factPts[i].refIdx = ri === undefined ? -1 : ri;
+      if (ri !== undefined) { if (!factsByRef.has(ri)) factsByRef.set(ri, []); factsByRef.get(ri).push(i); }
+    }
+    const ghostPts = oldFacts.map((f) => {
+      const di = nearestDay(f.at), base = dayInfo[di], ci = ringCat(f.text);
+      const a = -Math.PI / 2 + ci * SLICE + SLICE * 0.92 * ringJitter((f.id || f.text) + 'g');
+      const R = base.R + 62 + (ci % 2) * 16 + ringJitter((f.id || '') + 'oldr') * 30;
+      const p = { ...f, x: Math.cos(a) * R, z: Math.sin(a) * R, y: (di - (D - 1) / 2) * DAYRISE + ringJitter((f.id || '') + 'oldY') * Math.min(22, DAYRISE * 1.35), a, di, R, ci, refIdx: -1 };
+      const ri = rawByRef.get(String(f.ref || '')); if (ri !== undefined) p.refIdx = ri;
+      return p;
+    });
+    const ghostById = new Map(ghostPts.map((p, i) => [String(p.id), i]));
+    const markPts = marks.map((m, i) => {
+      const di = nearestDay(m.at), base = dayInfo[di], a = di * TURNS * RING_TAU + 1.15 + i * 0.2, R = base.R + 24;
+      return { ...m, x: Math.cos(a) * R, z: Math.sin(a) * R, y: (di - (D - 1) / 2) * DAYRISE, a, di, R };
+    });
+
+    // ── DOM：安静的墨绿阅读卡（沿用总览） + 一块属于记忆自己的深蓝夜空。
+    const stage = el('div', { class: 'ring-stage' });
+    const canvas = el('canvas', { class: 'ring-canvas', tabindex: '0', role: 'img', 'aria-label': `记忆年轮关系图：${rawData.length} 句原话、${facts.length} 条有效事实、${marks.length} 个里程碑` });
+    const tip = el('div', { class: 'ring-tip', hidden: true, role: 'status' });
+    stage.appendChild(canvas); stage.appendChild(tip);
+    stage.appendChild(el('div', { class: 'ring-hud' }, el('strong', null, '记忆年轮'), el('span', null, `${rawData.length} 句原话 · ${facts.length} 条事实 · ${marks.length} 枚里程碑`), el('small', null, `${D} 天，一天一圈 · 圈鼓的地方那天话多`)));
+    stage.appendChild(el('div', { class: 'ring-key-hint' }, '拖 = 转 · 滚轮 = 近 · 双击复位 · 点星珠读全文'));
+    // 角部细刻度罗盘：纯装饰（aria-hidden），只做纸上观测台的方位感，不参与命中
+    (() => {
+      const comp = svgEl('svg', { class: 'ring-compass', viewBox: '0 0 48 48', 'aria-hidden': 'true' });
+      comp.appendChild(svgEl('circle', { cx: 24, cy: 24, r: 20, fill: 'none', stroke: '#9FD0FF', 'stroke-opacity': '.38', 'stroke-width': 1 }));
+      comp.appendChild(svgEl('circle', { cx: 24, cy: 24, r: 13, fill: 'none', stroke: '#9FD0FF', 'stroke-opacity': '.22', 'stroke-width': .8, 'stroke-dasharray': '2 3' }));
+      for (let i = 0; i < 16; i++) {
+        const a = (i / 16) * Math.PI * 2, r1 = i % 4 === 0 ? 15.5 : 17.5, r2 = 20;
+        comp.appendChild(svgEl('line', { x1: 24 + Math.cos(a) * r1, y1: 24 + Math.sin(a) * r1, x2: 24 + Math.cos(a) * r2, y2: 24 + Math.sin(a) * r2, stroke: '#9FD0FF', 'stroke-opacity': i % 4 === 0 ? '.7' : '.4', 'stroke-width': i % 4 === 0 ? 1.2 : .8 }));
+      }
+      comp.appendChild(svgEl('path', { d: 'M24 11l2.2 10.8L24 24l-2.2-2.2z', fill: '#FFD479', 'fill-opacity': '.9' }));
+      comp.appendChild(svgEl('path', { d: 'M24 37l2.2-10.8L24 24l-2.2 2.2z', fill: '#9FD0FF', 'fill-opacity': '.55' }));
+      comp.appendChild(svgEl('circle', { cx: 24, cy: 24, r: 1.4, fill: '#FFF6DE' }));
+      stage.appendChild(comp);
+    })();
+    const reader = el('div', { class: 'orbit-reader ring-reader' });
+
+    let spin = true, showOld = false;
+    let selected = null, selectedDay = D - 1;
+    const spinBtn = el('button', { class: 'ring-tool', type: 'button', 'aria-pressed': 'true', title: '空格键也可以暂停或继续自转' }, '自转 · 开');
+    const oldBtn = el('button', { class: 'ring-tool', type: 'button', 'aria-pressed': 'false', title: '把被取代或归档的旧事实显示成空心珠' }, `旧记录 · ${oldFacts.length}`);
+    const resetBtn = el('button', { class: 'ring-tool ring-reset', type: 'button', title: '回到初始视角并恢复自动旋转' }, '复位');
+    const head = el('div', { class: 'ring-head' },
+      el('h2', { class: 'card-title', style: { margin: '0' } }, '记忆年轮', el('span', { class: 'hint' }, '原话成星，事实成珠；点一颗星，右边读它和它的来处')),
+      el('div', { class: 'ring-tools' }, spinBtn, oldBtn, resetBtn),
+    );
+    const legend = el('div', { class: 'ring-legend' },
+      el('span', { class: 'ring-key' }, el('i', { style: { background: '#7fb2ff' } }), '他说的'),
+      el('span', { class: 'ring-key' }, el('i', { style: { background: '#8fe0c4' } }), '我说的'),
+      el('span', { class: 'ring-key' }, el('i', { class: 'bead', style: { background: '#ffd479' } }), '事实珠'),
+      el('span', { class: 'ring-key' }, el('i', { class: 'star-key' }), '里程碑'),
+      el('span', { class: 'ring-layer-key' }, ...Object.entries(RING_LAYERS).map(([k, v]) => {
+        const n = factPts.filter((f) => (f.layer || 'L2') === k).length;
+        return el('span', { class: 'ring-key' }, el('i', { class: 'bead', style: { background: v.color } }), `${k} ${v.name} · ${n}`);
+      })),
+      el('span', { class: 'ring-note' }, `内圈旧 · 外圈新 · 共 ${D} 圈 · 覆盖全部可见记录；阅读卡里一条原话最多列 8 条关联事实，其余在「事实」页可查`),
+    );
+    const card = el('div', { class: 'card ring-card' }, head, el('div', { class: 'ring-grid' }, stage, reader), legend);
+    swap(seq, card);
+    if (!alive(seq)) return;
+
+    // ── 侧边阅读卡：全文 + 可点的关系，换一颗珠子阅读卡跟着换。
+    const readBadge = (text, color, soft) => {
+      reader.style.setProperty('--dot', color); reader.style.setProperty('--dot-soft', soft);
+      return el('span', { class: 'orbit-layer-badge', style: { background: soft, color: '#34443c' } }, text);
+    };
+    const relButton = (label, text, go) => el('button', { class: 'ring-rel-link', type: 'button', on: { click: go } },
+      el('span', { class: 'ring-rel-kind' }, label), el('span', { class: 'ring-rel-body' }, ringExcerpt(text, 120)));
+    function updateReader() {
+      clear(reader);
+      let badgeText = '', color = '#7fb2ff', soft = '#e8f1ff', text = '', meta = [], rel = [];
+      if (!selected) return;
+      if (selected.kind === 'raw') {
+        const p = rawPts[selected.idx], his = p.w === 1;
+        badgeText = his ? '他的原话' : '我的原话'; color = his ? '#7fb2ff' : '#69cfb4'; soft = his ? '#e8f1ff' : '#e5f8f1';
+        text = p.text; meta = [`时间 · ${fmtRingTime(p)}`, his ? '说话人 · 他' : '说话人 · 我（助手）', p.rid ? `编号 · ${p.rid}` : ''].filter(Boolean);
+        const refs = factsByRef.get(selected.idx) || [];
+        if (refs.length) {
+          rel.push(el('div', { class: 'ring-rel-label' }, `被 ${refs.length} 条有效事实引用`));
+          refs.slice(0, 8).forEach((fi) => { const f = factPts[fi]; rel.push(relButton(`${f.layer} · ${(RING_LAYERS[f.layer] || RING_LAYERS.L2).name}`, f.text, () => select({ kind: 'fact', idx: fi }))); });
+          if (refs.length > 8) rel.push(el('div', { class: 'ring-rel-more' }, `还有 ${refs.length - 8} 条，点上面任意一条可在年轮上继续看。`));
+        } else rel.push(el('div', { class: 'ring-rel-empty' }, '这句话暂时没有被有效事实引用，是一颗自由的原话星。'));
+      } else if (selected.kind === 'fact') {
+        const p = factPts[selected.idx], L = RING_LAYERS[p.layer] || RING_LAYERS.L2;
+        badgeText = `${p.layer} · ${L.name}`; color = L.color; soft = L.soft;
+        text = p.text; meta = [`时间 · ${fmtRingTime(p)}`, `层级 · ${p.layer} · ${L.name}`, `扇区 · ${RING_CATS[p.ci].k}`];
+        if (p.refIdx >= 0) rel.push(relButton('出自原话', rawPts[p.refIdx].text, () => select({ kind: 'raw', idx: p.refIdx })));
+        else if (p.ref) rel.push(el('div', { class: 'ring-rel-empty' }, `标了出处 ${p.ref}，对应的原话不在当前可见的记录里。`));
+        if (p.supersedes) {
+          if (ghostById.has(String(p.supersedes))) { const gi = ghostById.get(String(p.supersedes)); rel.push(relButton('取代了旧记录', ghostPts[gi].text, () => { setOld(true); select({ kind: 'old', idx: gi }); })); }
+          else rel.push(el('div', { class: 'ring-rel-empty' }, `取代了旧记录 ${p.supersedes}（那条不在当前可见记录里）。`));
+        }
+        if (!rel.length) rel.push(el('div', { class: 'ring-rel-empty' }, '独立留存的记录，暂无引用或取代关系。'));
+      } else if (selected.kind === 'old') {
+        const p = ghostPts[selected.idx], L = RING_LAYERS[p.layer] || RING_LAYERS.L2;
+        badgeText = `${p.layer} · 旧记录`; color = '#b9a486'; soft = '#f4eee3';
+        text = p.text; meta = [`时间 · ${fmtRingTime(p)}`, `层级 · ${p.layer} · ${L.name}`, '状态 · 已被取代或归档（旧条目保留可回查）'];
+        if (p.by && factById.has(String(p.by))) { const fi = factById.get(String(p.by)); rel.push(relButton('被这条新记录取代', factPts[fi].text, () => select({ kind: 'fact', idx: fi }))); }
+        if (p.refIdx >= 0) rel.push(relButton('它曾引用的原话', rawPts[p.refIdx].text, () => select({ kind: 'raw', idx: p.refIdx })));
+        if (!rel.length) rel.push(el('div', { class: 'ring-rel-empty' }, '旧条目只留痕，不再被检索为有效事实。'));
+      } else {
+        const p = markPts[selected.idx];
+        badgeText = `里程碑 · ${p.kind}`; color = '#f0bb3e'; soft = '#fff4cf';
+        text = p.text; meta = [`时间 · ${fmtRingTime(p)}`, `类别 · ${p.kind}`, '白核金环 · 永不衰减的标记'];
+        rel.push(el('div', { class: 'ring-rel-empty' }, '里程碑是自己的一束光，不挂在事实引用链上。'));
+      }
+      const relBox = el('div', { class: 'orbit-reader-rel ring-reader-rel' }, ...rel);
+      reader.appendChild(el('div', { class: 'orbit-reader-head' }, el('span', { class: 'orbit-eyebrow' }, '选中的记忆'), readBadge(badgeText, color, soft), el('span', { class: 'orbit-reader-hint' }, '点年轮上的星珠切换')));
+      reader.appendChild(el('div', { class: 'orbit-reader-text ring-reader-text' }, text));
+      reader.appendChild(relBox);
+      reader.appendChild(el('div', { class: 'orbit-reader-meta' }, ...meta.map((m) => el('span', null, m))));
+    }
+    function select(hit) {
+      selected = hit;
+      const list = hit.kind === 'raw' ? rawPts : hit.kind === 'fact' ? factPts : hit.kind === 'old' ? ghostPts : markPts;
+      selectedDay = list[hit.idx] ? list[hit.idx].di : D - 1;
+      updateReader();
+    }
+    if (factPts.length) select({ kind: 'fact', idx: factPts.length - 1 });
+    else if (marks.length) select({ kind: 'mark', idx: marks.length - 1 });
+    else select({ kind: 'raw', idx: rawPts.length - 1 });
+    function setOld(on) {
+      showOld = !!on; oldBtn.setAttribute('aria-pressed', showOld ? 'true' : 'false');
+      oldBtn.textContent = showOld ? `旧记录 · ${oldFacts.length} · 开` : `旧记录 · ${oldFacts.length}`;
+      // 把历史回声收起时，别让阅读卡停在一颗已经看不见的旧珠上。
+      if (!showOld && selected && selected.kind === 'old') {
+        const old = ghostPts[selected.idx];
+        if (old && old.by && factById.has(String(old.by))) select({ kind: 'fact', idx: factById.get(String(old.by)) });
+        else if (factPts.length) select({ kind: 'fact', idx: factPts.length - 1 });
+      }
+    }
+    oldBtn.addEventListener('click', () => setOld(!showOld));
+    spinBtn.addEventListener('click', () => { spin = !spin; spinBtn.setAttribute('aria-pressed', spin ? 'true' : 'false'); spinBtn.textContent = spin ? '自转 · 开' : '已暂停'; });
+
+    // ── Canvas 夜空：预渲染底图；年轮、事实珠、连线每帧按视角投影。
+    const g = canvas.getContext('2d');
+    let W = 0, H = 0, dpr = 1, sky = null, zoom = 0.6;
+    let yaw = 0.72, pitch = -0.16, panX = 0, panY = 0;
+    const fitZoom = (w, h) => Math.max(0.12, Math.min(1.25, Math.min((h * 0.44) / Math.max(60, ((D - 1) * DAYRISE + DAYRISE * 1.6) / 2), (w * 0.44) / Math.max(220, maxR + 26))));
+    function paintSky() {
+      sky = document.createElement('canvas'); sky.width = Math.max(1, Math.round(W * dpr)); sky.height = Math.max(1, Math.round(H * dpr));
+      const c = sky.getContext('2d'); c.setTransform(dpr, 0, 0, dpr, 0, 0);
+      const bg = c.createLinearGradient(0, 0, 0, H);
+      bg.addColorStop(0, '#060a19'); bg.addColorStop(0.46, '#0a1226'); bg.addColorStop(0.78, '#17172a'); bg.addColorStop(1, '#2a1e20');
+      c.fillStyle = bg; c.fillRect(0, 0, W, H);
+      let glow = c.createRadialGradient(W * 0.26, H * 0.24, 0, W * 0.26, H * 0.24, Math.max(W, H) * 0.68);
+      glow.addColorStop(0, 'rgba(66,122,220,.16)'); glow.addColorStop(0.55, 'rgba(56,104,180,.045)'); glow.addColorStop(1, 'rgba(0,0,0,0)'); c.fillStyle = glow; c.fillRect(0, 0, W, H);
+      glow = c.createRadialGradient(W * 0.7, H * 0.82, 0, W * 0.7, H * 0.82, Math.max(W, H) * 0.62);
+      glow.addColorStop(0, 'rgba(230,158,92,.105)'); glow.addColorStop(1, 'rgba(0,0,0,0)'); c.fillStyle = glow; c.fillRect(0, 0, W, H);
+      // 淡星云：三团很轻的靛/青/紫雾，只增加一点观测台的呼吸感
+      glow = c.createRadialGradient(W * 0.52, H * 0.44, 0, W * 0.52, H * 0.44, Math.max(W, H) * 0.42);
+      glow.addColorStop(0, 'rgba(120,150,255,.075)'); glow.addColorStop(0.6, 'rgba(90,120,220,.028)'); glow.addColorStop(1, 'rgba(0,0,0,0)'); c.fillStyle = glow; c.fillRect(0, 0, W, H);
+      glow = c.createRadialGradient(W * 0.18, H * 0.7, 0, W * 0.18, H * 0.7, Math.max(W, H) * 0.34);
+      glow.addColorStop(0, 'rgba(120,220,200,.05)'); glow.addColorStop(1, 'rgba(0,0,0,0)'); c.fillStyle = glow; c.fillRect(0, 0, W, H);
+      glow = c.createRadialGradient(W * 0.86, H * 0.2, 0, W * 0.86, H * 0.2, Math.max(W, H) * 0.3);
+      glow.addColorStop(0, 'rgba(190,140,255,.045)'); glow.addColorStop(1, 'rgba(0,0,0,0)'); c.fillStyle = glow; c.fillRect(0, 0, W, H);
+      let seed = 73939133;
+      const rnd = () => { seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0; return seed / 4294967296; };
+      c.fillStyle = '#edf4ff';
+      for (let i = 0; i < Math.round(W * H / 5200); i++) {
+        const x = rnd() * W, y = rnd() * H, r = rnd() < 0.88 ? rnd() * 0.9 + 0.25 : rnd() * 1.45 + 0.7;
+        c.globalAlpha = (rnd() * 0.42 + 0.12) * (1 - y / H * 0.42); c.beginPath(); c.arc(x, y, r, 0, RING_TAU); c.fill();
+      }
+      c.globalAlpha = 1;
+    }
+    function resize() {
+      const rect = canvas.getBoundingClientRect();
+      W = Math.max(280, Math.round(rect.width || stage.clientWidth || 520)); H = Math.max(300, Math.round(rect.height || stage.clientHeight || 580));
+      dpr = Math.min(2, window.devicePixelRatio || 1);
+      canvas.width = Math.round(W * dpr); canvas.height = Math.round(H * dpr);
+      paintSky(); zoom = fitZoom(W, H);
+    }
+    resize();
+    const rawN = rawPts.length, rawX = new Float32Array(rawN), rawY = new Float32Array(rawN), rawS = new Float32Array(rawN);
+    function projected(p, cy, sy, cp, sp) {
+      const x = p.x * cy - p.z * sy, z0 = p.x * sy + p.z * cy;
+      const y = p.y * cp - z0 * sp, z = p.y * sp + z0 * cp;
+      const s = (D0 / zoom) / ((D0 / zoom) + z);
+      return { x: W / 2 + panX + x * s * zoom, y: H / 2 + panY + y * s * zoom, z, s };
+    }
+    function screenPositions() {
+      const obj = { cy: Math.cos(yaw), sy: Math.sin(yaw), cp: Math.cos(pitch), sp: Math.sin(pitch) };
+      for (let i = 0; i < rawN; i++) { const p = rawPts[i], q = projected(p, obj.cy, obj.sy, obj.cp, obj.sp); rawX[i] = q.x; rawY[i] = q.y; rawS[i] = q.s; }
+      obj.f = factPts.map((p) => projected(p, obj.cy, obj.sy, obj.cp, obj.sp));
+      obj.g = ghostPts.map((p) => projected(p, obj.cy, obj.sy, obj.cp, obj.sp));
+      obj.m = markPts.map((p) => projected(p, obj.cy, obj.sy, obj.cp, obj.sp));
+      return obj;
+    }
+    // 命中测试只依赖当前投影和指针位置，不能依赖上一帧的 hover：
+    // 按住鼠标时 draw() 不计算悬停，快速点击的 pointerup 读到的 hover 可能是 null。
+    function hitAt(px, py, view) {
+      let best = null, score = 1;
+      for (let i = 0; i < rawN; i++) { const dx = rawX[i] - px, dy = rawY[i] - py, d = dx * dx + dy * dy; if (d < 8.5 * 8.5) { const sc = d / (8.5 * 8.5); if (sc < score) { score = sc; best = { kind: 'raw', idx: i, x: rawX[i], y: rawY[i] }; } } }
+      for (let i = 0; i < factPts.length; i++) { const dx = view.f[i].x - px, dy = view.f[i].y - py, d = dx * dx + dy * dy; if (d < 10.5 * 10.5) { const sc = d / (10.5 * 10.5) * 0.92; if (sc < score) { score = sc; best = { kind: 'fact', idx: i, x: view.f[i].x, y: view.f[i].y }; } } }
+      if (showOld) for (let i = 0; i < ghostPts.length; i++) { const dx = view.g[i].x - px, dy = view.g[i].y - py, d = dx * dx + dy * dy; if (d < 9 * 9) { const sc = d / 81 * 0.95; if (sc < score) { score = sc; best = { kind: 'old', idx: i, x: view.g[i].x, y: view.g[i].y }; } } }
+      for (let i = 0; i < markPts.length; i++) { const dx = view.m[i].x - px, dy = view.m[i].y - py, d = dx * dx + dy * dy; if (d < 15 * 15) { const sc = d / 225 * 0.75; if (sc < score) { score = sc; best = { kind: 'mark', idx: i, x: view.m[i].x, y: view.m[i].y }; } } }
+      return best;
+    }
+    const pointer = { x: -999, y: -999, inside: false, down: false, pan: false, lastX: 0, lastY: 0, moved: false };
+    let hover = null, hoverKey = '', last = performance.now();
+    function setTip(hit, x, y) {
+      if (!hit) { if (hoverKey !== '') { tip.hidden = true; hoverKey = ''; } return; }
+      const key = hit.kind + ':' + hit.idx;
+      if (key !== hoverKey) {
+        hoverKey = key; clear(tip);
+        let tag = '', text = '', color = '#9fd0ff';
+        if (hit.kind === 'raw') { const p = rawPts[hit.idx]; tag = p.w === 1 ? '他的原话' : '我的原话'; text = p.text; color = p.w === 1 ? '#7fb2ff' : '#8fe0c4'; }
+        else if (hit.kind === 'fact') { const p = factPts[hit.idx], L = RING_LAYERS[p.layer] || RING_LAYERS.L2; tag = `${p.layer} · ${L.name}`; text = p.text; color = L.color; }
+        else if (hit.kind === 'old') { const p = ghostPts[hit.idx]; tag = '旧记录 · 已被取代'; text = p.text; color = '#cbb798'; }
+        else { const p = markPts[hit.idx]; tag = `里程碑 · ${p.kind}`; text = p.text; color = '#ffd65c'; }
+        tip.appendChild(el('span', { class: 'ring-tip-kind', style: { color } }, tag));
+        tip.appendChild(el('span', { class: 'ring-tip-text' }, ringExcerpt(text, 110)));
+        tip.appendChild(el('span', { class: 'ring-tip-more' }, '点击读全文 →'));
+        tip.hidden = false;
+      }
+      const tw = tip.offsetWidth || 240, th = tip.offsetHeight || 62;
+      tip.style.left = Math.max(10, Math.min(W - tw - 10, x + 16)) + 'px';
+      tip.style.top = Math.max(10, Math.min(H - th - 10, y + 16)) + 'px';
+    }
+    function draw(now) {
+      if (!alive(seq) || !W || !H) return;
+      const dt = Math.min(64, Math.max(0, now - last)); last = now;
+      if (spin && !pointer.down) yaw += dt * 0.000105;
+      g.setTransform(dpr, 0, 0, dpr, 0, 0); g.globalAlpha = 1; g.clearRect(0, 0, W, H); g.drawImage(sky, 0, 0, W, H);
+      const view = screenPositions();
+      const { cy, sy, cp, sp, f: F, g: G, m: M } = view;
+      const rot = { cy, sy, cp, sp };
+      // 每几圈画一条若隐若现的轨道线；选中记录所在的那天泛暖光。
+      const step = Math.max(1, Math.round(D / 9));
+      for (let di = 0; di < D; di++) {
+        if (di % step !== 0 && di !== selectedDay) continue;
+        const info = dayInfo[di]; g.beginPath();
+        for (let k = 0; k <= 72; k++) { const a = k / 72 * RING_TAU, q = projected({ x: Math.cos(a) * info.R, z: Math.sin(a) * info.R, y: (di - (D - 1) / 2) * DAYRISE }, cy, sy, cp, sp); k ? g.lineTo(q.x, q.y) : g.moveTo(q.x, q.y); }
+        g.strokeStyle = di === selectedDay ? 'rgba(255,209,125,.25)' : 'rgba(125,164,232,.085)'; g.lineWidth = di === selectedDay ? 1.15 : 0.85; g.stroke();
+        if (di % step === 0) {
+          const a = di * TURNS * RING_TAU + 0.35, q = projected({ x: Math.cos(a) * (info.R + 52), z: Math.sin(a) * (info.R + 52), y: (di - (D - 1) / 2) * DAYRISE }, cy, sy, cp, sp);
+          g.fillStyle = 'rgba(155,180,226,.5)'; g.font = '10px "Microsoft YaHei UI",sans-serif'; g.textAlign = 'center'; g.textBaseline = 'middle'; g.fillText(dayList[di].slice(5), q.x, q.y);
+        }
+      }
+      // 分类扇区：细放射线 + 外圈抽屉名。
+      const midDi = Math.round((D - 1) / 2), labR = maxR + 28;
+      g.save();
+      for (let ci = 0; ci < RING_CATS.length; ci++) {
+        const a0 = -Math.PI / 2 + ci * SLICE - SLICE / 2;
+        g.beginPath();
+        for (let t = 0; t <= 8; t++) { const RR = 118 + t * (maxR - 118) / 8, q = projected({ x: Math.cos(a0) * RR, z: Math.sin(a0) * RR, y: 0 }, cy, sy, cp, sp); t ? g.lineTo(q.x, q.y) : g.moveTo(q.x, q.y); }
+        g.strokeStyle = 'rgba(130,164,230,.075)'; g.lineWidth = 0.8; g.stroke();
+        const aL = -Math.PI / 2 + ci * SLICE, q = projected({ x: Math.cos(aL) * labR, z: Math.sin(aL) * labR, y: 0 }, cy, sy, cp, sp), cat = RING_CATS[ci];
+        g.globalAlpha = 0.7; g.fillStyle = cat.c; g.font = '10px "Microsoft YaHei UI",sans-serif'; g.textAlign = 'center'; g.textBaseline = 'middle'; g.fillText(cat.k, q.x, q.y);
+      }
+      g.restore();
+      // 原话：蓝是他，青是我。分两批画，远近只做很轻的虚实变化。
+      const pHis = new Path2D(), pMe = new Path2D();
+      for (let i = 0; i < rawN; i++) {
+        const p = rawPts[i], x = rawX[i], y = rawY[i], r = Math.max(0.85, 1.5 * rawS[i]), path = p.w === 1 ? pHis : pMe;
+        path.moveTo(x + r, y); path.arc(x, y, r, 0, RING_TAU);
+      }
+      g.fillStyle = 'rgba(132,184,255,.48)'; g.fill(pHis);
+      g.fillStyle = 'rgba(142,226,198,.42)'; g.fill(pMe);
+      // 事实到原话的细丝：不抢珠子的光，只有凑近时才亮。
+      const threads = new Path2D();
+      for (let i = 0; i < factPts.length; i++) { const p = factPts[i]; if (p.refIdx < 0) continue; threads.moveTo(F[i].x, F[i].y); threads.lineTo(rawX[p.refIdx], rawY[p.refIdx]); }
+      g.strokeStyle = 'rgba(255,172,204,.009)'; g.lineWidth = 0.45; g.stroke(threads);
+      // 历史回声：默认收起来；打开时是淡金色空心珠。
+      if (showOld) { g.strokeStyle = 'rgba(255,224,170,.27)'; g.lineWidth = 0.9; for (let i = 0; i < ghostPts.length; i++) { const q = G[i], r = Math.max(1.15, 1.65 * q.s); g.beginPath(); g.arc(q.x, q.y, r, 0, RING_TAU); g.stroke(); } }
+      // 有效事实珠：按层级颜色成批点亮，内层轻微光晕只留给稀有层。
+      for (const [layer, L] of Object.entries(RING_LAYERS)) {
+        const path = new Path2D(); let count = 0;
+        for (let i = 0; i < factPts.length; i++) { const p = factPts[i]; if ((p.layer || 'L2') !== layer) continue; const q = F[i], r = Math.max(1.15, 1.75 * q.s); path.moveTo(q.x + r, q.y); path.arc(q.x, q.y, r, 0, RING_TAU); count++; }
+        if (count) { g.fillStyle = L.color; g.globalAlpha = 0.95; g.fill(path); }
+      }
+      g.globalAlpha = 1;
+      // 里程碑：白核、金环、四射微光，和事实珠分开。
+      for (let i = 0; i < markPts.length; i++) {
+        const q = M[i], r = 4.4 * q.s;
+        g.strokeStyle = 'rgba(255,214,92,.9)'; g.lineWidth = 1.35;
+        for (let k = 0; k < 4; k++) { const a = k * Math.PI / 2 + now / 9000, ca = Math.cos(a), sa = Math.sin(a); g.beginPath(); g.moveTo(q.x + ca * r * 1.55, q.y + sa * r * 1.55); g.lineTo(q.x + ca * r * 4.4, q.y + sa * r * 4.4); g.stroke(); }
+        g.strokeStyle = 'rgba(255,214,92,.95)'; g.lineWidth = 1.45; g.beginPath(); g.arc(q.x, q.y, r * 1.1, 0, RING_TAU); g.stroke();
+        g.globalAlpha = 0.18; g.fillStyle = '#ffd65c'; g.beginPath(); g.arc(q.x, q.y, r * 3.3, 0, RING_TAU); g.fill(); g.globalAlpha = 1;
+        g.fillStyle = '#fffdf4'; g.beginPath(); g.arc(q.x, q.y, r * 0.62, 0, RING_TAU); g.fill();
+      }
+
+      // ── 命中：优先认星珠，再认事实和原话；命中后画高亮连线。
+      const best = pointer.inside && !pointer.moved && !pointer.down ? hitAt(pointer.x, pointer.y, view) : null;
+      hover = best;
+      function ringAt(x, y, r, color, width) { g.strokeStyle = color; g.lineWidth = width; g.beginPath(); g.arc(x, y, r, 0, RING_TAU); g.stroke(); }
+      // 选中的链始终亮着；悬停另一颗时临时提亮它自己的关系。
+      if (selected) {
+        if (selected.kind === 'fact') {
+          const p = factPts[selected.idx], q = F[selected.idx];
+          if (p.refIdx >= 0) { g.strokeStyle = 'rgba(255,172,204,.76)'; g.lineWidth = 1.25; g.beginPath(); g.moveTo(q.x, q.y); g.lineTo(rawX[p.refIdx], rawY[p.refIdx]); g.stroke(); ringAt(rawX[p.refIdx], rawY[p.refIdx], 5.2, 'rgba(255,224,235,.92)', 1.25); }
+          if (p.supersedes && ghostById.has(String(p.supersedes)) && showOld) { const gi = ghostById.get(String(p.supersedes)); g.strokeStyle = 'rgba(255,194,120,.8)'; g.lineWidth = 1.15; g.beginPath(); g.moveTo(q.x, q.y); g.lineTo(G[gi].x, G[gi].y); g.stroke(); }
+          ringAt(q.x, q.y, 8.2, 'rgba(255,248,220,.95)', 1.4);
+          g.save(); g.setLineDash([3, 4]); ringAt(q.x, q.y, 12.6, 'rgba(255,248,220,.5)', 1); g.restore();
+        } else if (selected.kind === 'raw') {
+          for (const fi of (factsByRef.get(selected.idx) || []).slice(0, 24)) { g.strokeStyle = 'rgba(255,182,208,.43)'; g.lineWidth = 0.95; g.beginPath(); g.moveTo(rawX[selected.idx], rawY[selected.idx]); g.lineTo(F[fi].x, F[fi].y); g.stroke(); ringAt(F[fi].x, F[fi].y, 5.3, 'rgba(255,221,234,.78)', 1); }
+          ringAt(rawX[selected.idx], rawY[selected.idx], 7.2, rawPts[selected.idx].w === 1 ? 'rgba(186,222,255,.97)' : 'rgba(180,255,231,.97)', 1.5);
+          g.save(); g.setLineDash([3, 4]); ringAt(rawX[selected.idx], rawY[selected.idx], 11.4, rawPts[selected.idx].w === 1 ? 'rgba(186,222,255,.5)' : 'rgba(180,255,231,.5)', 1); g.restore();
+        } else if (selected.kind === 'old' && showOld) ringAt(G[selected.idx].x, G[selected.idx].y, 6.5, 'rgba(255,224,170,.95)', 1.25);
+        else ringAt(M[selected.idx].x, M[selected.idx].y, 13, 'rgba(255,238,180,.95)', 1.25);
+      }
+      if (best && (!selected || best.kind !== selected.kind || best.idx !== selected.idx)) {
+        ringAt(best.x, best.y, best.kind === 'raw' ? 6 : 8, 'rgba(255,255,255,.92)', 1.2);
+        g.save(); g.globalAlpha = .38; ringAt(best.x, best.y, best.kind === 'raw' ? 9.4 : 11.6, 'rgba(255,224,150,.9)', .9); g.restore();
+      }
+      setTip(best, best ? best.x : 0, best ? best.y : 0);
+      canvas.style.cursor = pointer.down ? (pointer.pan ? 'grabbing' : 'grabbing') : best ? 'pointer' : 'grab';
+    }
+    let raf = 0, running = true;
+    function loop(now) { if (!running || !alive(seq)) return; draw(now); raf = requestAnimationFrame(loop); }
+    raf = requestAnimationFrame(loop);
+    stopActiveRings = () => { running = false; cancelAnimationFrame(raf); observer.disconnect(); };
+
+    // ── 鼠标 / 触控：拖拽旋转，滚轮缩放，双击复位；键盘也能玩。
+    const local = (e) => { const r = canvas.getBoundingClientRect(); return { x: (e.clientX - r.left) * (W / r.width), y: (e.clientY - r.top) * (H / r.height) }; };
+    canvas.addEventListener('pointerdown', (e) => { canvas.focus({ preventScroll: true }); const p = local(e); pointer.x = p.x; pointer.y = p.y; pointer.inside = true; pointer.down = true; pointer.moved = false; pointer.pan = e.button === 2 || e.shiftKey; pointer.lastX = e.clientX; pointer.lastY = e.clientY; try { canvas.setPointerCapture(e.pointerId); } catch {} if (e.button === 2) e.preventDefault(); });
+    canvas.addEventListener('pointermove', (e) => {
+      const p = local(e); pointer.x = p.x; pointer.y = p.y; pointer.inside = true;
+      if (!pointer.down) return;
+      const dx = e.clientX - pointer.lastX, dy = e.clientY - pointer.lastY; pointer.lastX = e.clientX; pointer.lastY = e.clientY;
+      if (Math.abs(dx) + Math.abs(dy) > 0) pointer.moved = true;
+      if (pointer.pan) { panX += dx; panY += dy; }
+      else { yaw += dx * 0.006; pitch = Math.max(-1.2, Math.min(1.2, pitch + dy * 0.004)); if (spin && Math.abs(dx) + Math.abs(dy) > 0) { spin = false; spinBtn.setAttribute('aria-pressed', 'false'); spinBtn.textContent = '已暂停'; } }
+    });
+    const endPointer = (e) => { if (!pointer.down) return; pointer.down = false; pointer.moved = false; try { canvas.releasePointerCapture(e.pointerId); } catch {} };
+    canvas.addEventListener('pointerup', (e) => {
+      const wasMoved = pointer.moved; endPointer(e);
+      if (!wasMoved) {
+        const p = local(e); pointer.x = p.x; pointer.y = p.y; pointer.inside = true;
+        const hit = hitAt(p.x, p.y, screenPositions());
+        if (hit) select({ kind: hit.kind, idx: hit.idx });
+      }
+    });
+    canvas.addEventListener('pointercancel', endPointer);
+    canvas.addEventListener('pointerleave', () => { pointer.inside = false; pointer.x = pointer.y = -999; });
+    canvas.addEventListener('contextmenu', (e) => e.preventDefault());
+    canvas.addEventListener('dblclick', () => { resetView(); });
+    canvas.addEventListener('wheel', (e) => { e.preventDefault(); zoom = Math.max(fitZoom(W, H) * 0.48, Math.min(3.4, zoom * (e.deltaY > 0 ? 0.92 : 1.08))); }, { passive: false });
+    function resetView() { yaw = 0.72; pitch = -0.16; zoom = fitZoom(W, H); panX = 0; panY = 0; spin = true; spinBtn.setAttribute('aria-pressed', 'true'); spinBtn.textContent = '自转 · 开'; }
+    resetBtn.addEventListener('click', resetView);
+    canvas.addEventListener('keydown', (e) => {
+      if (e.key === ' ' || e.code === 'Space') { e.preventDefault(); spinBtn.click(); }
+      else if (e.key === 'r' || e.key === 'R') resetView();
+      else if (e.key === 'ArrowLeft') { e.preventDefault(); yaw -= 0.12; }
+      else if (e.key === 'ArrowRight') { e.preventDefault(); yaw += 0.12; }
+      else if (e.key === 'ArrowUp') { e.preventDefault(); pitch = Math.max(-1.2, pitch - 0.08); }
+      else if (e.key === 'ArrowDown') { e.preventDefault(); pitch = Math.min(1.2, pitch + 0.08); }
+      else if (e.key === '+' || e.key === '=') { e.preventDefault(); zoom = Math.min(3.4, zoom * 1.1); }
+      else if (e.key === '-' || e.key === '_') { e.preventDefault(); zoom = Math.max(fitZoom(W, H) * 0.48, zoom / 1.1); }
+    });
+    let resizeTimer = 0;
+    const ro = new ResizeObserver(() => { clearTimeout(resizeTimer); resizeTimer = setTimeout(() => { if (alive(seq)) resize(); }, 120); });
+    ro.observe(stage);
+    const observer = { disconnect: () => { ro.disconnect(); clearTimeout(resizeTimer); } };
   }
 
   // ══════════════════════════════════════════════════════════
-  // 自动整理（只读）
+  // 自动整理（状态 + 真实操作入口 + 模型归纳设置 + 日志）
   // ══════════════════════════════════════════════════════════
-  async function renderOrganize(seq, sub) {
-    const data = await apiGet('organize');
-    if (!alive(seq)) return;
+  const ORG_THEMES = ['端口与入口', '插件与配置', '记忆与台账', '画图与提示词', '进程与服务', '网络与代理', '浏览器自动化', '语音与声音', '编码与文件', '雨课堂与刷课', '其它'];
+  let orgFlash = null; // 操作完成后刷新页面时保留一条结果提示
+  function takeFlash() { const f = orgFlash; orgFlash = null; return f; }
+  function availRow(label, a) {
+    const on = !!(a && a.enabled);
+    return el('div', { class: 'avail-row' },
+      el('span', { class: 'avail-label' }, label),
+      el('span', { class: `badge ${on ? 'ok' : 'muted'}` }, on ? '可用' : '不可用'),
+      el('span', { class: 'avail-text' }, (a && a.text) || ''),
+      (!on && a && a.reason) ? el('span', { class: 'avail-reason' }, `原因：${a.reason}`) : null,
+    );
+  }
+  // 今日整理台：三枚小灯（拾取原话 → 模型/规则候选 → 人审入册），亮起由真实配置决定
+  function orgFlowCard(data, candCount) {
     const mode = data.mode || {};
+    const av = data.availability || {};
     const rs = data.reflectState || {};
-    const log = data.log || [];
-    const statusCard = el('div', { class: 'card' },
-      el('h2', { class: 'card-title' }, '运行状态', el('span', { class: 'hint' }, '只读 · 无需人工处理待办')),
-      el('dl', { class: 'kv' },
-        el('dt', null, '反思模式'), el('dd', null, mode.reflectText || '本地规则'),
-        el('dt', null, '归纳模式'), el('dd', null,
-          mode.distillText || '模型模式',
-          ' ',
-          mode.distillKeyAvailable ? el('span', { class: 'badge ok' }, '已配置模型 Key') : el('span', { class: 'badge warn' }, '未配置模型 Key（不可用）'),
-          mode.distillModuleEnabled === false ? el('span', { class: 'badge muted', style: { marginLeft: '6px' } }, '自动归纳模块已关闭') : null,
-        ),
-        el('dt', null, '可用性'), el('dd', null, data.available ? '本地整理可用；模型归纳需配置 Key' : '不可用'),
-        el('dt', null, '自动反思'), el('dd', null, mode.reflectAuto ? '已开启' : '已关闭'),
-        el('dt', null, '今日次数/限额'), el('dd', null, `反思 ${rs.completedToday ?? 0} / ${rs.maxPerDay ?? '—'}`),
-        el('dt', null, '最近结果'), el('dd', null,
-          rs.lastRun ? `${fmtTime(rs.lastRun.at || rs.lastRun)} ${typeof rs.lastRun === 'object' ? `· 模式 ${rs.lastRun.mode || '—'} · 产出 ${rs.lastRun.count ?? 0} 条` : ''}` : '暂无记录',
-        ),
-        el('dt', null, '待合并对'), el('dd', null, data.pending ? `${data.pending.pairs} 组重复（仅供后台整理，不在界面处理）` : '—'),
-        el('dt', null, '日志文件'), el('dd', { class: 'mono break' }, data.logFile || '—'),
+    const reflectOn = !!(av.localReflect && av.localReflect.enabled);
+    const pickLit = reflectOn || !!(av.manualDistill && av.manualDistill.enabled);
+    const candLit = !!(av.manualDistill && av.manualDistill.enabled) || !!(av.autoDistill && av.autoDistill.enabled);
+    const reviewLit = candCount > 0 || (rs.lastRun && Number(rs.lastRun.count) > 0);
+    const step = (lit, ico, title, sub) => el('div', { class: 'flow-step' + (lit ? ' lit' : '') },
+      el('div', { class: 'flow-top' }, el('span', { class: 'lamp', 'aria-hidden': 'true' }), icon(ico, 16), title),
+      el('div', { class: 'flow-sub' }, sub),
+    );
+    const noModel = !mode.distillKeyAvailable;
+    return el('div', { class: 'card' },
+      el('h2', { class: 'card-title' }, '今日整理台', el('span', { class: 'hint' }, '灯亮 = 这一步当前真的可用；全由真实配置决定')),
+      el('div', { class: 'org-flow', role: 'group', 'aria-label': '整理流程三步' },
+        step(pickLit, 'doc', '① 拾取原话', pickLit ? '本地规则 / 模型均可拾取' : '尚未就绪'),
+        step(candLit, 'flame', '② 生成候选', candLit ? '可手动归纳或已开自动候选' : (noModel ? '还没选模型服务；纸笔整理照常可用' : '可在下方开启')),
+        step(reviewLit, 'check', '③ 人审入册', candCount > 0 ? `待审候选 ${candCount} 条，等你定夺` : '升格后才会进入上下文'),
       ),
     );
+  }
+
+  // 候选稿笺：像一叠待审稿笺（层彩细条 + 触发来源 + 可展开全文 + 主操作「收入记忆册」/ 克制「让它飘走」）
+  function candidatesBlock(items, opts) {
+    const o = opts || {};
+    const candMsg = el('div', { class: 'distill-msg', id: 'orgCandMsg', role: 'status', 'aria-live': 'polite', hidden: true });
+    const setMsg = (node, text, kind) => { node.textContent = text || ''; node.className = 'distill-msg' + (kind ? ' ' + kind : ''); node.hidden = !text; };
+    const done = (text, kind) => { orgFlash = { text, kind: kind || 'ok' }; renderPage(); };
+    const rows = [];
+    for (const it of items) {
+      const promoteBtn = el('button', { class: 'btn primary small', type: 'button', id: `orgPromote-${it.slug}`, 'aria-label': `收入记忆册：升格候选 ${it.slug}` }, '收入记忆册');
+      const undoBtn = el('button', { class: 'btn text-danger small', type: 'button', id: `orgUndo-${it.slug}`, 'aria-label': `让它飘走：撤销候选 ${it.slug}`, title: '让它飘走 = 撤销这条候选（删除候选文件，不进入记忆册）' }, '让它飘走');
+      promoteBtn.addEventListener('click', async () => {
+        promoteBtn.disabled = true; undoBtn.disabled = true; setMsg(candMsg, `正在升格 ${it.slug}…`);
+        try {
+          const r = await apiPost('organize/promote', { slug: it.slug });
+          if (!r.ok) { setMsg(candMsg, `升格失败：${r.error || '未知'}`, 'bad'); promoteBtn.disabled = false; undoBtn.disabled = false; return; }
+          try { const rc = promoteBtn.getBoundingClientRect(); stardust(rc.left + rc.width / 2, rc.top + rc.height / 2); } catch { /* ignore */ }
+          toast('已升格'); done(`已升格：${it.slug}（以后命中触发词就会进上下文）`, 'ok');
+        } catch (e) { setMsg(candMsg, String((e && e.message) || e), 'bad'); promoteBtn.disabled = false; undoBtn.disabled = false; }
+      });
+      undoBtn.addEventListener('click', async () => {
+        promoteBtn.disabled = true; undoBtn.disabled = true; setMsg(candMsg, `正在撤销 ${it.slug}…`);
+        try {
+          const r = await apiPost('organize/undo', { slug: it.slug });
+          if (!r.ok) { setMsg(candMsg, `撤销失败：${r.error || '未知'}`, 'bad'); promoteBtn.disabled = false; undoBtn.disabled = false; return; }
+          toast('已撤销'); done(`已撤销：${it.slug}（文件已删除）`, 'ok');
+        } catch (e) { setMsg(candMsg, String((e && e.message) || e), 'bad'); promoteBtn.disabled = false; undoBtn.disabled = false; }
+      });
+      const zone = it.zone || 'general';
+      // 有层级用层彩；模型候选没有层时不空着，用中性星点金线标记（不是渲染缺了彩条）。
+      const layerColor = { L1: '#c88a24', L2: '#548bb0', L3: '#41966f', L4: '#8a6fbb', L5: '#4a9aa5' }[it.layer] || '';
+      const strip = layerColor || (zone === 'auto' ? 'var(--accent-line)' : 'var(--gold)');
+      const noLayer = !layerColor;
+      const bodyText = String(it.body || '');
+      const long = bodyText.length > 140;
+      const bodyEl = el('div', { class: 'cand-body' }, long ? bodyText.slice(0, 140) + '…' : bodyText);
+      let details = null;
+      if (long) {
+        let open = false;
+        const more = el('button', { class: 'btn ghost small', type: 'button', 'aria-label': `展开全文：${it.slug}` }, '展开全文');
+        more.addEventListener('click', () => { open = !open; bodyEl.textContent = open ? bodyText : bodyText.slice(0, 140) + '…'; more.textContent = open ? '收起全文' : '展开全文'; });
+        details = el('div', { class: 'cand-details' }, more);
+      }
+      rows.push(el('div', { class: 'cand-row cand-paper' + (noLayer ? ' cand-neutral' : ''), dataset: { slug: it.slug }, style: { '--strip': strip } },
+        el('div', { class: 'cand-body-top' },
+          bodyEl,
+          el('div', { class: 'cand-actions' },
+            promoteBtn,
+            el('span', { class: 'cand-undo-wrap' }, undoBtn, el('span', { class: 'cand-undo-note' }, '撤销候选')),
+          ),
+        ),
+        el('div', { class: 'cand-foot' },
+          el('span', { class: 'cand-tag' }, noLayer ? el('i', { class: 'cand-star', 'aria-hidden': 'true' }) : null, zone === 'auto' ? '自动归纳' : '模型归纳'),
+          el('span', { class: 'mono cand-id' }, it.slug),
+          it.when && it.when.length ? el('span', { class: 'cand-when' }, `触发：${it.when.join('、')}`) : null,
+          it.evidence && it.evidence.length ? el('span', { class: 'cand-ev' }, `依据：${it.evidence.join(', ')}`) : null,
+          details,
+        ),
+      ));
+    }
+    return el('div', { class: o.card ? 'card org-block' : 'org-block', id: 'orgCandidates' },
+      o.card ? el('h2', { class: 'card-title' }, '待审候选', el('span', { class: 'hint' }, `共 ${items.length} 条；收入记忆册后才会进入上下文注入，让它飘走会删除该候选文件`)) : null,
+      o.card ? null : el('h3', { class: 'sub-title' }, '候选审核', el('span', { class: 'hint' }, `自动/手动归纳产出的候选 ${items.length} 条；收入记忆册后才会进入上下文注入，「让它飘走」= 撤销候选（删除该候选文件）`)),
+      candMsg,
+      items.length ? el('div', { class: 'cand-list' }, rows) : el('div', { class: 'muted' }, '没有待审核的候选。'),
+    );
+  }
+
+  // 运行状态概览（晨报式）：现在是否可用 / 待审几条 / 上次整理 / 三个快捷入口 —— 详细候选只在待审、表单只在设置、日志只在日志
+  function orgStatusCard(data, dist, items) {
+    const av = data.availability || {};
+    const rs = data.reflectState || {};
+    const mode = data.mode || {};
+    const d = (dist && dist.ok !== false) ? dist : null;
+    const modelReady = !!(d && d.configured);
+    const candN = items.length;
+    const lastAt = rs.lastRun ? Number(rs.lastRun.at || rs.lastRun) : 0;
+    const lastLine = lastAt ? `${fmtTime(lastAt)}${typeof rs.lastRun === 'object' && rs.lastRun.count !== undefined ? ` · 产出 ${rs.lastRun.count} 条` : ''}` : '还没有整理记录';
+    const headLine = modelReady
+      ? `一切就绪：本地反思随时可用，模型归纳已配置（${d.providerLabel || d.provider}${d.model ? ' · ' + d.model : ''}）。`
+      : '本地反思（不联网、免费）现在就能用；模型归纳还没配置，配置后即可手动归纳或开启自动候选。';
+    const quick = (id, ico, title, sub, tab) => el('button', {
+      class: 'org-quick-btn', type: 'button', id,
+      on: { click: () => { setSub(tab); const t = subtabs.querySelector(`[data-sub="${tab}"]`); if (t) t.focus(); } },
+    }, el('span', { class: 'org-quick-ico' }, icon(ico, 20)), el('span', { class: 'org-quick-text' }, el('strong', null, title), el('span', null, sub)));
+    return el('div', { class: 'card org-status-card' },
+      el('div', { class: 'org-status-head' },
+        el('div', null,
+          el('div', { class: 'org-status-eyebrow' }, '整理台 · 今日概览'),
+          el('div', { class: 'org-status-line' }, headLine),
+        ),
+        candN > 0
+          ? el('span', { class: 'badge gem org-status-badge' }, `待审 ${candN} 条`)
+          : el('span', { class: 'badge ok org-status-badge' }, '没有待审候选'),
+      ),
+      el('dl', { class: 'org-status-kv' },
+        el('div', null, el('dt', null, '本地反思'), el('dd', null, (av.localReflect && av.localReflect.enabled) ? '可用 · 今日 ' + (rs.completedToday ?? 0) + ' 次' : '不可用')),
+        el('div', null, el('dt', null, '模型归纳'), el('dd', null, modelReady ? '已配置，可手动归纳' : '未配置（可选）')),
+        el('div', null, el('dt', null, '上次整理'), el('dd', null, lastLine)),
+      ),
+      el('div', { class: 'org-quick', role: 'group', 'aria-label': '快捷入口' },
+        quick('orgGoCandidates', 'check', '去审候选', candN > 0 ? `${candN} 条等你定夺` : '看看待审稿笺', 'candidates'),
+        quick('orgGoSettings', 'shield', '配置模型', modelReady ? '查看 / 更换服务与 Key' : '选择服务商、填写模型与 Key', 'settings'),
+        quick('orgGoLogs', 'doc', '看日志', '每次整理的真实留痕', 'logs'),
+      ),
+      el('details', { class: 'org-avail-more' },
+        el('summary', null, '可用性（分项）', el('span', { class: 'hint' }, '每项能力当前是否可用、以及原因')),
+        el('div', { class: 'avail-list' },
+          availRow('本地反思', av.localReflect),
+          availRow('手动模型归纳', av.manualDistill),
+          availRow('自动候选', av.autoDistill),
+          availRow('每日归纳', av.distillDaily),
+          availRow('空闲自动反思', av.autoReflect),
+        ),
+      ),
+    );
+  }
+
+  async function renderOrganize(seq, sub) {
+    const [data, dist, cand] = await Promise.all([
+      apiGet('organize'),
+      apiGet('distill').catch((e) => ({ ok: false, error: String((e && e.message) || e) })),
+      apiGet('organize/candidates').catch(() => ({ ok: false, items: [] })),
+    ]);
+    if (!alive(seq)) return;
+    const items = (cand && cand.items) || [];
+    if (state.candCount !== items.length) { state.candCount = items.length; if (state.page === 'organize') renderSubtabs(); }
+    const av = data.availability || {};
+    const log = data.log || [];
     const logs = [];
-    for (const l of log) logs.push(logRow(l));
+    const logByDay = new Map();
+    for (const l of log) {
+      const dt = new Date(Number(l.at) || 0);
+      const k = isNaN(dt.getTime()) ? '未知日期' : `${dt.getFullYear()}年${dt.getMonth() + 1}月${dt.getDate()}日`;
+      if (!logByDay.has(k)) logByDay.set(k, []);
+      logByDay.get(k).push(logRow(l));
+      logs.push(logRow(l));
+    }
+    const logGrouped = [];
+    for (const [k, rows] of logByDay) {
+      logGrouped.push(el('div', { class: 'log-day-head' }, icon('clock', 15), k, el('span', { class: 'muted' }, `${rows.length} 条`)));
+      for (const r of rows) logGrouped.push(r);
+    }
     const logsCard = el('div', { class: 'card' },
       el('h2', { class: 'card-title' }, `整理日志`, el('span', { class: 'hint' }, `共 ${log.length} 条真实记录（来自 organize-log.jsonl / runs.jsonl / distill-daily.jsonl）`)),
-      logs.length ? el('div', { class: 'log-list' }, logs) : emptyBox('还没有整理日志', '自动整理真实写盘后才会留痕；dryRun 演练不记日志。'),
+      logs.length ? el('div', { class: 'log-list' }, logGrouped) : emptyBox('还没有整理日志', '自动整理真实写盘后才会留痕；dryRun 演练不记日志。'),
     );
-    if (sub === 'status') {
-      swap(seq, statusCard,
-        el('div', { class: 'card' },
-          el('h2', { class: 'card-title' }, '最近日志', el('span', { class: 'hint' }, '完整日志见「整理日志」小类')),
-          logs.length ? el('div', { class: 'log-list' }, logs.slice(0, 5)) : el('div', { class: 'muted' }, '暂无'),
-        ),
-      );
-    } else {
+    const flash = takeFlash();
+    const flashBox = flash ? el('div', { class: `distill-msg ${flash.kind}`, role: 'status' }, flash.text) : null;
+
+    if (sub === 'candidates') {
+      // 待审候选：操作卡（本地反思 / 手动模型归纳 / 候选稿笺）只在这里
+      swap(seq, flashBox, organizeActionsCard(av, items));
+      return;
+    }
+    if (sub === 'settings') {
+      // 模型归纳设置：表单只在这里
+      swap(seq, flashBox, distillSettingsCard(dist));
+      return;
+    }
+    if (sub === 'logs') {
       const runs = data.runs || [];
       const dd = data.distillDaily || [];
       const extra = el('div', { class: 'card' },
@@ -829,8 +1910,327 @@
           ),
         ))) : el('div', { class: 'muted' }, '暂无'),
       );
-      swap(seq, logsCard, extra, distill);
+      swap(seq, flashBox, logsCard, extra, distill);
+      return;
     }
+    // 默认 status：只放晨报式概览（是否可用 / 待审几条 / 上次整理 / 三个快捷入口），不再铺候选全文与整套设置
+    swap(seq, flashBox, orgFlowCard(data, items.length), orgStatusCard(data, dist, items));
+  }
+
+  // ── 整理操作卡（自动整理页内）：本地反思 / 手动模型归纳 / 候选审核 ──
+  function organizeActionsCard(av, items) {
+    const card = el('div', { class: 'card org-card', id: 'organizeCard' });
+    card.appendChild(el('h2', { class: 'card-title' }, '整理操作', el('span', { class: 'hint' }, '按钮真实执行并写盘；失败不会改坏已有数据')));
+    const done = (text, kind) => { orgFlash = { text, kind: kind || 'ok' }; renderPage(); };
+
+    // 1) 本地反思（不联网、不调模型）
+    const reflMsg = el('div', { class: 'distill-msg', id: 'orgReflectMsg', role: 'status', 'aria-live': 'polite', hidden: true });
+    const setMsg = (node, text, kind) => { node.textContent = text || ''; node.className = 'distill-msg' + (kind ? ' ' + kind : ''); node.hidden = !text; };
+    const reflBtn = el('button', { class: 'btn primary', id: 'orgReflectBtn', type: 'button' }, '立即运行本地反思');
+    reflBtn.addEventListener('click', async () => {
+      reflBtn.disabled = true; setMsg(reflMsg, '正在运行本地反思…');
+      try {
+        const r = await apiPost('organize/reflect', { mode: 'auto' });
+        if (!r.ok) { setMsg(reflMsg, `未完成：${r.error || '反思失败'}`, 'bad'); reflBtn.disabled = false; return; }
+        if (r.status === 'nothing') { setMsg(reflMsg, r.message || '没有新的原话需要反思。', 'ok'); reflBtn.disabled = false; return; }
+        toast('本地反思完成');
+        done(r.message || '本地反思完成', 'ok');
+      } catch (e) { setMsg(reflMsg, String((e && e.message) || e), 'bad'); reflBtn.disabled = false; }
+    });
+    const reflBlock = el('div', { class: 'org-block' },
+      el('h3', { class: 'sub-title' }, '本地反思', el('span', { class: 'hint' }, '本地规则，不调模型、不联网、免费')),
+      el('div', { class: 'row' }, reflBtn,
+        el('span', { class: 'muted' }, av.autoReflect && av.autoReflect.enabled ? '空闲自动反思已开启；也可以现在手动跑一次' : '空闲自动反思未开启（YAML reflectAuto=false）；仍可手动运行')),
+      reflMsg,
+    );
+    card.appendChild(reflBlock);
+
+    // 2) 手动模型归纳（会真实调用模型，可能产生费用）
+    const md = av.manualDistill || { enabled: false, reason: '状态未知' };
+    const distMsg = el('div', { class: 'distill-msg', id: 'orgDistillMsg', role: 'status', 'aria-live': 'polite', hidden: true });
+    const themeSel = el('select', { class: 'select', id: 'orgDistillTheme', 'aria-label': '归纳主题', style: { width: 'auto' } },
+      el('option', { value: '' }, '自动（事实最多的主题）'),
+      ...ORG_THEMES.map((t) => el('option', { value: t }, t)),
+    );
+    const distBtn = el('button', { class: 'btn', id: 'orgDistillBtn', type: 'button', disabled: !md.enabled }, '归纳一个主题（调用模型）');
+    distBtn.addEventListener('click', async () => {
+      distBtn.disabled = true; setMsg(distMsg, '正在调用模型归纳（可能需要几十秒）…');
+      try {
+        const r = await apiPost('organize/distill', { theme: themeSel.value, max: 1 });
+        if (!r.ok) { setMsg(distMsg, `归纳未完成：${r.error || '失败'}`, 'bad'); distBtn.disabled = !md.enabled; return; }
+        toast(`已写出候选 ${r.written} 条`);
+        done(r.message || `已写出候选 ${r.written} 条`, 'ok');
+      } catch (e) { setMsg(distMsg, String((e && e.message) || e), 'bad'); distBtn.disabled = !md.enabled; }
+    });
+    const distBlock = el('div', { class: 'org-block' },
+      el('h3', { class: 'sub-title' }, '手动模型归纳', el('span', { class: 'hint' }, '会向配置的模型服务发一次真实请求，可能计费；产出先落成候选，升格后才生效')),
+      el('div', { class: 'row' }, themeSel, distBtn,
+        !md.enabled ? el('span', { class: 'badge warn', id: 'orgDistillReason' }, md.reason || '当前不可用') : el('span', { class: 'badge ok' }, '可用')),
+      distMsg,
+    );
+    card.appendChild(distBlock);
+
+    // 3) 候选审核（稿笺化；升格 / 撤销）
+    card.appendChild(candidatesBlock(items, { card: false }));
+    return card;
+  }
+
+  // ── 模型归纳设置卡片（自动整理页内；沿用现有卡片视觉语言） ──
+  // 安全约定：Key 只写不回显、不预填；所有状态文案用 textContent。
+  function distillSettingsCard(dist) {
+    let cur = (dist && dist.ok !== false) ? { ...dist } : null;
+    // 不预设任何厂商：服务商列表只是可选项；未选择时下拉停在禁用的占位项。
+    const providers = (cur && Array.isArray(cur.providers) && cur.providers.length) ? cur.providers : [
+      { id: 'dashscope', label: 'DashScope（阿里云百炼）', defaultBaseUrl: 'https://dashscope.aliyuncs.com/compatible-mode/v1' },
+      { id: 'openai', label: 'OpenAI 兼容服务', defaultBaseUrl: 'https://api.openai.com/v1' },
+    ];
+    const card = el('div', { class: 'card distill-card', id: 'distillCard' });
+    if (!cur) {
+      card.appendChild(el('h2', { class: 'card-title' }, '模型归纳设置'));
+      card.appendChild(el('div', { class: 'error-box', role: 'alert' }, `读取模型归纳设置失败：${(dist && dist.error) || '未知原因'}`));
+      return card;
+    }
+    const statusHost = el('div', { class: 'row distill-status', id: 'distillStatus' });
+    const unsupportedAlert = el('div', { class: 'error-box', id: 'distillStorageAlert', role: 'alert' },
+      '当前系统没有可用的密钥保护（DPAPI / safeStorage 均不可用）：为防明文落盘，工作台不会保存 API Key。你仍可填写 Key 后点「测试连接」按本次输入临时测试（不落盘）；或改用环境变量 DASHSCOPE_API_KEY / OPENAI_API_KEY，或配置 distillKeyPath。');
+    const msg = el('div', { class: 'distill-msg', id: 'distillMsg', role: 'status', 'aria-live': 'polite' });
+    const setMsg = (text, kind) => {
+      msg.textContent = text || '';
+      msg.className = 'distill-msg' + (kind ? ' ' + kind : '');
+      msg.hidden = !text;
+    };
+    const providerSel = el('select', { class: 'select', id: 'distillProvider', 'aria-label': '模型服务提供商' });
+    // 首项为禁用占位：未选择服务商时 value 为空串，必须由用户主动选择（不隐式落到任何厂商）。
+    const phOpt = el('option', { value: '', disabled: true, selected: true }, '请选择模型服务');
+    providerSel.appendChild(phOpt);
+    for (const p of providers) providerSel.appendChild(el('option', { value: p.id }, p.label));
+    const MODEL_PH_NEUTRAL = '请先选择服务商，再填写模型名';
+    const BASE_PH_NEUTRAL = '选择服务商后留空使用该服务商默认地址，或填写自定义 Base URL';
+    const modelInput = el('input', { class: 'input', id: 'distillModel', type: 'text', autocomplete: 'off', spellcheck: 'false', placeholder: MODEL_PH_NEUTRAL, 'aria-label': '模型名' });
+    const baseInput = el('input', { class: 'input', id: 'distillBaseUrl', type: 'text', autocomplete: 'off', spellcheck: 'false', placeholder: BASE_PH_NEUTRAL, 'aria-label': 'Base URL（可选，高级）' });
+    const keyInput = el('input', { class: 'input', id: 'distillKey', type: 'password', autocomplete: 'new-password', spellcheck: 'false', 'aria-label': 'API Key（只写不回显）' });
+    const autoChk = el('input', { type: 'checkbox', id: 'distillAuto' });
+    const dailyChk = el('input', { type: 'checkbox', id: 'distillDaily' });
+    const btnSave = el('button', { class: 'btn primary', id: 'distillSave', type: 'button' }, '保存设置');
+    const btnTest = el('button', { class: 'btn tint', id: 'distillTest', type: 'button' }, '测试连接');
+    const btnReplace = el('button', { class: 'btn ghost', id: 'distillReplace', type: 'button' }, '替换密钥');
+    const btnClear = el('button', { class: 'btn text-danger', id: 'distillClear', type: 'button' }, '清除密钥');
+    const btnHint = el('span', { class: 'hint', id: 'distillBusyHint' }, '');
+
+    const providerDef = (id) => providers.find((p) => p.id === id) || null;
+    const renderStatus = () => {
+      clear(statusHost);
+      const src = cur.keySourceText || '未配置';
+      // 去胶囊化：一句清楚的状态（#distillStatus 的一行文字）+ 至多一个关键警示徽章。
+      const seg = (text) => el('span', { class: 'st-seg' }, text);
+      const modelTxt = !cur.providerSelected
+        ? '未选择模型服务'
+        : !cur.modelSet
+          ? `已选服务商：${cur.providerLabel || cur.provider} · 未填写模型名`
+          : `${cur.providerLabel || cur.provider} · ${cur.model}`;
+      const keyTxt = cur.configured
+        ? (cur.keyConfigured ? `已配置 · ${src}${cur.keyTail ? ' ' + cur.keyTail : ''}` : '未配置 Key（本机端点按无鉴权调用）')
+        : '未配置 API Key';
+      const modelEl = el('span', { class: 'st-seg st-model', id: 'distillModelBadge' }, modelTxt);
+      const keyEl = el('span', { class: 'st-seg st-key', id: 'distillKeyBadge' }, keyTxt);
+      const parts = [modelEl, el('span', { class: 'st-dot', 'aria-hidden': 'true' }, '·'), keyEl];
+      if (cur.incompleteReason) parts.push(el('span', { class: 'st-seg st-hint', id: 'distillIncompleteBadge' }, cur.incompleteReason));
+      statusHost.appendChild(el('div', { class: 'distill-status-line' }, ...parts));
+      // 后台自动开关只用一个中性短语，不再堆一排徽章。
+      const autoOn = !!(cur.autoDistill || cur.distillDaily);
+      const autoTxt = cur.autoLocked
+        ? '后台自动归纳：core 档位强制关闭'
+        : autoOn
+          ? `后台自动归纳：${[cur.autoDistill ? '自动候选' : '', cur.distillDaily ? '每日归纳' : ''].filter(Boolean).join(' + ')}已开启`
+          : '后台自动归纳：未开启（默认关闭）';
+      statusHost.appendChild(el('div', { class: 'distill-status-sub' }, seg(autoTxt)));
+      // 存储保护：未配置 Key 时写「可用（保存时加密）」，不要读起来像已经存了 Key。
+      let storageText = '';
+      if (cur.storage === 'os-dpapi') storageText = cur.keyConfigured ? '密钥保护：由当前 Windows 用户加密保护（DPAPI）' : '密钥保护：可用（保存时由 Windows DPAPI 加密）';
+      else if (cur.storage === 'safeStorage') storageText = cur.keyConfigured ? '密钥保护：系统安全存储（safeStorage）' : '密钥保护：可用（保存时由系统安全存储加密）';
+      else if (cur.storage === 'plain') storageText = '密钥保护：未加密（仅开发诊断模式）';
+      else if (cur.storage === 'unsupported') storageText = '密钥保护不可用：不会保存 API Key（不以明文落盘）';
+      if (storageText) statusHost.appendChild(el('div', { class: 'distill-status-sub' }, el('span', { class: 'st-seg', id: 'distillStorageBadge' }, storageText)));
+      // 只留一个关键警示徽章（按严重程度取第一条）；其余全部进高级区，避免一排焦虑胶囊。
+      const alerts = [];
+      if (cur.corrupt) alerts.push({ cls: 'warn', text: '设置文件损坏，已回退默认值' });
+      if (cur.baseUrlInvalid) alerts.push({ cls: 'warn', id: 'distillBaseBad', text: `Base URL 不合法（${cur.baseUrlInvalid}）：已回退默认地址，不会调用模型；请重新填写或清空` });
+      if (cur.keyBindMismatch) alerts.push({ cls: 'warn', text: '已保存的 Key 绑定的服务目标与当前不同，不会使用；请重新输入' });
+      if (cur.keyDropped) alerts.push({ cls: 'warn', text: '旧版 Key 记录未绑定服务目标，已忽略；请重新输入' });
+      if (cur.keyPlain) alerts.push({ cls: 'warn', id: 'distillKeyPlain', text: '旧版明文 Key：将在保存或启动时自动升级为系统加密存储' });
+      if (cur.keyUnprotected) alerts.push({ cls: 'bad', id: 'distillKeyUnprotected', text: '旧版明文 Key 在当前系统无法安全加密，已忽略；请清除后改用环境变量/keyfile 或重新输入' });
+      if (cur.keyUnreadable) alerts.push({ cls: 'bad', id: 'distillKeyUnreadable', text: `已保存的密钥无法解密（${cur.keyError || '系统保护不可用'}）：不会降级明文，请重新输入或清除` });
+      if (cur.keyfileError) alerts.push({ cls: 'warn', text: `keyfile 读取失败：${cur.keyfileError}` });
+      if (alerts.length) {
+        // 至多一个警示徽章（按严重度取第一条）；其余（较少见的组合）降级成一行安静小字说明，
+        // 既不再堆一排焦虑胶囊，也不吞掉「已忽略/需重填」这类必须让用户知道的事实。
+        const a = alerts[0];
+        const attrs = { class: `badge ${a.cls} distill-alert`, role: 'note' };
+        if (a.id) attrs.id = a.id;
+        statusHost.appendChild(el('div', { class: 'distill-alert-row' }, el('span', attrs, a.text)));
+        for (const rest of alerts.slice(1)) {
+          const rAttrs = { class: 'distill-alert-note', role: 'note' };
+          if (rest.id) rAttrs.id = rest.id;
+          statusHost.appendChild(el('div', { class: 'distill-status-sub' }, el('span', rAttrs, rest.text)));
+        }
+      }
+      const keyPh = !cur.canPersistKey
+        ? '当前系统无法安全保存 Key：可填入仅用于「测试连接」（不落盘）'
+        : cur.keyConfigured && cur.keySource === 'workbench'
+          ? `已配置（${cur.keyTail || '••••'}）· 留空表示不改`
+          : cur.keyConfigured
+            ? `当前来自${src} · 留空沿用`
+            : '粘贴 API Key（只写不回显）';
+      keyInput.placeholder = keyPh;
+      keyInput.value = '';
+      unsupportedAlert.style.display = cur.canPersistKey === false ? '' : 'none';
+    };
+    const syncForm = () => {
+      // 未选择（provider 为空）时停在禁用占位项，绝不默认选中任何厂商。
+      providerSel.value = cur.providerSelected ? cur.provider : '';
+      if (providerSel.selectedIndex < 0) providerSel.selectedIndex = 0;
+      modelInput.value = cur.model || '';
+      const pd = providerDef(providerSel.value);
+      modelInput.placeholder = pd ? '填写该服务商提供的模型名' : MODEL_PH_NEUTRAL;
+      baseInput.value = cur.baseUrlIsDefault ? '' : (cur.baseUrl || '');
+      baseInput.placeholder = pd ? (pd.defaultBaseUrl || BASE_PH_NEUTRAL) : BASE_PH_NEUTRAL;
+      autoChk.checked = !!cur.autoDistill;
+      dailyChk.checked = !!cur.distillDaily;
+      autoChk.disabled = !!cur.autoLocked;
+      dailyChk.disabled = !!cur.autoLocked;
+      renderStatus();
+    };
+    const setBusy = (b) => {
+      btnSave.disabled = b; btnTest.disabled = b; btnReplace.disabled = b; btnClear.disabled = b;
+      btnHint.textContent = b ? '处理中…' : '';
+      card.setAttribute('aria-busy', b ? 'true' : 'false');
+    };
+    providerSel.addEventListener('change', () => {
+      const d = providerDef(providerSel.value);
+      modelInput.placeholder = d ? '填写该服务商提供的模型名' : MODEL_PH_NEUTRAL;
+      baseInput.placeholder = d ? (d.defaultBaseUrl || BASE_PH_NEUTRAL) : BASE_PH_NEUTRAL;
+    });
+    btnReplace.addEventListener('click', () => {
+      keyInput.value = '';
+      keyInput.focus();
+      setMsg('请输入新的 API Key，然后点「保存设置」；同一服务目标下留空保存不会改动已有密钥。', '');
+    });
+    btnSave.addEventListener('click', async () => {
+      if (btnSave.disabled) return;
+      setBusy(true); setMsg('');
+      try {
+        const body = {
+          provider: providerSel.value,
+          model: modelInput.value.trim(),
+          baseUrl: baseInput.value.trim(),
+          autoDistill: autoChk.checked === true,
+          distillDaily: dailyChk.checked === true,
+        };
+        if (keyInput.value.trim()) body.key = keyInput.value.trim();
+        if (body.key && cur.canPersistKey === false) {
+          setMsg('保存失败：当前系统没有可用的密钥保护，不会保存 API Key（不以明文落盘）。请清空 Key 输入框后再保存其它设置；或直接用「测试连接」临时使用本次输入（不落盘），或改用环境变量 / distillKeyPath。', 'bad');
+          return;
+        }
+        const r = await apiPost('distill/save', body);
+        if (r && r.ok) {
+          cur = { ...cur, ...r };
+          syncForm();
+          if (r.keyCleared === 'target_changed') {
+            setMsg((r.keyClearedText || '服务目标变了，旧 Key 已清除，请重新输入新目标的 API Key') + '。其他设置已保存并即时生效。', 'bad');
+          } else {
+            setMsg(r.saved ? '已保存，设置即时生效（无需重启）。' : '已保存。', 'ok');
+          }
+        } else {
+          setMsg('保存失败：' + ((r && r.error) || '未知错误'), 'bad');
+        }
+      } catch (e) {
+        setMsg('保存失败：' + String((e && e.message) || e), 'bad');
+      } finally { setBusy(false); }
+    });
+    btnTest.addEventListener('click', async () => {
+      if (btnTest.disabled) return;
+      setBusy(true); setMsg('正在测试连接（只发一次最小请求，不会写入记忆或候选）…', '');
+      try {
+        const body = { provider: providerSel.value, model: modelInput.value.trim(), baseUrl: baseInput.value.trim() };
+        if (keyInput.value.trim()) body.key = keyInput.value.trim();
+        const r = await apiPost('distill/test', body);
+        if (r && r.ok) setMsg(r.message || `连接成功（${r.ms ?? 0} ms）`, 'ok');
+        else setMsg('测试失败：' + ((r && r.error) || '未知错误'), 'bad');
+      } catch (e) {
+        setMsg('测试失败：' + String((e && e.message) || e), 'bad');
+      } finally { setBusy(false); }
+    });
+    btnClear.addEventListener('click', async () => {
+      if (btnClear.disabled) return;
+      setBusy(true); setMsg('');
+      try {
+        const r = await apiPost('distill/clear', {});
+        if (r && r.ok) {
+          cur = { ...cur, ...r };
+          syncForm();
+          let t = r.cleared ? '已清除工作台保存的 API Key。' : '工作台没有保存的 API Key。'
+          if (r.keyConfigured && r.keySource && r.keySource !== 'workbench') t += `当前仍会使用来自${r.keySourceText}的 Key（清除只影响工作台保存的密钥）。`
+          setMsg(t, 'ok');
+        } else {
+          setMsg('清除失败：' + ((r && r.error) || '未知错误'), 'bad');
+        }
+      } catch (e) {
+        setMsg('清除失败：' + String((e && e.message) || e), 'bad');
+      } finally { setBusy(false); }
+    });
+
+    card.appendChild(el('h2', { class: 'card-title' }, '模型归纳设置', el('span', { class: 'hint' }, '默认关闭自动调用；只有手动测试/归纳，或你开启自动模式后，才会请求模型服务（保存设置本身不联网）')));
+    card.appendChild(statusHost);
+    card.appendChild(unsupportedAlert);
+    card.appendChild(el('div', { class: 'distill-slip distill-notice', role: 'note' },
+      '费用与隐私提示：测试与归纳会把相关记忆片段发给你配置的模型服务（可能产生费用）；Key 只写不回显，由系统加密保护（Windows 为当前用户 DPAPI）后保存在当前用户的应用配置目录，不进入记忆数据目录/备份/导出。'));
+    card.appendChild(el('div', { class: 'distill-grid' },
+      el('div', { class: 'field' },
+        el('label', { for: 'distillProvider' }, '模型服务提供商'),
+        providerSel,
+        el('span', { class: 'muted' }, '不预设任何厂商，请主动选择：DashScope（阿里云百炼）或任意 OpenAI 兼容服务（如自建/本地推理）。未选择时无法保存/测试/开启自动归纳。'),
+      ),
+      el('div', { class: 'field' },
+        el('label', { for: 'distillModel' }, '模型名'),
+        modelInput,
+        el('span', { class: 'muted' }, '请填写所选服务商提供的模型名（不提供默认模型）。'),
+      ),
+      el('div', { class: 'field distill-key-field' },
+        el('label', { for: 'distillKey' }, 'API Key（只写不回显，不预填）'),
+        keyInput,
+        el('span', { class: 'muted' }, '已配置时只显示「已配置」与来源；同一服务目标下留空保存表示不改已有 Key。若更换了提供商或 Base URL，旧 Key 不会沿用到新目标：本次填了新 Key 就替换，没填就清除并提示重输。'),
+      ),
+    ));
+    const adv = el('details', { class: 'distill-adv' },
+      el('summary', null, '高级选项：自定义 Base URL、内部标识（可选）'),
+      el('div', { class: 'field' },
+        el('label', { for: 'distillBaseUrl' }, 'Base URL'),
+        baseInput,
+        el('span', { class: 'muted' }, '选择服务商后留空使用该服务商的默认地址，或填写自定义地址。远程只允许 HTTPS；只有本机回环地址（127.0.0.1 / localhost / [::1]）可用 HTTP；不能带用户名密码、? 查询串或 # 片段；不会自动跟随重定向。'),
+      ),
+      el('div', { class: 'field distill-ids' },
+        el('span', { class: 'muted' }, '内部标识（配置键名，排查或手改 YAML 时对照）：自动候选 = autoDistill；每日归纳 = distillDaily；空闲自动反思 = reflectAuto；功能开关页的模块 ID 形如 mem_*。日常使用不需要关心这些名字。'),
+      ),
+    );
+    card.appendChild(adv);
+    card.appendChild(el('div', { class: 'distill-actions' },
+      btnSave, btnTest, btnReplace, btnClear, btnHint,
+    ));
+    card.appendChild(el('div', { class: 'distill-toggles' },
+      el('label', { class: 'distill-toggle', for: 'distillAuto' },
+        autoChk,
+        el('span', null, el('strong', null, '自动候选'), ' — 事实轨新增达到门槛后自动归纳候选规则，需人工升格；会产生模型调用/可能费用；默认关闭。'),
+      ),
+      el('label', { class: 'distill-toggle', for: 'distillDaily' },
+        dailyChk,
+        el('span', null, el('strong', null, '每日归纳'), ' — 每天最多一次按主题归纳候选规则；会产生模型调用/可能费用；默认关闭。'),
+      ),
+      el('div', { class: 'muted' }, '勾选后点「保存设置」即时生效，无需重启；本地规则反思始终不调模型、不受影响。'),
+    ));
+    card.appendChild(msg);
+    msg.hidden = true;
+    syncForm();
+    return card;
   }
   function logRow(l) {
     const ok = l.ok !== false;
@@ -878,6 +2278,11 @@
       el('td', null, fmtTime(e.mtimeMs)),
     ));
     swap(seq,
+      el('div', { class: 'ribbon', role: 'group', 'aria-label': '时光宝匣状态' },
+        el('span', { class: 'ribbon-item' }, icon('chest', 18), '时光宝匣 · 总大小 ', el('b', null, fmtBytes(total))),
+        el('span', { class: 'ribbon-item' }, icon('shield', 18), d.writable ? '可写 · 正常' : '不可写'),
+        el('span', { class: 'ribbon-item' }, icon('doc', 18), '条目 ', el('b', null, String((d.entries || []).length))),
+      ),
       el('div', { class: 'card' },
         el('h2', { class: 'card-title' }, '存储位置', el('span', { class: 'hint' }, '真实路径与大小')),
         el('dl', { class: 'kv' },
@@ -908,13 +2313,13 @@
         const r = await apiPost('backup', { label: labelInput.value.trim() });
         resultBox.hidden = false;
         clear(resultBox);
-        if (!r.ok) resultBox.appendChild(el('div', { class: 'error-box' }, r.error || '备份失败'));
+        if (!r.ok) resultBox.appendChild(el('div', { class: 'error-box', role: 'alert' }, r.error || '备份失败'));
         else {
           resultBox.appendChild(el('div', null, `备份完成：${r.result.file || ''}（${r.result.files ?? '?'} 个文件，${fmtBytes(r.result.bytes || 0)}）`));
           toast('备份完成');
           renderPage();
         }
-      } catch (e) { resultBox.hidden = false; clear(resultBox); resultBox.appendChild(el('div', { class: 'error-box' }, String(e.message || e))); }
+      } catch (e) { resultBox.hidden = false; clear(resultBox); resultBox.appendChild(el('div', { class: 'error-box', role: 'alert' }, String(e.message || e))); }
       createBtn.disabled = false;
     });
     const backupRows = backups.map((x) => el('tr', null,
@@ -922,40 +2327,47 @@
       el('td', null, fmtBytes(x.bytes)),
       el('td', null, fmtTime(x.mtimeMs)),
     ));
-    // 恢复：先计划，确认后写入
+    // 恢复：先预演（服务端签发一次性令牌），确认后带令牌写入；路径一改令牌作废，必须重新预演
     const pathInput = el('input', { class: 'input', placeholder: '备份文件绝对路径（可在上方列表点「选此包」）', 'aria-label': '备份文件路径' });
     const planBtn = el('button', { class: 'btn', type: 'button' }, '预演恢复（只读）');
     const planBox = el('div', { class: 'plan-box', hidden: true });
     const confirmChk = el('input', { type: 'checkbox', id: 'restoreConfirm' });
     const doBtn = el('button', { class: 'btn danger', type: 'button', disabled: true }, '确认恢复（只补缺，不覆盖）');
-    confirmChk.addEventListener('change', () => { doBtn.disabled = !confirmChk.checked || !pathInput.value.trim(); });
-    pathInput.addEventListener('input', () => { doBtn.disabled = !confirmChk.checked || !pathInput.value.trim(); });
+    let planToken = '';
+    const syncRestore = () => { doBtn.disabled = !(confirmChk.checked && pathInput.value.trim() && planToken); };
+    confirmChk.addEventListener('change', syncRestore);
+    pathInput.addEventListener('input', () => { planToken = ''; syncRestore(); });
     planBtn.addEventListener('click', async () => {
       planBox.hidden = false; clear(planBox); planBox.appendChild(loadingBox('预演中…'));
+      planToken = '';
       try {
         const r = await apiPost('restore/plan', { path: pathInput.value.trim() });
         clear(planBox);
-        if (!r.ok) planBox.appendChild(el('div', { class: 'error-box' }, r.error || '预演失败'));
+        if (!r.ok) { planBox.appendChild(el('div', { class: 'error-box', role: 'alert' }, r.error || '预演失败')); }
         else {
+          planToken = r.token || '';
           const p = r.plan;
-          planBox.appendChild(el('div', null, `将补入 ${p.wouldAdd ?? 0} 个文件，跳过已存在 ${p.skipped ?? 0} 个（只补缺，不覆盖）。`));
+          planBox.appendChild(el('div', null, `将补入 ${p.wouldAdd ?? 0} 个文件，跳过已存在 ${p.skipped ?? 0} 个（只补缺，不覆盖）。预演结果 ${Math.round((r.expiresInSec || 600) / 60)} 分钟内有效，确认前若改了路径需重新预演。`));
           if ((p.sample || []).length) planBox.appendChild(el('pre', null, p.sample.join('\n')));
         }
-      } catch (e) { clear(planBox); planBox.appendChild(el('div', { class: 'error-box' }, String(e.message || e))); }
+      } catch (e) { clear(planBox); planBox.appendChild(el('div', { class: 'error-box', role: 'alert' }, String(e.message || e))); }
+      syncRestore();
     });
     doBtn.addEventListener('click', async () => {
-      if (!confirmChk.checked) return;
+      if (!confirmChk.checked || !planToken) return;
       doBtn.disabled = true;
       try {
-        const r = await apiPost('restore', { path: pathInput.value.trim(), confirm: true });
+        const r = await apiPost('restore', { path: pathInput.value.trim(), confirm: true, token: planToken });
         planBox.hidden = false; clear(planBox);
-        if (!r.ok) planBox.appendChild(el('div', { class: 'error-box' }, r.error || '恢复失败'));
+        if (!r.ok) planBox.appendChild(el('div', { class: 'error-box', role: 'alert' }, r.error || '恢复失败'));
         else {
           planBox.appendChild(el('div', null, `恢复完成：新增 ${r.result.added ?? 0} 个，补空 ${r.result.filled ?? 0} 个，跳过 ${r.result.skipped ?? 0} 个。`));
           toast('恢复完成');
         }
-      } catch (e) { clear(planBox); planBox.appendChild(el('div', { class: 'error-box' }, String(e.message || e))); }
+      } catch (e) { clear(planBox); planBox.appendChild(el('div', { class: 'error-box', role: 'alert' }, String(e.message || e))); }
+      planToken = ''; // 令牌一次性：用过即作废
       confirmChk.checked = false;
+      syncRestore();
     });
     const pick = (p) => { pathInput.value = p; pathInput.dispatchEvent(new Event('input')); };
     const rowsWithPick = backups.map((x) => el('tr', null,
@@ -964,7 +2376,13 @@
       el('td', null, fmtTime(x.mtimeMs)),
       el('td', null, el('button', { class: 'btn small', type: 'button', on: { click: () => pick(x.path) } }, '选此包')),
     ));
+    const lastB = backups[0];
     swap(seq,
+      el('div', { class: 'ribbon', role: 'group', 'aria-label': '备份状态' },
+        el('span', { class: 'ribbon-item' }, icon('save', 18), '备份 ', el('b', null, String(backups.length)), ' 个'),
+        el('span', { class: 'ribbon-item' }, icon('clock', 18), lastB ? `最近一次 ${fmtTime(lastB.mtimeMs)}` : '还没有备份'),
+        el('span', { class: 'ribbon-item' }, icon('shield', 18), '只补缺不覆盖'),
+      ),
       el('div', { class: 'card' },
         el('h2', { class: 'card-title' }, '创建备份', el('span', { class: 'hint' }, '备份包落在数据目录的 backup/ 下，清空目录前请先拷出去')),
         el('div', { class: 'row' }, labelInput, createBtn),
@@ -1001,9 +2419,9 @@
       try {
         const r = await apiPost('export', { days: Number(daysInput.value) || 30 });
         clear(exportBox);
-        if (!r.ok) exportBox.appendChild(el('div', { class: 'error-box' }, r.error || '导出失败'));
+        if (!r.ok) exportBox.appendChild(el('div', { class: 'error-box', role: 'alert' }, r.error || '导出失败'));
         else { exportBox.appendChild(el('div', null, `已导出：${r.result.file || ''}（事实 ${r.result.facts ?? 0} · 对话 ${r.result.threads ?? 0} · 日记 ${r.result.diaryDays ?? 0} 天 · ${fmtBytes(r.result.bytes || 0)}）`)); toast('导出完成'); renderPage(); }
-      } catch (e) { clear(exportBox); exportBox.appendChild(el('div', { class: 'error-box' }, String(e.message || e))); }
+      } catch (e) { clear(exportBox); exportBox.appendChild(el('div', { class: 'error-box', role: 'alert' }, String(e.message || e))); }
       exportBtn.disabled = false;
     });
     const exports = exp.exports || [];
@@ -1015,27 +2433,36 @@
     const confirmChk = el('input', { type: 'checkbox', id: 'importConfirm' });
     const doBtn = el('button', { class: 'btn danger', type: 'button', disabled: true }, '确认导入（写入原文轨）');
     const importBox = el('div', { class: 'plan-box', hidden: true });
-    const sync = () => { doBtn.disabled = !confirmChk.checked || !pathInput.value.trim(); };
+    let planToken = '';
+    const sync = () => { doBtn.disabled = !(confirmChk.checked && pathInput.value.trim() && planToken); };
     confirmChk.addEventListener('change', sync);
-    pathInput.addEventListener('input', sync);
+    pathInput.addEventListener('input', () => { planToken = ''; sync(); });
+    sidInput.addEventListener('input', () => { planToken = ''; sync(); });
     planBtn.addEventListener('click', async () => {
       importBox.hidden = false; clear(importBox); importBox.appendChild(loadingBox('预演中…'));
+      planToken = '';
       try {
         const r = await apiPost('import/plan', { path: pathInput.value.trim(), sid: sidInput.value.trim() });
         clear(importBox);
-        if (!r.ok) importBox.appendChild(el('div', { class: 'error-box' }, r.error || '预演失败'));
-        else { const p = r.plan; importBox.appendChild(el('div', null, `读到 ${p.read ?? 0} 条，将写入 ${p.written ?? 0} 条，跳过 ${p.skipped ?? 0} 条（重复/已有）。`)); }
-      } catch (e) { clear(importBox); importBox.appendChild(el('div', { class: 'error-box' }, String(e.message || e))); }
+        if (!r.ok) importBox.appendChild(el('div', { class: 'error-box', role: 'alert' }, r.error || '预演失败'));
+        else {
+          planToken = r.token || '';
+          const p = r.plan;
+          importBox.appendChild(el('div', null, `读到 ${p.read ?? 0} 条，将写入 ${p.written ?? 0} 条，跳过 ${p.skipped ?? 0} 条（重复/已有）。预演结果 ${Math.round((r.expiresInSec || 600) / 60)} 分钟内有效，确认前若改了路径或会话需重新预演。`));
+        }
+      } catch (e) { clear(importBox); importBox.appendChild(el('div', { class: 'error-box', role: 'alert' }, String(e.message || e))); }
+      sync();
     });
     doBtn.addEventListener('click', async () => {
-      if (!confirmChk.checked) return;
+      if (!confirmChk.checked || !planToken) return;
       doBtn.disabled = true;
       try {
-        const r = await apiPost('import', { path: pathInput.value.trim(), sid: sidInput.value.trim(), confirm: true });
+        const r = await apiPost('import', { path: pathInput.value.trim(), sid: sidInput.value.trim(), confirm: true, token: planToken });
         importBox.hidden = false; clear(importBox);
-        if (!r.ok) importBox.appendChild(el('div', { class: 'error-box' }, r.error || '导入失败'));
+        if (!r.ok) importBox.appendChild(el('div', { class: 'error-box', role: 'alert' }, r.error || '导入失败'));
         else { importBox.appendChild(el('div', null, `导入完成：写入 ${r.result.written ?? 0} 条，跳过 ${r.result.skipped ?? 0} 条。`)); toast('导入完成'); }
-      } catch (e) { clear(importBox); importBox.appendChild(el('div', { class: 'error-box' }, String(e.message || e))); }
+      } catch (e) { clear(importBox); importBox.appendChild(el('div', { class: 'error-box', role: 'alert' }, String(e.message || e))); }
+      planToken = '';
       confirmChk.checked = false; sync();
     });
     const impFiles = imp.files || [];
@@ -1081,13 +2508,19 @@
       try {
         const r = await apiPost('index/rebuild', { confirm: true });
         clear(box);
-        if (!r.ok) box.appendChild(el('div', { class: 'error-box' }, r.error || '重建失败'));
-        else { box.appendChild(el('div', null, r.rebuilt ? '索引缓存已重建（不改动 raw/ 与 facts.jsonl）。' : '重建未成功，请查看状态。')); toast('索引重建完成'); renderPage(); }
-      } catch (e) { clear(box); box.appendChild(el('div', { class: 'error-box' }, String(e.message || e))); }
+        if (!r.ok) box.appendChild(el('div', { class: 'error-box', role: 'alert' }, r.error || '重建失败'));
+        else if (r.rebuilt) { box.appendChild(el('div', null, '索引缓存已重建（不改动 raw/ 与 facts.jsonl）。')); toast('索引重建完成'); renderPage(); }
+        else { box.appendChild(el('div', { class: 'error-box', role: 'alert' }, `索引缓存没有写进磁盘：${r.warning || r.index?.reason || '请检查 index/ 目录权限'}（内存索引${r.rebuiltMemory ? '仍可用，检索不受影响' : '不可用'}）`)); toast('索引未持久化', true); }
+      } catch (e) { clear(box); box.appendChild(el('div', { class: 'error-box', role: 'alert' }, String(e.message || e))); }
       confirmChk.checked = false;
     });
     const modeText = { ready: '就绪（使用缓存）', unbuilt: '尚未构建', inventory: '仅清点（未构建缓存）', fallback: '回退直扫（不落缓存）' }[d.mode] || d.mode || '未知';
     swap(seq,
+      el('div', { class: 'ribbon', role: 'group', 'aria-label': '索引状态' },
+        el('span', { class: 'ribbon-item' }, icon('compass', 18), '索引 · ', el('b', null, modeText)),
+        el('span', { class: 'ribbon-item' }, icon('doc', 18), '记录 ', el('b', null, String(d.records ?? '—'))),
+        el('span', { class: 'ribbon-item' }, icon('save', 18), '缓存 ', fmtBytes(d.cacheFileBytes || d.cacheBytes || 0)),
+      ),
       el('div', { class: 'card' },
         el('h2', { class: 'card-title' }, '索引状态', el('span', { class: 'hint' }, '可重建缓存，不改动原文')),
         el('dl', { class: 'kv' },
@@ -1121,6 +2554,16 @@
       $('navFoot').textContent = `${m.plugin && m.plugin.version ? 'v' + m.plugin.version : ''} · 127.0.0.1:${m.port || ''}`;
       $('navDot').className = 'dot ok';
     } catch { $('navFoot').textContent = '连接失败'; $('navDot').className = 'dot bad'; }
-    setPage('overview');
+    // 启动时默认进入总览；但若 meta 返回前用户已经点了左侧导航（state.seq > 0），
+    // 不能再把页面翻回总览（否则会吞掉用户的首次点击）。
+    if (state.seq === 0) setPage('overview');
+    // 团团：点击转一圈轨道（只做装饰，不参与数据）
+    const mascotBtn = $('brandMascot');
+    if (mascotBtn) mascotBtn.addEventListener('click', () => {
+      mascotBtn.classList.remove('wobble');
+      void mascotBtn.offsetWidth;
+      mascotBtn.classList.add('wobble');
+      setTimeout(() => { try { mascotBtn.classList.remove('wobble'); } catch { /* ignore */ } }, 700);
+    });
   })();
 })();

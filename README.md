@@ -19,7 +19,7 @@
   <img alt="DSH plugin" src="https://img.shields.io/badge/DSH-plugin-8b5cf6">
 </p>
 
-> **发行状态**：当前版本 **v1.1.0**（大众核心档与自选开关、开箱自检、数据安全与恢复、性能与可重建索引、本地可视化工作台、文档重排）。发行说明见 [CHANGELOG](CHANGELOG.md)，验收记录见 [发行清单](docs/RELEASE-CHECKLIST.md)。
+> **发行状态**：npm/GitHub 当前已发布版本 **v1.1.0**；**v1.2.0 尚未发布**——新增工作台视觉主题「纸上天文台」、模型归纳不默认绑定任何厂商（用户自选）、工作台 API Key 系统保护存储（Windows DPAPI CurrentUser）、工作台真实闭环修复、使用反馈参与事实召回、meow-memory 单向导入与主线切换工具。发行说明见 [CHANGELOG](CHANGELOG.md)，发布检查见 [发行检查清单](docs/RELEASE-CHECKLIST.md)。
 
 <p align="center">
   <img src="docs/demo.gif" alt="dsh-memory-tracks: raw quotes, facts with refs, and reflection reports" width="100%">
@@ -32,7 +32,7 @@
 推荐 **Node 24**（`engines.node` 要求 `>=22`）。三种装法任选其一，装完重启一次宿主：
 
 ```bash
-# A. 从 npm 装（当前 1.1.0）
+# A. 从 npm 装（最新发布 1.1.0；1.2.0 尚未发布——可用打包出的 tgz 或本地目录安装）
 dsh plugin --profile desktop add dsh-memory-tracks
 
 # B. 从 GitHub 作为 bundle 装
@@ -60,7 +60,7 @@ allowBuilds:
   sharp: true
 ```
 
-> pnpm 11 的放行行为本仓库未在真实 pnpm profile 复验（只按语义与文档评估）；npm 路径已实测。见 [发行清单](docs/RELEASE-CHECKLIST.md) 的未覆盖项。
+> pnpm 11 的放行行为本仓库未在真实 pnpm profile 复验（只按语义与文档评估）；npm 路径已实测。见 [发行检查清单](docs/RELEASE-CHECKLIST.md) 的未覆盖项。
 
 ### 2. 最小配置
 
@@ -120,17 +120,19 @@ allowBuilds:
 
 ## 本地工作台（`/ui`）
 
-插件启动后在本机回环地址起一个本地网页（默认 `http://127.0.0.1:18800/ui`，端口由 `webPort` 决定，只监听 `127.0.0.1`；离线可用，不引用任何外部 CDN / 网络字体 / 在线图标）。左侧唯一固定导航栏五张大卡，点一张大卡后主区顶部只显示该类的小类标签：
+插件启动后在本机回环地址起一个本地网页（默认 `http://127.0.0.1:18800/ui`，端口由 `webPort` 决定，只监听 `127.0.0.1`；离线可用，不引用任何外部 CDN / 网络字体 / 在线图标）。左侧唯一固定导航栏五张大卡，点一张大卡后主区顶部只显示该类的小类标签。视觉主题是 **「纸上天文台 / The Paper Observatory」**：白天是暖纸 + 墨绿 + 铜金细线的编辑手帐，记忆年轮是翻页后的深蓝夜观星台；原创 SVG 图标与「团团」小星云全部本地随包（无外链、无远程字体、无新框架），`prefers-reduced-motion` 下关闭星屑/数字滚动/眨眼、自转与落章。第二轮精修：总览收敛为四段、空馆团团提灯迎宾、潮汐七枚邮戳、旧日回声便签、自动整理四 tab 真正互斥、去胶囊化状态行与按钮层级、候选稿笺正文为主、成功动作一枚很轻的小邮票落章。数字排版：统计/摘星/藏品/轨道核心/ribbon/收藏架/邮戳数字用齐线等宽 `--num`（Bahnschrift 等回退栈，`tabular-nums lining-nums`），刊头日期用齐线衬线 `--num-serif`（Cambria），旧式高低不齐的 Georgia 数字不再用于计数。
 
 | 大卡 | 小类 | 能做什么 |
 |---|---|---|
-| **总览** | 状态与轨道 | 插件名 / 版本与发行状态（`1.1.0 已发布`）、档位、可用工具数、运行是否正常、数据目录可写、语义模式及字面回退原因、最近自动整理结果；记忆结构速览（原话 → 事实/决定/教训 → 规律/经验；另有日记/信/里程碑）；**记忆轨道图**（点击节点高亮关联链） |
-| **功能开关** | 进阶整理 7｜个人记录 10｜实验功能 4 | 一张大卡管所有自选模块启停：顶部窄栏说明大众核心 14 项固定可用（不混进开关行）；每个模块显示中文名、一句话用途、最右开关；点行原地展开依赖、关掉影响、当前是否生效 / 是否需重载 |
-| **记忆库** | 原话时间线｜事实｜关系图 | 原话按时间/角色呈现，点开看原文与关联事实；事实只展示当前有效内容（被取代/缺出处/私密默认不摆出），点条目展开出处原话、取代链与支撑方法卡；关系图同轨道图 |
-| **自动整理** | 运行状态｜整理日志 | 只读：反思/归纳模式、是否可用、今日次数/限额、最近结果；日志来自真实 `organize-log.jsonl` / `reflections/runs.jsonl` / `distill-daily.jsonl`（写盘才记，dryRun 不记），含依据的 keep/drop、耗时与跳过/失败原因；不提供人工待办队列 |
-| **数据与备份** | 存储位置｜备份恢复｜导入导出｜索引状态 | 真实路径/大小/可写状态；`mem_backup` / `mem_restore`（先预演再确认写入，只补缺不覆盖）；`mem_import` / `mem_export`（导入先预演、确认后写原文轨）；索引 mode/cache/路径/大小与需确认的重建 |
+| **总览** | 状态与轨道 | 今日星报四段（约 1600px 可读完，不再像统计后台）：① 晨报 masthead（日期 + 按时段问候 + 团团 + 真实状态印章：本地保存 / 模型归纳已配置或「可选模型未配置」/ 仅本机离线）→ 今日摘星简报（今日新原话 / 今日新事实 / 连续记录天数，均为本地真实计算，今天没记不扣）→ 3 张主藏品卡（原话 / 有效事实 / 原文天数）+ 一条「收藏册」小字行（规律 / 经验 / 日记 / 信 / 里程碑）；② 记忆潮汐：近 7 天七枚邮戳/星图印记（有原话的日期盖墨色戳，今天套金环，空日留灰淡空戳，点一枚跳原话时间线）；③ **圆点星轨 + 右侧全文阅读**（点珠换全文）；④ 旧日回声（夹在书里的便签：纸胶带 + 回形针 + 轻纸纹；随机翻出一条今天之前的公开原话，可「再翻一页」；私密/隔离永不出现；没有旧原话时给团团空态）+「最近记下的」3 条有效事实摘要。**全新空馆（0 条）**不走统计式晨报：团团提灯迎宾 + 一句怎么开始 + 三步引导 + 只 3 个真实为 0 的主数字，不摆一排 0 卡片像考卷。**「更多状态 / 系统体检」**（记忆结构速览 + 插件版本 / 档位 / 工具数 / 语义模式 / 最近整理）默认收进末尾折叠 details，普通用户首页不用先看到插件版本 / 35 工具 / YAML 参数 |
+| **功能开关** | 进阶整理 7｜个人记录 10｜实验功能 4 | 一张大卡管所有自选模块启停：顶部窄栏说明大众核心 14 项固定可用（不混进开关行）；按用途分三组（进阶整理 / 个人记录 / 实验功能）各带分组头；每个模块一行只留「中文名 + 一个状态 + 开关」（不再同时堆「已开启 · 生效中」与「预设: 开」两枚徽章）；点行原地展开依赖、关掉影响、内部工具名（如 `mem_*`）、当前是否生效 / 是否需重载 |
+| **记忆库** | 原话时间线｜事实｜关系图 | 原话与事实的搜索、角色/层筛选都是**服务端全库检索**（不再只过滤已加载的前几十条；单页上限原话 80 / 事实 300，超出会提示「还有更多，请加关键字或按层缩小」）；点开原话看原文与关联事实（可跳「在事实页查看」）；事实只展示当前有效内容（被取代/缺出处/私密默认不摆出），点条目展开出处原话（可点「在原话时间线定位 ↗」跳回原话；出处不可见时明确说明）、取代链与支撑方法卡，并显示一行「使用校准」（帮上忙 / 没帮上次数与排序系数，如 `帮上忙 2 · 没帮上 0 · 排序系数 ×1.033`；无反馈显示 `尚无使用反馈 · 排序系数 ×1.000`）；关系图即「记忆年轮」（深蓝夜观星台：一天一圈、彩珠、金环白核里程碑、自转/暂停/复位/拖拽/点珠读全文；角部刻度罗盘为纯装饰）：原话成星、事实成珠，点星珠读局部关系（一条原话最多列 8 条关联事实，其余在「事实」页可查），图例写明「覆盖全部可见记录」 |
+| **记忆库** | 原话时间线｜事实｜关系图 | 原话与事实的搜索、角色/层筛选都是**服务端全库检索**（不再只过滤已加载的前几十条；单页上限原话 80 / 事实 300，超出会提示「还有更多，请加关键字或按层缩小」）；点开原话看原文与关联事实（可跳「在事实页查看」）；事实只展示当前有效内容（被取代/缺出处/私密默认不摆出），点条目展开出处原话（可点「在原话时间线定位 ↗」跳回原话；出处不可见时明确说明）、取代链与支撑方法卡，并显示一行「使用校准」（帮上忙 / 没帮上次数与排序系数，如 `帮上忙 2 · 没帮上 0 · 排序系数 ×1.033`；无反馈显示 `尚无使用反馈 · 排序系数 ×1.000`）；关系图即「记忆年轮」（深蓝夜观星台：一天一圈、彩珠、金环白核里程碑、自转/暂停/复位/拖拽/点珠读全文；角部刻度罗盘为纯装饰）：原话成星、事实成珠，点星珠读局部关系（一条原话最多列 8 条关联事实，其余在「事实」页可查），图例写明「覆盖全部可见记录」 |
+| **数据与备份** | 存储位置｜备份恢复｜导入导出｜索引状态 | 顶部状态绶带（真实总大小 / 可写 / 条目数；备份数 / 最近一次 / 只补缺不覆盖；索引状态 / 记录 / 缓存）；真实路径/大小/可写状态；`mem_backup`（每次新文件名，同毫秒不撞名）/ `mem_restore`（**先预演拿一次性确认令牌**，再带令牌确认写入；只补缺不覆盖；令牌 10 分钟有效、用后即废、路径一改需重新预演）；`mem_import`（同样先预演拿令牌）/ `mem_export`（每次写唯一文件名，不追加、不覆盖旧导出）；索引 mode/cache/路径/大小与需确认的重建（缓存写不进磁盘时明确告警，不报假成功） |
 
-**功能开关怎么生效**：`edition` 只是**初始预设**（`core` → 21 个自选模块默认关闭、只注册核心 14 个；`full` → 默认全开 35 个），**不是硬上限**。无论 `core` 还是 `full`，都能在工作台「功能开关」把 21 个自选模块任意打开/关闭：打开即真实注册工具、关闭即注销并拦截调用，**即时生效**；选择写入数据目录的 `workbench-config.json`（`{version:2, edition, overrides:{tool:true|false}, disabledModules:[...], updatedAt}`，临时文件 + rename 原子写，`overrides` 是用户覆盖层、未覆盖的模块跟随当前 `edition` 预设），重启后保持；删掉该文件即回到 `edition` 预设。旧 v1 文件（只有 `disabledModules` 列表）按「列表里的关、其余跟随预设」兼容读取。也可在配置里写 `disabledModules: [...]` 作为初始关闭项（文件优先）。**关闭只停用、不删数据**；大众核心 14 项固定可用、不可关闭。`mem_distill` / `mem_shadow_report` 的后台部分（`autoDistill` / `distillDaily` / `shadow`）只在启动时读取，页面会提示需重载宿主；其余工具注册即时生效。
+**使用反馈怎么影响召回（使用校准）**：`mem_recall_used` 记下的「有用 / 没用」会参与**事实轨**下一次召回的有界重排——`mem_recall` 与 `mem_glance` 对已通过原有门槛的候选按 `原始分 × 系数` 排序，系数 = `0.9 + 0.2 × (ok + 2) / (ok + miss + 4)`，永远在 `[0.9, 1.1]`；没反馈过的恰为 `1.0`（顺序与以前完全一致）。它只让相近的候选换一点位次，不把不相关事实捞进来，不改事实内容/层/时间/重要度/有效状态，也不是纠错或真理优先级；`hits` 不参与。想清零：清空 `facts-usage.json` 里相应记录即可回到中性（没有删除事实的接口）。工作台「记忆库 → 事实」展开详情可看到这行「使用校准」。
+
+**功能开关怎么生效**：`edition` 只是**初始预设**（`core` → 21 个自选模块默认关闭、只注册核心 14 个；`full` → 默认全开 35 个），**不是硬上限**。无论 `core` 还是 `full`，都能在工作台「功能开关」把 21 个自选模块任意打开/关闭：打开即真实注册工具、关闭即注销并拦截调用，**即时生效**；选择写入数据目录的 `workbench-config.json`（`{version:2, edition, overrides:{tool:true|false}, disabledModules:[...], updatedAt}`，临时文件 + rename 原子写，`overrides` 是用户覆盖层、未覆盖的模块跟随当前 `edition` 预设），重启后保持；删掉该文件即回到 `edition` 预设。旧 v1 文件（只有 `disabledModules` 列表）按「列表里的关、其余跟随预设」兼容读取。也可在配置里写 `disabledModules: [...]` 作为初始关闭项（文件优先）。**关闭只停用、不删数据**；大众核心 14 项固定可用、不可关闭。`mem_distill` / `mem_shadow_report` 的后台部分（`autoDistill` / `distillDaily` / `shadow`）若写在 YAML 里只在启动时读取，页面会提示需重载宿主；在「自动整理 → 模型归纳设置」里改的 `autoDistill` / `distillDaily` 保存后即时生效（下一次满足条件的用户消息即触发）；其余工具注册即时生效。
 
 > 本地接口都在 `/api/wb/*`（仅回环；变更请求必须带 `x-wb-request: 1`，带 `Origin` 时必须为本机；静态资源走白名单，无任意文件读取；页面数据一律 JSON + `textContent` 渲染防 XSS）。既有 `/memory`、`/vault` 页面与全部工具行为不变。
 
@@ -157,7 +159,9 @@ allowBuilds:
 | `backup/` | `mem_backup` 的 `.tgz`（在数据目录里面，清空前先拷出去） |
 | `index/raw-index-v1.jsonl` | 原文轨的可重建索引缓存。**不是数据**：删掉整个 `index/` 即可，下次自动从 `raw/` + `archive/` 重建，结果不变 |
 | `export/`、`reflections/`、`diary/`、`experiences/`、`cards/`、`trace/` 等 | 导出包、反思报告、日记、经验、方法卡与实验产出（完整列表见进阶文档） |
+| `facts-usage.json` | 事实的使用计数：`hits` / `lastHit` 与 `mem_recall_used` 记下的 `usedOk` / `usedMiss` / `usedNote`（使用校准系数的来源；清空相应记录即回到中性 `1.0`） |
 | `workbench-config.json` | 本地工作台「功能开关」的持久化设置（v2：`overrides` 用户覆盖层 + 派生 `disabledModules` 列表；原子写；删掉即回到 `edition` 预设） |
+| （不在数据目录）用户配置目录 `dsh-memory-tracks/distill.json` | 工作台「模型归纳设置」保存的服务/模型/Base URL/自动开关与 API Key（Windows `%APPDATA%\dsh-memory-tracks`，macOS `~/Library/Application Support/dsh-memory-tracks`，Linux `$XDG_CONFIG_HOME` 或 `~/.config/dsh-memory-tracks`；可用 `distillSecretsDir` 或环境变量 `DSH_MEMORY_TRACKS_SECRETS_DIR` 覆盖）。**刻意不放在数据目录**：不进备份包、不进 `mem_export`、不随数据同步。文件格式 version 2：**Windows 默认用当前用户的 DPAPI 加密 Key**（`enc: "os-dpapi"`，密文绑定提供商 + Base URL，防篡改/防换目标复用）；Electron 宿主 `safeStorage` 实际可用时优先用它；其它平台没有可用保护时**拒绝保存 Key（不落明文）**（见「隐私与边界」） |
 | `organize-log.jsonl` | 自动整理真实写盘的留痕（`dream` 合并、`mem_reflect report/commit`、`auto-distill`；dryRun 不记），供工作台「自动整理」只读展示 |
 | `imports/` | 工作台「导入导出」列出的待导入 `.jsonl` 候选文件（可放这里，也可直接填绝对路径） |
 
@@ -165,8 +169,11 @@ allowBuilds:
 
 ## 隐私与边界
 
+> 面向非技术用户的简版问答见 [docs/FAQ.zh.md](docs/FAQ.zh.md)；完整威胁模型与安全边界见 [docs/SECURITY.zh.md](docs/SECURITY.zh.md)。
+
 - **默认只在本地读写文件**，不向外部发送数据；没有内置密钥。
-- **例外只有你显式开启的**：① 自动归纳（`autoDistill` / `distillDaily`，默认关，仅 `full`；开启并配置 API Key 后才会调用你指定的 DashScope 兼容接口）；② 单 owner 压缩引擎（`owner: true`，默认关，仅 `full` 实验能力；摘要请求走你当前配置的模型路由，会产生真实模型调用）。两者默认都不开，`core` 下强制关闭。
+- **例外只有你显式开启的**：① 自动归纳（`autoDistill` / `distillDaily`，默认关，仅 `full`；在工作台「自动整理 → 模型归纳设置」或 YAML/环境变量里配置 API Key 并开启后，才会调用你指定的 DashScope / OpenAI 兼容接口——开启后你在会话里发消息会后台触发归纳请求；只保存设置不联网。**测试连接与归纳都会把相关记忆片段发给你配置的模型服务，可能产生费用**；测试连接只发一条 `ping`、`max_tokens: 1` 的最小鉴权请求，不写事实/候选/计数）；② 单 owner 压缩引擎（`owner: true`，默认关，仅 `full` 实验能力；摘要请求走你当前配置的模型路由，会产生真实模型调用）。两者默认都不开，`core` 下强制关闭。
+- **模型归纳的 API Key**：只写不回显——工作台 GET 只返回是否已配置、来源、尾号（长度 ≥12 时才给 `••••` + 后 4 位），任何 API 回包、页面 DOM、日志、异常、trace、记忆与导出包都不含明文。存储优先级：**工作台保存 > 显式 `distillKeyPath` > 环境变量**；环境变量只认当前提供商的变量（DashScope 只用 `DASHSCOPE_API_KEY`，OpenAI 兼容只用 `OPENAI_API_KEY`，不跨提供商借用）；「清除密钥」只清工作台保存的那份，不删 keyfile/环境变量。**Key 与目标绑定**：工作台保存的 Key 记住保存时的提供商 + Base URL；只改模型或开关、同目标留空保存都保留 Key；换了提供商或 Base URL 且没填新 Key 时，旧 Key 会被清除并明确提示重新输入（不会把旧厂商的 Key 发给新端点）；带新 Key 保存则直接替换；`test` 在表单目标与已生效目标不同时也不复用旧 Key。旧版本留下的无绑定 Key 记录默认不信任，读取时忽略，下次保存或清除即从文件移除。远程端点只允许 HTTPS（仅 `localhost`/`127.0.0.1`/`[::1]` 允许 HTTP 本机推理，可无鉴权），拒绝带用户名密码/查询串/片段的 URL，不跟随 HTTP 重定向，Key 只发往规范化后的 Base URL。**系统保护存储（1.2.0）**：Windows 上工作台保存的 API Key 默认用 **DPAPI（CurrentUser）** 加密落盘（系统自带 PowerShell + .NET `ProtectedData`，无新增依赖；密钥只经 stdin/stdout，不写命令行参数/环境变量/临时明文文件/日志），密文绑定「提供商 + 规范化 Base URL」（改目标或篡改/截断密文都无法解密，不会降级明文，也不会把旧 Key 发给新目标）。目录同时用 `icacls` 去继承只授当前用户。**能防什么**：拷走 `distill.json` 文件或整块磁盘文件给别人/别的机器解不开；其它 Windows 用户、未登录的离线读取解不开；改密文/换绑定地址会被拒；日志/API/导出/备份不含 Key。**不能防什么**：以**当前 Windows 用户身份**运行的恶意程序、被接管的当前账户、键盘记录、管理员/调试器读进程内存——DPAPI CurrentUser 不防这些，请自行用系统账户与磁盘加密保护。Electron 宿主注入且实际探测可用的 `safeStorage` 优先；**其它平台**（或探测不到可用保护时）默认 **fail-closed**：工作台拒绝保存 API Key（不落明文），但仍可在「测试连接」里用本次输入的 Key 临时测试（不落盘），或改用环境变量 `DASHSCOPE_API_KEY` / `OPENAI_API_KEY` / `distillKeyPath`。旧版（v1.2）明文 Key（有绑定）在可加密平台首次启动或下次保存时原子升级为系统加密并删除旧明文，失败则旧明文原样保留、不丢 Key。**备份注意**：`distill.json` 不随记忆数据备份；若要迁移到另一台电脑或另一个 Windows 用户，密文无法解密，需要在新环境重新输入一次 Key。**故障处理**：若界面显示「已保存的密钥无法解密」或「密钥保护不可用」，清除密钥后重新输入，或改用环境变量/keyfile；不会静默降级为明文。
 - **语义检索**（可选，默认不开箱即用）由使用者自备的运行库和小模型 `Xenova/bge-small-zh-v1.5` 在本机推理；包内不携带权重、不会自动下载，缺运行库/模型时退回字面。
 - **不夸「绝对安全」**：数据是你本机上的明文 JSONL 文件，能读这个目录的人就能读内容；没有加密静态存储。敏感内容请自行用系统权限或加密盘保护；`ns=private` / `ns=isolated` 的记录不进自动报告、健康抽检与合并建议，但这只是插件内的过滤，不是加密。
 - **删除/保留/恢复**：原文轨永不自动删（只归档）；事实被取代不删；恢复只补缺不覆盖；备份包在数据目录内，清空前先拷出；卸载不删数据，删不删由你。
@@ -207,8 +214,14 @@ allowBuilds:
 ```yaml
     owner: false                    # 单 owner 压缩引擎（实验性，默认关；只有 true 才接管 ctx.compaction）
     shadow: false                   # shadow-run 观察器（实验性，默认关；true 才注册 llm/stream 旁听）
-    autoDistill: false              # 自动归纳候选（需配置 API Key；默认关）
-    distillDaily: false             # 每日自动归纳（默认关）
+    autoDistill: false              # 自动归纳候选（需配置 API Key；默认关；也可在工作台「自动整理 → 模型归纳设置」里开关）
+    distillDaily: false             # 每日自动归纳（默认关；同上）
+    # 模型归纳不预设厂商：下面两项留空 = 未选择（手动归纳/自动归纳都不可用，本地规则反思不受影响）；
+    # 请在工作台「自动整理 → 模型归纳设置」里主动选择服务商并填写模型名，或在 YAML 里显式写：
+    # distillProvider: dashscope    # 可选：dashscope（阿里云百炼）| openai（OpenAI 兼容服务）
+    # distillModel: <所选服务商提供的模型名>   # 必填，没有默认模型
+    distillBaseUrl: ''              # 可选：高级 Base URL（选定服务商后留空 = 用该服务商官方地址；远程仅 HTTPS，loopback 可 HTTP）
+    # distillSecretsDir: ''         # 可选：工作台密钥文件目录（默认用户配置目录，不在数据目录）
     # 其余 owner* / shadowDir / distill* / biliDbPath 等见进阶文档
 ```
 
@@ -241,8 +254,10 @@ allowBuilds:
 |---|---|
 | [docs/DETAIL.zh.md](docs/DETAIL.zh.md) / [docs/DETAIL.md](docs/DETAIL.md) | 插件详情页（中 / 英）：它解决什么、核心工作流、数据与隐私、工具与配置概览 |
 | [docs/ADVANCED.zh.md](docs/ADVANCED.zh.md) / [docs/ADVANCED.md](docs/ADVANCED.md) | 进阶与实验（中 / 英）：`full` 35 工具、陪伴、shadow-run、billion-context 只读导入、单 owner 压缩引擎、反思细节、M3 数据安全细节、M4 性能与索引、完整配置 |
-| [docs/RELEASE-CHECKLIST.md](docs/RELEASE-CHECKLIST.md) | 发行验收清单：快照、打包、干净安装、冷启、回归、隐私审查、用户批准闸门 |
-| [CHANGELOG.md](CHANGELOG.md) | 变更记录（1.1.0 发行说明） |
+| [docs/RELEASE-CHECKLIST.md](docs/RELEASE-CHECKLIST.md) | 发行检查清单：版本、打包、干净安装、冷启、回归、隐私审查、发布执行 |
+| [docs/SECURITY.zh.md](docs/SECURITY.zh.md) / [docs/SECURITY.md](docs/SECURITY.md) | 安全与隐私说明（中 / 英）：数据是否外发、API Key 存哪怎么保护、威胁模型能防/不能防、本地 HTTP 防线、备份迁移与故障、已知限制 |
+| [docs/FAQ.zh.md](docs/FAQ.zh.md) | 常见问题（面向不写代码的用户）：安装、费用、关闭联网、Key 安全、备份恢复、已知限制 |
+| [CHANGELOG.md](CHANGELOG.md) | 变更记录（1.1.0 已发布 + 1.2.0 待发布） |
 
 ## 自测
 
@@ -259,9 +274,23 @@ node tests/upgrade.test.mjs
 node tests/safety.test.mjs
 node tests/index.test.mjs
 node tests/scale.test.mjs
+node tests/usefulness.test.mjs
+node tests/workbench-ui.test.mjs
+node tests/meow-import.test.mjs
+node tests/mainline-switch.test.mjs
+node tests/distill-key.test.mjs
+node tests/distill-dpapi.test.mjs
+node tests/distill-ui.test.mjs
+node tests/product-readiness.test.mjs
+node tests/product-readiness-ui.test.mjs
+node tests/a11y-ui.test.mjs
+node tests/distill-privacy.test.mjs
+node --test tests/http-defense.test.mjs
+node --test tests/distill-neutral.test.mjs
+node --test tests/visual.test.mjs
 ```
 
-全部用临时目录与假 ctx（owner 测试需宿主模块，见 `tests/owner.test.mjs` 顶部说明），不联网、不下载模型、不碰真实 `~/.dsh/memory-tracks`。各套件覆盖范围见 [进阶与实验文档](docs/ADVANCED.zh.md#自测与回归)。
+全部用临时目录与假 ctx（owner 测试需宿主模块，见 `tests/owner.test.mjs` 顶部说明），不联网、不下载模型、不碰真实 `~/.dsh/memory-tracks`。`meow-import` / `mainline-switch` 默认 dry-run，只对临时副本或显式 `--target` / `--config` 生效；`workbench-ui` / `a11y-ui` / `distill-ui` / `product-readiness-ui` / `visual` 需要本机 Edge/Chrome，找不到时如实 skip（`a11y-ui` 的静态对比度/焦点/aria 用例与 `visual` 的静态规则无浏览器也会跑）。各套件覆盖范围见 [进阶与实验文档](docs/ADVANCED.zh.md#自测与回归)。
 
 ## 边界
 

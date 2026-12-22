@@ -24,12 +24,16 @@ const ok = (cond, name) => { if (cond) { pass++; console.log(`  ok   ${name}`) }
 const tmpRoot = mkdtempSync(join(tmpdir(), 'workbench-test-'))
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
 
+const BAD_PORTS = new Set([19, 20, 21, 22, 23, 25, 42, 43, 53, 67, 68, 69, 77, 79, 87, 95, 101, 102, 103, 104, 109, 110, 111, 113, 115, 117, 119, 123, 135, 137, 138, 139, 143, 161, 162, 163, 165, 167, 170, 171, 172, 173, 175, 177, 179, 181, 183, 184, 186, 187, 189, 191, 192, 193, 194, 195, 197, 199, 389, 419, 465, 512, 513, 514, 515, 526, 530, 531, 532, 540, 548, 554, 556, 563, 587, 601, 636, 989, 990, 993, 995, 1719, 1720, 1723, 2049, 3659, 4045, 4190, 5060, 5061, 6000, 6566, 6665, 6666, 6667, 6668, 6669, 6679, 6697, 10080]) // fetch/undici 禁用端口：临时端口偶发落到这些端口会让 fetch 直接报 bad port
 const freePort = async () => {
-  const s = createServer()
-  await new Promise((res) => s.listen(0, '127.0.0.1', res))
-  const port = s.address().port
-  await new Promise((res) => s.close(res))
-  return port
+  for (let attempt = 0; attempt < 20; attempt++) {
+    const s = createServer()
+    await new Promise((res) => s.listen(0, '127.0.0.1', res))
+    const port = s.address().port
+    await new Promise((res) => s.close(res))
+    if (!BAD_PORTS.has(port)) return port
+  }
+  throw new Error('无法分配到可 fetch 的临时端口')
 }
 
 const makeCtx = () => {
@@ -156,7 +160,12 @@ try {
   // ── meta / overview
   const meta = (await env.getJson('/api/wb/meta')).body
   ok(meta.ok && meta.plugin && meta.plugin.name === 'dsh-memory-tracks', 'meta 返回插件名')
-  ok(meta.plugin.version === '1.1.0' && /1\.1\.0 已发布/.test(meta.plugin.releaseStatus) && !/未发布/.test(meta.plugin.releaseStatus), `meta 如实显示版本与发行状态（${meta.plugin.version} / ${meta.plugin.releaseStatus}）`)
+  const pkgVer = JSON.parse(readFileSync(join(import.meta.dirname, '..', 'package.json'), 'utf8')).version
+  const PUBLISHED = ['1.1.0']
+  const verOk = PUBLISHED.includes(pkgVer)
+    ? (meta.plugin.version === pkgVer && meta.plugin.releaseStatus === pkgVer + ' 已发布')
+    : (meta.plugin.version === pkgVer && meta.plugin.releaseStatus === pkgVer + ' 未发布')
+  ok(verOk, 'meta 如实显示版本与发行状态（' + meta.plugin.version + ' / ' + meta.plugin.releaseStatus + '）')
   const ov = (await env.getJson('/api/wb/overview')).body
   ok(ov.ok && ov.edition === 'full' && ov.toolCount === 35, `overview 返回档位与工具数（${ov.edition} / ${ov.toolCount}）`)
   ok(ov.dirWritable === true && typeof ov.dirError === 'string', 'overview 报告数据目录可写状态')
@@ -292,7 +301,7 @@ try {
   ok(rNo.body.ok === false && /确认/.test(rNo.body.error || ''), '恢复未确认时被拒绝')
   const rBad = await env.postJson('/api/wb/restore/plan', { path: join(dir, '..', '..', '不存在.tgz') })
   ok(rBad.body.ok === false, '不存在的备份路径返回明确错误')
-  const rOk = await env.postJson('/api/wb/restore', { path: bkPath, confirm: true })
+  const rOk = await env.postJson('/api/wb/restore', { path: bkPath, confirm: true, token: rp.body.token })
   ok(rOk.body.ok === true && rOk.body.result && rOk.body.result.added === 0, '恢复已存在备份：全部跳过、不覆盖（added=0）')
   // 恢复后本地数据未变
   const ovAfter = (await env.getJson('/api/wb/overview')).body
@@ -312,7 +321,7 @@ try {
   ok(impP.body.ok === true && impP.body.plan.written === 2, `导入预演报告将写入 2 条（实际 ${impP.body.plan && impP.body.plan.written}）`)
   const impNo = await env.postJson('/api/wb/import', { path: impFile })
   ok(impNo.body.ok === false && /确认/.test(impNo.body.error || ''), '导入未确认时被拒绝')
-  const impDo = await env.postJson('/api/wb/import', { path: impFile, confirm: true })
+  const impDo = await env.postJson('/api/wb/import', { path: impFile, confirm: true, token: impP.body.token })
   ok(impDo.body.ok === true && impDo.body.result.written === 2, '确认后导入写入 2 条原话')
   const rawAfterImp = (await env.getJson('/api/wb/raw?limit=200')).body
   ok(rawAfterImp.records.some((r) => String(r.text).includes('<b>粗体</b>')), '导入的原话出现在原话时间线（文本原样 JSON）')

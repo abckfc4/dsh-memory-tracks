@@ -3,6 +3,8 @@ node_modules/
 *.log
 *.tgz
 eval/
+# 本地基准原始数据（含本机路径，不进仓库/不进包）
+bench/results/
 .DS_Store
 
 # JiuwenSwarm runtime file operation logs

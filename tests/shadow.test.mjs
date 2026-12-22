@@ -264,6 +264,9 @@ ok(typeof llmHandler === 'function', 'shadow 打开：注册了 llm/stream 监�
   utimesSync(mf, fixed, fixed)
   const cacheHit1 = ob3.observe({ sessionId: SID, messages: [{ role: 'user', id: 'm1', content: 'hello' }] })
   ok(cacheHit1 && cacheHit1.would_rewrite === false, 'manifest 缓存 fixture：固定 mtime 下首次读 zz')
+  // Windows 上 ctime 粒度可能较粗（~15ms）：同一刻度内连续写两次会得到相同 ctime，缓存看起来仍新鲜。
+  // 真实改写发生在两次观察之间，这里等待超过一个刻度再写，避免测试偶发。
+  { const t0 = Date.now(); while (Date.now() - t0 < 40) { /* spin */ } }
   writeFileSync(mf, lineM, 'utf8')
   utimesSync(mf, fixed, fixed)
   const cacheHit2 = ob3.observe({ sessionId: SID, messages: [{ role: 'user', id: 'm1', content: 'hello' }] })
