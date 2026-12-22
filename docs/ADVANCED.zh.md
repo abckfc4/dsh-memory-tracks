@@ -61,7 +61,7 @@ adjustedScore = rawScore * factor         // 无反馈恰为 1.0
 | `mem_recall_used` / `mem_rule_used` | 回报检索结果、规则是否真的有用 |
 | `mem_read` | 按 `rid` 取回原话，一个字都不摘要 |
 | `mem_chain` | 顺着引用关系在事实、原话、方法卡、规律、原则之间走 |
-| `mem_status` | 开箱自检 + 状态：档位与可用工具数、数据目录是否可写、语义回忆状态（已开启/已关闭/尚未触发/字面模式+原因）、网页端口是否被占用；以及条数、有效/被取代、今天写了多少、欠账 |
+| `mem_status` | 开箱自检 + 状态：档位与可用工具数、数据目录是否可写、语义回忆状态（已开启/已关闭/未安装语义模型（可选）/待加载/字面模式+原因）、网页端口是否被占用；以及条数、有效/被取代、今天写了多少、欠账 |
 | `mem_intend` | 声明 / 关掉一条未结线索，可带到期日 |
 | `mem_diary` | 往 `diary/<日期>.md` 追加日记 |
 | `mem_exp` | 写带 `when` 关键词的经验；命中才注入 |
@@ -247,7 +247,7 @@ node bench/m4-baseline.mjs --label before --dir "%TEMP%/m4corpus" --runs 5 --mod
   - **shadowDir 口径**：观察器读 `<shadowDir>/blocks.jsonl` 与 `<shadowDir>/msg-index.json`（或回退 `messages.jsonl`），写 `<shadowDir>/shadow.jsonl`。若单独把 `shadowDir` 指到别处，须确认该目录就是 `mem_source_link apply` 的 `trace/` 目录，否则 manifest 缺失、观察器直接跳过（`manifest_missing`）。
 - **billion-context 只读导入（原型）**：`mem_source_status` / `mem_source_link` / `mem_trace` 只读 bili 源库（默认 `~/.local/share/billion-context/sessions/index.db`，可用 `biliDbPath` 或参数 `db` 指定）与 raw 轨，产出只写到本插件自己的 `trace/`（`blocks.jsonl`、`links.jsonl`、`messages.jsonl`、`msg-index.json`）；读活库一律先把 `index.db`（连同已存在的 `-wal`/`-shm`）复制到临时目录再打开副本，不在活库目录创建或触碰任何 sidecar；不改 raw 原文。
 - **单 owner 压缩引擎（实验性，默认关）**：只有 `owner: true` 才注册 `ctx.compaction`；默认 `false` 时行为与旧版完全一致，也不存在隐式抢座。启用时宿主里现有的压缩实现（`compaction-basic` 或 billion-context 压缩）必须先关掉，插件发现座位已被占用会拒绝挂载；单 owner 的语义是这段会话的压缩只由 memory-tracks 负责。它可在 `agent/pre-step`（`ownerAuto: true`）或上下文溢出时触发，摘要请求走当前已配置/已回答的模型路由（可用 `ownerSummarizationProvider` / `ownerSummarizationModel` 固定），会产生真实模型调用。窗口以当前模型解析值为准，摘要目标窗口不足时按预算降级为滚动摘要；摘要请求内容超窗时截断重试，仍失败就不提交半截 surface。被压缩的原话只存在于宿主会话日志和本地原文轨，memory-tracks 不改写 raw，也不修改 system prompt 前缀。真实 DSH 0.3.0-rc.4 临时环境已验证压缩、落盘、回复、重启续跑与回滚；另在隔离副本强制验证普通压力二次压缩与超窗滚动摘要，续聊正常。默认保持未启用。排障可设环境变量 `DSH_OWNER_DEBUG=<日志文件绝对路径>`，引擎把决策点追加到该文件；不设时零开销。
-- **本地语义检索（可选增强）**：`@huggingface/transformers` 是可选 peer dependency，核心不依赖它；权重不再随包分发，`models/` 只保留 `README.md` 空位说明。想用的人自行准备运行库并下载 `Xenova/bge-small-zh-v1.5`，默认要 `q8`（约 24 MB），放到 `<数据目录>/models/Xenova/bge-small-zh-v1.5/` 或 `autoRecallModelCache`；插件不会自动联网下载。缺运行库、模型缺失或加载失败时自动退回字面匹配（不报错、不挡核心工具），`mem_status` 的「语义回忆」会写明是「已开启 / 已关闭 / 尚未触发 / 字面模式（缺运行库/模型加载失败：原因）」。
+- **本地语义检索（可选增强）**：`@huggingface/transformers` 是可选 peer dependency，核心不依赖它；权重不再随包分发，`models/` 只保留 `README.md` 空位说明。想用的人自行准备运行库并下载 `Xenova/bge-small-zh-v1.5`，默认要 `q8`（约 24 MB），放到 `<数据目录>/models/Xenova/bge-small-zh-v1.5/` 或 `autoRecallModelCache`；插件不会自动联网下载。缺运行库、模型缺失或加载失败时自动退回字面匹配（不报错、不挡核心工具），`mem_status` 的「语义回忆」会写明是「已开启 / 已关闭 / 未安装语义模型（可选）… / 待加载（…）/ 字面模式（缺运行库/模型加载失败：原因）」；模型文件不在本地时直接写「未安装语义模型（可选）：当前用字面匹配；不会自动下载模型」。
 - **自动归纳**：只在显式开启并配置 API Key 时调用你选定的模型服务（OpenAI 兼容 `POST {baseUrl}/chat/completions` 协议；DashScope 兼容模式与 OpenAI 兼容服务都走这个协议）；默认关闭，不开启就不联网。**不预设厂商**：全新安装时服务商与模型都为空，必须由你主动选择服务商并填写模型名（没有默认模型）。**发送范围（1.2.0 起）**：只发公开、有效、未被取代、未过期且 `audit` 通过的事实；`ns=private` / `ns=isolated`、被 `supersedes` 指向的旧条、`audit:"no"`、`expired` 一律不发；原话不外发；每次 ≤120 条、单条正文 ≤120 字符、事实清单 ≤16000 字符。模型输出只写成 `experiences/work/auto-*.md` 且带 `status: candidate`（无直写正式经验的通道）；`when` 含控制字符/换行/冒号、`do`/`dont` >200 字符、`evidence` 不是本次发送集合里的真实 id、事实 id 混进 `do`/`dont` 的整条拒绝（`tests/distill-privacy.test.mjs` P1–P6）。
 - **注入卡**：每轮固定的小段说明，只保留变化很慢的内容，避免每轮改字导致前缀缓存重算。
 

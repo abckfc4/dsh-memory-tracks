@@ -316,6 +316,57 @@ try {
     // 小数不超过 4 位
     ok([d1.calibration.utility, d1.calibration.factor].every((v) => Math.round(v * 1e4) / 1e4 === v), 'calibration 数值最多 4 位小数')
   }
+
+  // ============================================================
+  // 6. mem_recall_used 参数误用提示（不写账，正常调用语义不变）
+  // ============================================================
+  {
+    const dir = join(tmpRoot, 'misuse')
+    mkdirSync(dir, { recursive: true })
+    const now = Date.now()
+    const rows = [
+      { id: 'm1', at: now - 1000, layer: 'L2', text: '参数校验用事实一', src: 'mem_note' },
+      { id: 'm2', at: now - 500, layer: 'L2', text: '参数校验用事实二', src: 'mem_note' },
+    ]
+    writeFileSync(join(dir, 'facts.jsonl'), rows.map((f) => JSON.stringify(f)).join('\n') + '\n', 'utf8')
+    const env = await startEnv(dir)
+    const used = env.tools.get('mem_recall_used')
+    const usageFile = join(dir, 'facts-usage.json')
+    const readUsage = () => { try { return JSON.parse(readFileSync(usageFile, 'utf8')) } catch { return {} } }
+
+    const before = JSON.stringify(readUsage())
+    // 误用 1：传了 id / used 而没有 ids（P12 UAT 里真实遇到过的写法）
+    const bad1 = await used.execute({ id: 'm1', used: true })
+    ok(typeof bad1.error === 'string' && /ids/.test(bad1.error) && /id|used/.test(bad1.error) && bad1.n === 0, `误用 {id,used} → 明确报错并提示 ids/ok（${bad1.error || '无 error'}）`)
+    // 误用 2：只传 ok、没有 ids
+    const bad2 = await used.execute({ ok: true })
+    ok(typeof bad2.error === 'string' && /ids/.test(bad2.error) && bad2.n === 0, `误用 {ok} 无 ids → 明确报错（${bad2.error || '无 error'}）`)
+    // 误用 3：ids 为空数组
+    const bad3 = await used.execute({ ids: [], ok: true })
+    ok(typeof bad3.error === 'string' && /ids/.test(bad3.error) && bad3.n === 0, `误用 {ids:[]} → 明确报错（${bad3.error || '无 error'}）`)
+    // 误用 4：ids 不是数组（单个字符串）
+    const bad4 = await used.execute({ ids: 'm1', ok: true })
+    ok(typeof bad4.error === 'string' && /数组|array/i.test(bad4.error) && bad4.n === 0, `误用 ids 为字符串 → 明确报错（${bad4.error || '无 error'}）`)
+    // 误用不写账
+    ok(JSON.stringify(readUsage()) === before, '所有误用调用均未写入 facts-usage.json')
+    // 误用的 render 文本给出错误（不是「记下了」）
+    const bad1Rendered = used.output.render({}, bad1)
+    const bad1Text = Array.isArray(bad1Rendered) ? (bad1Rendered[0] && bad1Rendered[0].text) : bad1Rendered && bad1Rendered.text
+    ok(bad1.error && bad1Text === bad1.error && !/记下了/.test(String(bad1Text)), '误用回显文本 = error（不显示「记下了」）')
+
+    // 正常调用仍然生效：ok=true / ok=false 都记账
+    const good1 = await used.execute({ ids: ['m1'], ok: true })
+    ok(good1.error === undefined && good1.n === 1 && good1.ok === true && good1.okTotal === 1, `正常 ok=true 调用仍生效（${JSON.stringify(good1)}）`)
+    const good2 = await used.execute({ ids: ['m2'], ok: false })
+    ok(good2.error === undefined && good2.n === 1 && good2.ok === false && good2.missTotal === 1, `正常 ok=false 调用仍生效（${JSON.stringify(good2)}）`)
+    // 正常调用后误用一次，不改变已有计数
+    const u1 = readUsage()
+    const badAfter = await used.execute({ id: 'm1', used: true })
+    ok(badAfter.error && JSON.stringify(readUsage()) === JSON.stringify(u1), '正常调用之后的误用不改变已有计数')
+    // 正常传未知 id 仍保持原语义：n=0 不报错
+    const unknown = await used.execute({ ids: ['no-such-id'], ok: true })
+    ok(unknown.error === undefined && unknown.n === 0, `正常 ids 但未知 id → n=0 不报错（保持原语义，${JSON.stringify(unknown)}）`)
+  }
 } catch (e) {
   fail++
   console.log('  FAIL 测试异常：' + ((e && e.stack) || e))

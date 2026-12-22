@@ -1656,7 +1656,10 @@ function cleanDebtText(raw) {
     }
   }
 
-  /** 语义回忆状态：只读当前事实，不加载模型、不联网。四态：已关闭 / 已开启 / 字面模式（失败+原因）/ 尚未触发。 */
+  /** 语义回忆状态：只读当前事实，不加载模型、不联网。四态：已关闭 / 已开启 / 字面模式（失败+原因）/ 待加载（含「未安装（可选）」子态）。
+   *  pending 细分为两种真实情况（只做一次本地 existsSync 判断，不加载模型、不联网）：
+   *   - 模型文件不在本地：明确告诉用户「未安装（可选），当前字面匹配，不会自动下载模型」，避免误以为会自动下载/联网；
+   *   - 模型文件已在本地：如实写「待加载（首次自动回忆/抬眼时尝试加载 …）」。 */
   const semanticState = () => {
     if (!cfg.autoRecallSemantic) {
       return { state: 'off', label: '已关闭', text: '已关闭（autoRecallSemantic=false，只用字面检索）', error: '' }
@@ -1668,7 +1671,17 @@ function cleanDebtText(raw) {
       const why = embFailReason || '未返回原因'
       return { state: 'literal', label: '字面模式', text: `字面模式：缺运行库/模型加载失败（${why}），后续检索仍退回字面`, error: why }
     }
-    return { state: 'pending', label: '尚未触发', text: `尚未触发（待加载：首次自动回忆/抬眼时尝试加载 ${cfg.autoRecallModel} / ${cfg.autoRecallDtype}）`, error: '' }
+    let modelReady = false
+    try { modelReady = hasLocalOnnx(modelCacheDir(), cfg.autoRecallModel, cfg.autoRecallDtype) } catch { modelReady = false }
+    if (!modelReady) {
+      return {
+        state: 'pending',
+        label: '未安装（可选）',
+        text: `未安装语义模型（可选）：当前用字面匹配；不会自动下载模型（首次检索时会尝试加载 ${cfg.autoRecallModel} / ${cfg.autoRecallDtype}）`,
+        error: '',
+      }
+    }
+    return { state: 'pending', label: '待加载', text: `待加载（首次自动回忆/抬眼时尝试加载 ${cfg.autoRecallModel} / ${cfg.autoRecallDtype}）`, error: '' }
   }
 
   const scoreLiteral = (query, qg, qKeys, text) => {
@@ -2618,12 +2631,12 @@ function cleanDebtText(raw) {
   // 不标的话 hits 只说明「被翻出来过」，跟「有用」是两件事。
   reg({
     name: 'mem_recall_used',
-    description: '用完 mem_recall 的结果之后回来说一声：哪几条事实真帮上忙了。ids 传事实 id（可以只传帮上的那几条），ok=false 表示这几条翻了没用。',
+    description: '用完 mem_recall 的结果之后回来说一声：哪几条事实真帮上忙了。用法：mem_recall_used({ ids: ["事实id", ...], ok: true | false, note: "可选" })。ids 必须是数组（取自 mem_recall 结果里每条事实的 id），可以只传帮上的那几条；ok=true 表示帮上了，ok=false 表示这几条翻了没用。不要写成单个 id 或 used 字段，否则不会记账。',
     parameters: {
       type: 'object',
       properties: {
-        ids: { type: 'array', items: { type: 'string' }, description: '事实 id 列表，就是 mem_recall 结果里每行开头的那个。' },
-        ok: { type: 'boolean', description: '这几条帮上了吗。' },
+        ids: { type: 'array', items: { type: 'string' }, description: '事实 id 的数组（字符串数组），就是 mem_recall 结果里每条事实的 id 字段；不是单个 id，也不是 used。' },
+        ok: { type: 'boolean', description: '这几条帮上了吗：true = 帮上了，false = 翻了没用。' },
         note: { type: 'string', description: '一句为什么（可选）。' },
       },
       required: ['ok'],
@@ -2639,7 +2652,18 @@ function cleanDebtText(raw) {
     timeoutMs: 10000,
     async execute(args) {
       const ok = !!args?.ok
-      const ids = Array.isArray(args?.ids) ? args.ids.map((x) => String(x).trim()).filter(Boolean) : []
+      const rawIds = args?.ids
+      // 参数误用提示（不写账、不改变正常调用语义）：常见误用是把 ids 写成单个 id / used 字段，或传空数组。
+      const hasWrongKey = args != null && typeof args === 'object' && ('id' in args || 'used' in args)
+      const idsArr = Array.isArray(rawIds) ? rawIds.map((x) => String(x).trim()).filter(Boolean) : []
+      if (rawIds !== undefined && rawIds !== null && !Array.isArray(rawIds)) {
+        return { error: 'ids 必须是字符串数组，例如 ids: ["事实id1", "事实id2"]（不要传单个字符串或单个 id）；ok 用 true（帮上了）或 false（翻了没用）。', n: 0, ok, okTotal: 0, missTotal: 0, invalid: 'ids_not_array' }
+      }
+      if (idsArr.length === 0 && (hasWrongKey || (args != null && typeof args === 'object' && 'ok' in args))) {
+        const hint = hasWrongKey ? '（检测到 id / used 字段：请改用 ids 数组与 ok 布尔值）' : ''
+        return { error: `ids 缺失或为空，本次没有记账${hint}。用法：mem_recall_used({ ids: ["事实id", ...], ok: true | false, note: "可选" })——ids 取自 mem_recall 结果里每条事实的 id。`, n: 0, ok, okTotal: 0, missTotal: 0, invalid: 'ids_empty' }
+      }
+      const ids = idsArr
       loadFacts()
       loadFactUsage()
       const byId = new Map(facts.map((f) => [String(f.id), f]))

@@ -2,7 +2,7 @@
  * doctor 开箱自检测试（M2）：临时目录 + 假 ctx；不联网、不下载模型、不碰真实数据目录。
  * 覆盖：
  *   1. 最小配置 core（只给 dir + edition）即可装载；mem_status 报 core / 14 可用 / 数据目录可写 / 端口已监听
- *   2. 语义回忆状态四态：尚未触发（默认）/ 已关闭（autoRecallSemantic:false）/ 字面模式（加载失败 + 原因）/ 已开启
+ *   2. 语义回忆状态四态：待加载（默认无模型文件时显示「未安装（可选）」子态）/ 已关闭（autoRecallSemantic:false）/ 字面模式（加载失败 + 原因）/ 已开启
  *   3. 语义加载失败回退：用 testing.embedModule 注入失败，核心检索仍可用，mem_status 报告字面与原因
  *   4. 数据目录不可写：apply 成功后把目录替换为同名普通文件，mem_status 不抛且明确写「不可写：<原因>」
  *   5. 启动时目录本身就是普通文件：apply 不崩，mem_status 仍能返回诊断
@@ -93,12 +93,12 @@ const renderText = (tool, v) => {
   ok(st.dirWritable === true && st.dirError === '', 'mem_status.dirWritable = true 且无错误')
   ok(st.web.status === 'listening' && st.web.port === port, `mem_status.web 已监听 127.0.0.1:${port}（实际 ${st.web.status} ${st.web.error || ''}）`)
   ok(/已监听 127\.0\.0\.1:/.test(st.web.text || ''), `web.text 含「已监听」（${st.web.text}）`)
-  ok(st.semantic.state === 'pending' && /尚未触发/.test(st.semantic.text), `默认语义状态 = 尚未触发（实际 ${st.semantic.state} / ${st.semantic.text}）`)
+  ok(st.semantic.state === 'pending' && /未安装语义模型（可选）/.test(st.semantic.text) && /不会自动下载/.test(st.semantic.text), `默认语义状态 = 未安装（可选）+ 字面 + 不会自动下载（实际 ${st.semantic.state} / ${st.semantic.text}）`)
   ok(testing.autoRecall && testing.autoRecall.embedMode() === 'literal', 'mem_status 没有偷偷加载语义模型（embedMode 仍 literal，未触发 ensureEmbApi）')
   const txt = renderText(env.tools.get('mem_status'), st)
   ok(/档位：core（大众核心） · 可用工具 14 个/.test(txt), 'mem_status 文本首行：档位 core · 可用工具 14 个')
   ok(/数据目录：.*（可写）/.test(txt), 'mem_status 文本含「数据目录：…（可写）」')
-  ok(/语义回忆：尚未触发/.test(txt), 'mem_status 文本含「语义回忆：尚未触发」')
+  ok(/语义回忆：未安装语义模型（可选）/.test(txt), 'mem_status 文本含「语义回忆：未安装语义模型（可选）…」')
   ok(/网页端口：已监听 127\.0\.0\.1:/.test(txt), 'mem_status 文本含「网页端口：已监听 127.0.0.1:…」')
   ok(/原文轨：\d+ 条/.test(txt) && /事实轨：\d+ 条/.test(txt), 'mem_status 保留原文轨/事实轨统计')
   const leaks = [...HIDDEN, ...INTERNAL_ALIASES].filter((n) => txt.includes(n))
@@ -120,6 +120,21 @@ const renderText = (tool, v) => {
   ok(st.edition === 'full' && st.toolCount === 35, `edition 缺省 → full，mem_status 报 35 个工具（实际 ${st.edition}/${st.toolCount}）`)
   const txt = renderText(env.tools.get('mem_status'), st)
   ok(/档位：full（全功能兼容） · 可用工具 35 个/.test(txt), 'full 下 mem_status 文本：档位 full · 可用工具 35 个')
+  env.dispose()
+}
+
+// ================================================================== 1c. 模型文件已在本地但尚未触发 → 待加载（不是「未安装」）
+{
+  const dir = join(tmpRoot, 'min-pending-model')
+  mkdirSync(join(dir, 'models', 'Xenova', 'bge-small-zh-v1.5', 'onnx'), { recursive: true })
+  writeFileSync(join(dir, 'models', 'Xenova', 'bge-small-zh-v1.5', 'onnx', 'model_quantized.onnx'), 'placeholder')
+  const port = await freePort()
+  const env = makeCtx()
+  apply(env.ctx, { dir, edition: 'core', reflectAuto: false, webPort: port })
+  const st = await waitWeb(env.tools.get('mem_status'), 'listening')
+  ok(st.semantic.state === 'pending' && /待加载/.test(st.semantic.text) && !/未安装/.test(st.semantic.text),
+    `本地已有模型文件 → pending 仍为待加载（实际 ${st.semantic.state} / ${st.semantic.text}）`)
+  ok(testing.autoRecall && testing.autoRecall.embedMode() === 'literal', '本地已有模型文件时 mem_status 仍不偷偷加载（embedMode literal）')
   env.dispose()
 }
 

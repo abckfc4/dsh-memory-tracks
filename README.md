@@ -9,7 +9,7 @@
 - **能整理**：重复的合并建议、旧事实被新事实取代都留痕，删不删、合不合由你决定，不静悄悄删。
 - **归自己**：本地优先，可导出、备份、恢复、卸载；不装语义模型也能用。
 
-**English TL;DR** — Local-first durable memory for DeepSeek Harness: raw transcripts stay on disk and can be recalled verbatim, facts carry a `ref` back to the source quote, and `mem_reflect` produces evidence-backed review reports. Public default is `edition: core` with 14 tools; `edition: full` keeps 35 tools (advanced + companion + experimental). No external model is required · MIT. 详见 [English detail](docs/DETAIL.md) 与 [Advanced & experimental](docs/ADVANCED.md)。
+**English TL;DR** — Local-first durable memory for DeepSeek Harness: raw transcripts stay on disk and can be recalled verbatim, facts carry a `ref` back to the source quote, and `mem_reflect` produces evidence-backed review reports. Two editions: `edition: core` is the public core (14 tools) and `edition: full` keeps 35 tools (advanced + companion + experimental); the transitional default is `full`, so set `edition: core` explicitly for the smallest surface. No external model is required · MIT. 详见 [English detail](docs/DETAIL.md) 与 [Advanced & experimental](docs/ADVANCED.md)。
 
 <p align="center">
   <a href="https://github.com/abckfc4/dsh-memory-tracks/releases/tag/v1.2.0"><img alt="GitHub release" src="https://img.shields.io/github/v/release/abckfc4/dsh-memory-tracks"></a>
@@ -102,7 +102,7 @@ allowBuilds:
 |---|---|
 | 档位 | `core（大众核心） · 可用工具 14 个`，或 `full（全功能兼容） · 可用工具 35 个` |
 | 数据目录 | `（可写）` 或 `不可写：<原因>`（不可写时只读能力仍可用） |
-| 语义回忆 | `已开启` / `已关闭` / `尚未触发` / `字面模式：缺运行库/模型加载失败（<原因>）` |
+| 语义回忆 | `已开启` / `已关闭` / `未安装语义模型（可选）：当前用字面匹配；不会自动下载模型…`（模型文件不在本地时的待加载态）/ `待加载（…）`（模型文件已在本地，尚未首次触发）/ `字面模式：缺运行库/模型加载失败（<原因>）` |
 | 网页端口 | `已监听 127.0.0.1:<port>` / `被占用/不可用：<原因>` / `启动中` |
 
 下面还有原文轨/事实轨条数、今天写了多少、欠账等统计。`mem_status` 本身不加载语义模型。
@@ -256,6 +256,7 @@ allowBuilds:
 
 | 文档 | 内容 |
 |---|---|
+| [docs/QUICKSTART.zh.md](docs/QUICKSTART.zh.md) / [docs/QUICKSTART.md](docs/QUICKSTART.md) | 新手快速上手（中 / 英）：安装、第一句记忆、回忆与出处、总览/年轮、自动整理、备份恢复、FAQ（含真实界面截图） |
 | [docs/DETAIL.zh.md](docs/DETAIL.zh.md) / [docs/DETAIL.md](docs/DETAIL.md) | 插件详情页（中 / 英）：它解决什么、核心工作流、数据与隐私、工具与配置概览 |
 | [docs/ADVANCED.zh.md](docs/ADVANCED.zh.md) / [docs/ADVANCED.md](docs/ADVANCED.md) | 进阶与实验（中 / 英）：`full` 35 工具、陪伴、shadow-run、billion-context 只读导入、单 owner 压缩引擎、反思细节、M3 数据安全细节、M4 性能与索引、完整配置 |
 | [docs/RELEASE-CHECKLIST.md](docs/RELEASE-CHECKLIST.md) | 发行检查清单：版本、打包、干净安装、冷启、回归、隐私审查、发布执行 |
