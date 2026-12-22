@@ -21,7 +21,7 @@
 
 > **发行状态**：当前已发布版本 **v1.2.0**——新增工作台视觉主题「纸上天文台」、模型归纳不默认绑定任何厂商（用户自选）、工作台 API Key 系统保护存储（Windows DPAPI CurrentUser）、工作台真实闭环修复、使用反馈参与事实召回、meow-memory 单向导入与主线切换工具。发行说明见 [CHANGELOG](CHANGELOG.md)，发布检查见 [发行检查清单](docs/RELEASE-CHECKLIST.md)。
 >
-> **预发布候选 1.2.1-rc.1（未发布）**：相对 1.2.0 只做安全加固与大规模性能修复，不新增功能、不改数据格式——旧 `/memory` 页写入口补一次性表单令牌与跨站拒绝、旧静态页面/媒体补 CSP；整理候选对算法等价剪枝与图谱按索引一次解析（合成语料 10 万原话实测：整理页 13.4s→6.7s、图谱 1.7s→约 45ms）。详见 [CHANGELOG 的 1.2.1-rc.1 小节](CHANGELOG.md)。尚未在 npm 发布，未经真实模型 provider 与跨平台实机验证。
+> **预发布候选 1.2.1-rc.2（未发布）**：相对 1.2.0 只做安全加固、大规模性能修复与文档/体验打磨，不新增功能、不改数据格式——旧 `/memory` 页写入口补一次性表单令牌与跨站拒绝、旧静态页面/媒体补 CSP；整理候选对算法等价剪枝与图谱按索引一次解析（合成语料 10 万原话实测：整理页 13.4s→6.7s、图谱 1.7s→约 45ms）；`mem_status` 的语义待加载态区分「未安装（可选）」与「待加载」；`mem_recall_used` 参数误用给出可操作提示；新增中英文新手图文教程（`docs/QUICKSTART.zh.md` / `docs/QUICKSTART.md`）。详见 [CHANGELOG 的 1.2.1-rc.2 小节](CHANGELOG.md)。尚未在 npm 发布，未经真实模型 provider 与跨平台实机验证。
 
 <p align="center">
   <img src="docs/demo.gif" alt="dsh-memory-tracks: raw quotes, facts with refs, and reflection reports" width="100%">

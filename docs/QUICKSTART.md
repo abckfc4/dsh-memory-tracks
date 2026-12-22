@@ -1,6 +1,6 @@
 # dsh-memory-tracks · Quick Start for New Users
 
-> Applies to `dsh-memory-tracks` **1.2.0**. This guide only covers "first time, get it working" — no jargon required.
+> Applies to `dsh-memory-tracks` **1.2.0** (and the 1.2.1 prerelease candidate — same UI and core usage). This guide only covers "first time, get it working" — no jargon required.
 > Everything stays on your own computer; all core features work without an API key.
 
 ---

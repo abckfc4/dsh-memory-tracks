@@ -4,7 +4,7 @@
 
 > Compaction may downsample; the original words may not vanish.
 
-**Release status**: **v1.2.0** is the current published release (workbench visual theme, OS-protected API key storage, workbench real loops, usefulness-weighted recall, mainline import tools). See [RELEASE-CHECKLIST.md](RELEASE-CHECKLIST.md) for the release checklist.
+**Release status**: **v1.2.0** is the current published release (workbench visual theme, OS-protected API key storage, workbench real loops, usefulness-weighted recall, mainline import tools). **Prerelease candidate 1.2.1-rc.2 (unpublished)**: security hardening, large-scale performance fixes and documentation/UX polish on top of 1.2.0 — no new features, no data format change (see [CHANGELOG](../CHANGELOG.md)). See [RELEASE-CHECKLIST.md](RELEASE-CHECKLIST.md) for the release checklist.
 
 ## What it solves
 
