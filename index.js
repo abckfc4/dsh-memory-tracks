@@ -5844,6 +5844,7 @@ function cleanDebtText(raw) {
   const escapeHtml = (s) => String(s ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;')
   const buildMemoryPage = ({ includePrivate = false, msg = '' } = {}) => {
     loadFacts()
+    const csrfToken = issueLegacyToken()
     const dead = supersededIds()
     const live = facts.filter((f) => !dead.has(f.id) && f.ns !== 'isolated' && (includePrivate || f.ns !== 'private'))
       .slice()
@@ -5859,6 +5860,7 @@ function cleanDebtText(raw) {
     <form method="POST" action="/memory/edit" class="edit">
       <input type="hidden" name="id" value="${escapeHtml(f.id)}" />
       <input type="hidden" name="include_private" value="${includePrivate ? '1' : '0'}" />
+      <input type="hidden" name="csrf_token" value="${escapeHtml(csrfToken)}" />
       <input name="text" value="${escapeHtml(f.text)}" maxlength="500" />
       <button type="submit">改正</button>
     </form>
@@ -5890,6 +5892,7 @@ code{font-size:12px}
   <a href="/memory">不看私密</a>
   <a href="/memory?include_private=1">显示私密</a>
   <a href="/vault">年轮</a>
+  <a href="/gen?token=${escapeHtml(issueLegacyToken())}">重新生成年轮</a>
 </header>
 ${msg ? `<div class="msg">${escapeHtml(msg)}</div>` : ''}
 <div class="note">改正会新写一条事实，并把旧的标成「被取代」——旧的还在文件里，符合「取代不删」。默认不展示私密事实。</div>
@@ -5900,6 +5903,36 @@ ${rows || '<tr><td colspan="5">还没有有效事实。</td></tr>'}
 </tbody></table>
 </body></html>`
   }
+
+  // 旧页面一次性表单令牌（F1 硬化）：老浏览器 / 无头客户端既无 Origin 也无 Sec-Fetch-Site 时，
+  // 跨站表单请求和正常表单请求长得一模一样——必须带页面内嵌的一次性令牌。
+  // 跨站读不到 /memory 页面响应体（无 CORS 头），拿不到令牌；令牌用后即删、10 分钟过期。
+  const LEGACY_FORM_TOKENS = new Map()
+  const LEGACY_TOKEN_TTL = 10 * 60e3
+  const LEGACY_TOKEN_MAX = 500
+  const issueLegacyToken = () => {
+    const now = Date.now()
+    for (const [k, v] of LEGACY_FORM_TOKENS) if (v <= now) LEGACY_FORM_TOKENS.delete(k)
+    while (LEGACY_FORM_TOKENS.size >= LEGACY_TOKEN_MAX) {
+      const first = LEGACY_FORM_TOKENS.keys().next().value
+      LEGACY_FORM_TOKENS.delete(first)
+    }
+    const tok = `ft-${randomUUID().replace(/-/g, '').slice(0, 24)}`
+    LEGACY_FORM_TOKENS.set(tok, now + LEGACY_TOKEN_TTL)
+    return tok
+  }
+  const consumeLegacyToken = (tok) => {
+    const t = String(tok || '').trim()
+    if (!/^ft-[0-9a-f]{24}$/.test(t)) return false
+    const exp = LEGACY_FORM_TOKENS.get(t)
+    if (!exp) return false
+    LEGACY_FORM_TOKENS.delete(t)
+    return exp > Date.now()
+  }
+  // 旧页面静态 html 响应 CSP：允许同源/内联脚本与样式（年轮等生成页需要），禁止外链与表单外发。
+  const LEGACY_PAGE_CSP = "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; base-uri 'none'; form-action 'self'"
+  // 静态图片/svg 响应 CSP：svg 直接打开时也不许执行脚本。
+  const LEGACY_MEDIA_CSP = "default-src 'none'; style-src 'unsafe-inline'; sandbox"
 
   // 旧页面（/memory/edit）请求体读取：带 64KB 上限（此前无上限，3MB 表单也会被完整读入内存）。
   const readBody = (req, limit = 64 * 1024) => new Promise((resolve) => {
@@ -6965,8 +6998,10 @@ ${rows || '<tr><td colspan="5">还没有有效事实。</td></tr>'}
       }
       if (url === '/memory/edit' && (req.method || '').toUpperCase() === 'POST') {
         // 旧表单写入口补跨站防线——非回环 Origin / 跨站 Sec-Fetch-Site 直接拒绝，不读不写。
+        // 老浏览器 / 无头客户端两个头都没有时，必须带 /memory 页面内嵌的一次性令牌（F1 硬化）。
         const editOrigin = String((req.headers || {}).origin || '')
         const editSite = String((req.headers || {})['sec-fetch-site'] || '').toLowerCase()
+        const editHasBrowserHeaders = !!(editOrigin || editSite)
         const editSameOrigin = !editOrigin || isTrustedMutation({ headers: { 'x-wb-request': '1', origin: editOrigin, host: (req.headers || {}).host || '' } })
         if (!editSameOrigin || (editSite && editSite !== 'same-origin' && editSite !== 'none')) {
           res.writeHead(403, { 'content-type': 'text/plain; charset=utf-8', 'cache-control': 'no-store', ...WB_LEGACY_HEADERS })
@@ -6981,6 +7016,11 @@ ${rows || '<tr><td colspan="5">还没有有效事实。</td></tr>'}
           return
         }
         const form = parseForm(rawForm)
+        if (!editHasBrowserHeaders && !consumeLegacyToken(form.csrf_token)) {
+          res.writeHead(403, { 'content-type': 'text/plain; charset=utf-8', 'cache-control': 'no-store', ...WB_LEGACY_HEADERS })
+          res.end('请求被拒绝：缺少表单令牌（请从记忆本页面提交，或刷新页面后重试）')
+          return
+        }
         const id = String(form.id || '').trim()
         const text = String(form.text || '').trim()
         const includePrivate = form.include_private === '1'
@@ -7021,7 +7061,7 @@ ${rows || '<tr><td colspan="5">还没有有效事实。</td></tr>'}
       if (url === '/vault' || url === '/' || url === '/vault.html') {
         try {
           const html = readFileSync(join(cfg.dir, 'vault.html'))
-          res.writeHead(200, { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store', ...WB_LEGACY_HEADERS })
+          res.writeHead(200, { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store', ...WB_LEGACY_HEADERS, 'content-security-policy': LEGACY_PAGE_CSP })
           res.end(html)
         } catch (e) {
           res.writeHead(404, { 'content-type': 'text/plain; charset=utf-8', ...WB_LEGACY_HEADERS })
@@ -7032,12 +7072,19 @@ ${rows || '<tr><td colspan="5">还没有有效事实。</td></tr>'}
       if (url === '/gen') {
         // /gen 会 execFileSync 跑生成脚本，绝不能被跨站 GET/图片标签触发。
         // 只接受本机页面发起的导航（Sec-Fetch-Site: same-origin，或无该头的非浏览器请求），跨站一律 403。
+        // 老浏览器 / 无头客户端两个头都没有时，必须带 /memory 页面内嵌的一次性令牌（F1 硬化）。
         const genSite = String((req.headers || {})['sec-fetch-site'] || '').toLowerCase()
         const genOrigin = String((req.headers || {}).origin || '')
+        const genHasBrowserHeaders = !!(genOrigin || genSite)
         const genSameOrigin = !genOrigin || isTrustedMutation({ headers: { 'x-wb-request': '1', origin: genOrigin, host: (req.headers || {}).host || '' } })
         if (!genSameOrigin || (genSite && genSite !== 'same-origin' && genSite !== 'none')) {
           res.writeHead(403, { 'content-type': 'text/plain; charset=utf-8', 'cache-control': 'no-store', ...WB_LEGACY_HEADERS })
           res.end('请求被拒绝：来源不可信')
+          return
+        }
+        if (!genHasBrowserHeaders && !consumeLegacyToken(q.get('token') || '')) {
+          res.writeHead(403, { 'content-type': 'text/plain; charset=utf-8', 'cache-control': 'no-store', ...WB_LEGACY_HEADERS })
+          res.end('请求被拒绝：缺少表单令牌（请从记忆本页面的「重新生成年轮」进入，或刷新页面后重试）')
           return
         }
         const py = str(cfg.py, 'python')
@@ -7054,7 +7101,7 @@ ${rows || '<tr><td colspan="5">还没有有效事实。</td></tr>'}
         const ct = { jpg: 'image/jpeg', jpeg: 'image/jpeg', png: 'image/png', webp: 'image/webp', gif: 'image/gif', svg: 'image/svg+xml' }[img[1].toLowerCase()] || 'application/octet-stream'
         try {
           const buf = readFileSync(join(cfg.dir, url.slice(1)))
-          res.writeHead(200, { 'content-type': ct, 'cache-control': 'no-cache', ...WB_LEGACY_HEADERS })
+          res.writeHead(200, { 'content-type': ct, 'cache-control': 'no-cache', ...WB_LEGACY_HEADERS, 'content-security-policy': LEGACY_MEDIA_CSP })
           res.end(buf)
           return
         } catch {}
@@ -7065,7 +7112,7 @@ ${rows || '<tr><td colspan="5">还没有有效事实。</td></tr>'}
       if (rel && !rel.includes('..')) {
         try {
           const html = readFileSync(join(cfg.dir, rel))
-          res.writeHead(200, { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store', ...WB_LEGACY_HEADERS })
+          res.writeHead(200, { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store', ...WB_LEGACY_HEADERS, 'content-security-policy': LEGACY_PAGE_CSP })
           res.end(html)
           return
         } catch {}

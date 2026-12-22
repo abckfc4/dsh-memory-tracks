@@ -60,7 +60,7 @@
 - 静态资源走白名单，无任意文件读取（路径穿越 `..`、编码 `%2e%2e`、`%00`、未知文件均拒绝）；页面数据一律 JSON + `textContent` 渲染防 XSS；CSP `default-src 'self'`。
 - `/api/wb/*` 变更请求：必须 `x-wb-request: 1`，`Origin` 必须本机**且端口与 `Host` 一致**，`Content-Type` 必须是 `application/json`（否则 415），请求体上限 64KB（超限 413，不重置连接）；只读接口不要求 `x-wb-request` 头。不返回任何 CORS 允许头。
 - 响应安全头：`/ui` 与 `/api/wb/*` 带 `X-Content-Type-Options: nosniff`、`Referrer-Policy: no-referrer`、CSP、`Cache-Control: no-store`；旧页面 `/memory` 也带 `nosniff` + `no-referrer` + `CSP default-src 'none'`。
-- 旧页面写入口也加了跨站防线：`POST /memory/edit` 与 `GET /gen`（会执行年轮生成脚本）拒绝非本机 Origin / 跨站 `Sec-Fetch-Site`，请求体上限 64KB；表单解码对畸形百分号编码容错（不会抛错崩宿主）。
+- 旧页面写入口也加了跨站防线：`POST /memory/edit` 与 `GET /gen`（会执行年轮生成脚本）拒绝非本机 Origin / 跨站 `Sec-Fetch-Site`；请求既无 `Origin` 也无 `Sec-Fetch-Site`（老浏览器 / 无头客户端）时必须带 `/memory` 页面内嵌的一次性表单令牌（`csrf_token` / `?token=`），用后即删、10 分钟过期；请求体上限 64KB；表单解码对畸形百分号编码容错（不会抛错崩宿主）。旧静态页面响应带 CSP（`default-src 'self'`，允许年轮生成页的内联脚本/样式）；旧图片/SVG 响应带 `default-src 'none'; sandbox`。
 - 恢复/导入必须先用 `/plan` 拿一次性令牌（10 分钟有效、用后即废、绑定 kind+path+sid），防误触与跨请求重放。
 
 ## 5. 备份、迁移与故障处理

@@ -197,8 +197,8 @@ test('H8 旧 /memory/edit：跨站 403 且不写；同源仍可改正；畸形�
   const otherPort = await env.raw({ path: '/memory/edit', method: 'POST', headers: { 'content-type': 'application/x-www-form-urlencoded', origin: 'http://127.0.0.1:65001' }, body: form })
   assert.equal(otherPort.status, 403, '同机其它端口 Origin → 403')
   assert.equal(factsOf(), before, '被拒绝的请求不能写 facts.jsonl')
-  // 同源（无 Origin 头的本机表单提交）：允许改正
-  const same = await env.raw({ path: '/memory/edit', method: 'POST', headers: { 'content-type': 'application/x-www-form-urlencoded' }, body: 'id=fpub001&include_private=0&text=' + encodeURIComponent('同源改正文本') })
+  // 同源（现代浏览器带 Sec-Fetch-Site: same-origin）：允许改正
+  const same = await env.raw({ path: '/memory/edit', method: 'POST', headers: { 'content-type': 'application/x-www-form-urlencoded', 'sec-fetch-site': 'same-origin' }, body: 'id=fpub001&include_private=0&text=' + encodeURIComponent('同源改正文本') })
   assert.equal(same.status, 302, '同源表单 → 302')
   assert.ok(decodeURIComponent(same.headers.location || '').includes('已改正'), '302 带成功提示')
   const after = factsOf()
@@ -211,7 +211,7 @@ import { request } from 'node:http'
 const port = Number(process.argv[2]); const dir = process.argv[3]
 apply({ logger: { info() {}, warn() {} }, on() {}, effect() {}, tools: { register() { return () => {} } } }, { dir, reflectAuto: false, autoRecall: false, inject: false, webPort: port })
 setTimeout(() => {
-  const r = request({ host: '127.0.0.1', port, path: '/memory/edit', method: 'POST', headers: { 'content-type': 'application/x-www-form-urlencoded' } }, (res) => { res.resume(); res.on('end', () => { console.log('CHILD_STATUS', res.statusCode); setTimeout(() => process.exit(0), 150) }) })
+  const r = request({ host: '127.0.0.1', port, path: '/memory/edit', method: 'POST', headers: { 'content-type': 'application/x-www-form-urlencoded', 'sec-fetch-site': 'same-origin' } }, (res) => { res.resume(); res.on('end', () => { console.log('CHILD_STATUS', res.statusCode); setTimeout(() => process.exit(0), 150) }) })
   r.on('error', (e) => { console.log('CHILD_REQERR', e.code); process.exit(0) })
   r.end('%zz=1&id=%E0%A4%A&text=%')
 }, 500)

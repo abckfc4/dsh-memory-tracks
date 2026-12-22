@@ -208,7 +208,7 @@ try {
   ok(!/ISOLATED_FACT|隔离事实绝不出现/.test(memPub) && !/ISOLATED_FACT|隔离事实绝不出现/.test(memPriv), '旧 /memory 页面默认及 include_private=1 都不显示隔离事实')
   ok(memPriv.includes('私密内容不该出现在工作台') && !memPub.includes('私密内容不该出现在工作台'), '旧 /memory 页面仅显式 include_private=1 显示私密事实')
   const beforeIsoEdit = readFileSync(join(dir, 'facts.jsonl'), 'utf8').trim().split('\n').length
-  const editIso = await fetch(env.base + '/memory/edit', { method: 'POST', redirect: 'manual', headers: { 'content-type': 'application/x-www-form-urlencoded' }, body: new URLSearchParams({ id: 'fiso01', text: '试图绕过隔离修改 ISOLATED_TAMPER', include_private: '1' }) })
+  const editIso = await fetch(env.base + '/memory/edit', { method: 'POST', redirect: 'manual', headers: { 'content-type': 'application/x-www-form-urlencoded', 'sec-fetch-site': 'same-origin' }, body: new URLSearchParams({ id: 'fiso01', text: '试图绕过隔离修改 ISOLATED_TAMPER', include_private: '1' }) })
   ok(editIso.status === 302 && decodeURIComponent(editIso.headers.get('location') || '').includes('隔离事实不在本页显示或改正'), '旧 /memory/edit 隔离事实请求走拒绝提示重定向')
   ok(readFileSync(join(dir, 'facts.jsonl'), 'utf8').trim().split('\n').length === beforeIsoEdit && !readFileSync(join(dir, 'facts.jsonl'), 'utf8').includes('ISOLATED_TAMPER'), '旧 /memory/edit 即使 include_private=1 也不能改写隔离事实')
   const fpriv = (await env.getJson('/api/wb/facts/detail?id=fpriv01&include_private=1')).body
