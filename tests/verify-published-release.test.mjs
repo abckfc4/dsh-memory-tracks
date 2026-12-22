@@ -68,9 +68,9 @@ function makePkgDir(dest, extra = {}) {
   for (const f of ['client.js', 'cordis.patch.yml', 'icon.svg', 'README.md', 'LICENSE', 'CHANGELOG.md']) {
     try { cpSync(join(REPO, f), join(dest, 'package', f)) } catch { /* 缺失则跳过 */ }
   }
-  // package.json 版本可覆盖（默认继承仓库版本）
+  // mock 包版本固定为测试自有的 1.2.0（与仓库当前版本解耦；用 extra.version 才覆盖）
   const pkg = JSON.parse(readFileSync(join(REPO, 'package.json'), 'utf8'))
-  pkg.version = extra.version || pkg.version
+  pkg.version = extra.version || '1.2.0'
   writeFileSync(join(dest, 'package', 'package.json'), JSON.stringify(pkg, null, 2), 'utf8')
   if (extra.files) for (const [rel, content] of Object.entries(extra.files)) writeFileSync(join(dest, 'package', rel), content, 'utf8')
   return join(dest, 'package')
