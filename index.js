@@ -32,7 +32,7 @@ import {
 } from './lib/bili-import.mjs'
 import { traceStatus, linkStats, traceRef } from './lib/source-trace.mjs'
 import { createShadowObserver, summarizeShadow, SHADOW_FILE } from './lib/source-shadow.mjs'
-import { installOwnerEngine } from './lib/owner-engine.mjs'
+import { installOwnerEngine, probeOwnerAvailability, probeHostCapabilities } from './lib/owner-engine.mjs'
 import { writeTgz, readTgzFile, safeEntryPath } from './lib/archive.mjs'
 import { createRawIndex } from './lib/raw-index.mjs'
 import { usefulnessCalibration, usefulnessFactor, rerankByUsefulness } from './lib/usefulness.mjs'
@@ -71,7 +71,7 @@ function makeContextUserMessage(text, pluginName) {
 export const name = 'memory-tracks'
 export const inject = ['systemPrompt', 'tools']
 /** 自测用：最近一次 apply 挂上的自动回忆接口（不进 cordis ctx） */
-export const testing = { autoRecall: null }
+export const testing = { autoRecall: null, ownerEngine: null, ownerState: null }
 
 const PLUGIN_DIR = dirname(fileURLToPath(import.meta.url))
 /** 已发布到 npm 的最新版本（发行时与 package.json 同步；未列出的开发中版本如实显示「未发布」）。 */
@@ -1862,25 +1862,35 @@ function cleanDebtText(raw) {
   //     未在 overrides 里的模块跟随当前 edition 预设。旧 v1 文件（只有 disabledModules 列表）按「列表里的关、其余跟随预设」兼容读取。
   //   · 大众核心 14 项固定可用、不可关闭；任何档位下用户都能在工作台把 21 个自选模块任意打开/关闭。
   const workbenchCfgFile = join(cfg.dir, 'workbench-config.json')
-  const readWorkbenchCfg = () => {
+  const readWorkbenchCfgRaw = () => {
     try {
       const o = JSON.parse(readFileSync(workbenchCfgFile, 'utf8'))
-      if (!o || typeof o !== 'object') return null
-      const ov = new Map()
-      if (o.overrides && typeof o.overrides === 'object' && !Array.isArray(o.overrides)) {
-        for (const [k, v] of Object.entries(o.overrides)) {
-          if (MODULE_BY_TOOL.has(k) && typeof v === 'boolean') ov.set(k, v)
-        }
-        return ov
+      return o && typeof o === 'object' && !Array.isArray(o) ? o : null
+    } catch { return null }
+  }
+  const readWorkbenchCfg = () => {
+    const o = readWorkbenchCfgRaw()
+    if (!o) return null
+    const ov = new Map()
+    if (o.overrides && typeof o.overrides === 'object' && !Array.isArray(o.overrides)) {
+      for (const [k, v] of Object.entries(o.overrides)) {
+        if (MODULE_BY_TOOL.has(k) && typeof v === 'boolean') ov.set(k, v)
       }
-      if (Array.isArray(o.disabledModules)) {
-        // v1 兼容：只记了「关掉哪些」；列出的明确关，其余跟随预设（full 下 = 全开，行为不变）。
-        for (const n of o.disabledModules.map(String)) if (MODULE_BY_TOOL.has(n)) ov.set(n, false)
-        return ov
-      }
-    } catch { /* 文件不存在/损坏：退回配置 */ }
+      return ov
+    }
+    if (Array.isArray(o.disabledModules)) {
+      // v1 兼容：只记了「关掉哪些」；列出的明确关，其余跟随预设（full 下 = 全开，行为不变）。
+      for (const n of o.disabledModules.map(String)) if (MODULE_BY_TOOL.has(n)) ov.set(n, false)
+      return ov
+    }
     return null
   }
+  // 对话压缩（owner）的工作台覆盖层：null = 跟随 YAML；true/false = 工作台显式开关。
+  let compressionOverride = (() => {
+    const o = readWorkbenchCfgRaw()
+    const c = o && o.compression
+    return c && typeof c === 'object' && typeof c.owner === 'boolean' ? c.owner : null
+  })()
   const presetEnabled = (tool) => (cfg.edition !== 'core')
   const moduleOverrides = readWorkbenchCfg() || (() => {
     const ov = new Map()
@@ -1898,13 +1908,15 @@ function cleanDebtText(raw) {
     const overrides = {}
     for (const k of [...moduleOverrides.keys()].sort()) overrides[k] = moduleOverrides.get(k) === true
     const disabled = MODULE_TOOLS.filter((n) => !isModuleEnabled(n)).sort()
-    atomicWrite(workbenchCfgFile, JSON.stringify({
+    const out = {
       version: 2,
       edition: cfg.edition,
       overrides,
       disabledModules: disabled,
       updatedAt: Date.now(),
-    }, null, 2) + '\n')
+    }
+    if (compressionOverride !== null) out.compression = { owner: compressionOverride }
+    atomicWrite(workbenchCfgFile, JSON.stringify(out, null, 2) + '\n')
   }
   const reg = (def, opts = {}) => {
     const internal = !opts || opts.internal !== true ? false : true
@@ -5814,28 +5826,185 @@ function cleanDebtText(raw) {
     }
   }
 
-  // ── 单 owner 压缩引擎（路线 A）：仅 owner===true 时挂载，成为 ctx.compaction。
-  // owner:false（默认）时这一段完全不执行，行为与旧版一致。
-  // 不抢座位：已有 ctx.compaction 实现或检测到 billion-context 活跃 → 抛错拒绝启动。
-  if (cfg.owner === true) {
-    const engine = installOwnerEngine(ctx, {
-      ownerMode: cfg.ownerMode,
-      auto: cfg.ownerAuto,
-      thresholdRatio: cfg.ownerThresholdRatio,
-      retainRatio: cfg.ownerRetainRatio,
-      headroomTokens: cfg.ownerHeadroomTokens,
-      summaryMaxTokens: cfg.ownerSummaryMaxTokens,
-      maxOverflowRetries: cfg.ownerMaxOverflowRetries,
-      compactionRetries: cfg.ownerCompactionRetries,
-      summarizationProvider: cfg.ownerSummarizationProvider,
-      summarizationModel: cfg.ownerSummarizationModel,
-      traceDir: cfg.shadowDir,
-      hostRoot: cfg.ownerHostRoot,
-      logger: ctx.logger,
-    })
-    testing.ownerEngine = engine
-    ctx.logger?.info?.(`memory-tracks: owner 压缩引擎已挂载（ctx.compaction，mode=${cfg.ownerMode}）`)
+  // ── 单 owner 压缩引擎（对话压缩）：1.3.0 起为正式可选能力（full 下可启用，core 强制关）。
+  // 启用条件：edition=full 且（工作台覆盖 owner=true 或 YAML owner:true）。
+  // fail-soft：显式启用但缺宿主模块 / 接口不兼容 / 座位被占 / billion-context 在位 / 安装期异常
+  //   → 不抛错拖垮整个记忆插件，不占座，记录真实原因，其它记忆工具照常加载；宿主自己的压缩实现继续工作。
+  // 默认（未启用）不碰 ctx.compaction，行为与旧版一致。
+  const ownerEnabled = cfg.edition === 'core'
+    ? false
+    : (compressionOverride === null ? cfg.owner === true : compressionOverride === true)
+  const ownerEnabledSource = cfg.edition === 'core'
+    ? 'core-locked'
+    : (compressionOverride === null ? 'config' : 'workbench')
+  const ownerStatsFile = join(cfg.dir, 'owner-stats.json')
+  const readOwnerStats = () => {
+    const base = {
+      attempts: 0, ok: 0, failed: 0, lastAt: 0, lastOkAt: 0, lastError: '', lastTrigger: '',
+      lastShadowedTokens: 0, lastFramedTokens: null, lastSavedTokens: null,
+      totalShadowedTokens: 0, totalSavedTokensEst: 0,
+      consecutiveFailures: 0, circuitOpenUntil: 0, updatedAt: 0,
+    }
+    try {
+      const o = JSON.parse(readFileSync(ownerStatsFile, 'utf8'))
+      if (!o || typeof o !== 'object') return base
+      const num = (v, fb) => (Number.isFinite(Number(v)) ? Number(v) : fb)
+      return {
+        attempts: num(o.attempts, 0), ok: num(o.ok, 0), failed: num(o.failed, 0),
+        lastAt: num(o.lastAt, 0), lastOkAt: num(o.lastOkAt, 0),
+        lastError: typeof o.lastError === 'string' ? o.lastError.slice(0, 300) : '',
+        lastTrigger: typeof o.lastTrigger === 'string' ? o.lastTrigger : '',
+        lastShadowedTokens: num(o.lastShadowedTokens, 0),
+        lastFramedTokens: o.lastFramedTokens === null || o.lastFramedTokens === undefined ? null : num(o.lastFramedTokens, null),
+        lastSavedTokens: o.lastSavedTokens === null || o.lastSavedTokens === undefined ? null : num(o.lastSavedTokens, null),
+        totalShadowedTokens: num(o.totalShadowedTokens, 0),
+        totalSavedTokensEst: num(o.totalSavedTokensEst, 0),
+        consecutiveFailures: num(o.consecutiveFailures, 0),
+        circuitOpenUntil: num(o.circuitOpenUntil, 0),
+        updatedAt: num(o.updatedAt, 0),
+      }
+    } catch { return base }
   }
+  const ownerStats = readOwnerStats()
+  const saveOwnerStats = () => {
+    try {
+      atomicWrite(ownerStatsFile, JSON.stringify({ version: 1, ...ownerStats }, null, 2) + '\n')
+    } catch (e) {
+      try { ctx.logger?.warn?.(`memory-tracks: owner 统计写入失败 ${(e && e.message) || e}`) } catch { /* ignore */ }
+    }
+  }
+  const recordOwnerOutcome = (outcome) => {
+    if (!outcome || typeof outcome !== 'object') return
+    ownerStats.attempts += 1
+    ownerStats.lastAt = Number(outcome.at) || Date.now()
+    ownerStats.lastTrigger = String(outcome.trigger || '')
+    if (outcome.ok) {
+      ownerStats.ok += 1
+      ownerStats.lastOkAt = ownerStats.lastAt
+      ownerStats.lastError = ''
+      ownerStats.lastShadowedTokens = Number(outcome.shadowedTokens) || 0
+      ownerStats.lastFramedTokens = outcome.framedTokens === null || outcome.framedTokens === undefined ? null : Number(outcome.framedTokens)
+      ownerStats.lastSavedTokens = outcome.savedTokens === null || outcome.savedTokens === undefined ? null : Number(outcome.savedTokens)
+      ownerStats.totalShadowedTokens += ownerStats.lastShadowedTokens
+      ownerStats.totalSavedTokensEst += Number(outcome.savedTokens) || 0
+      ownerStats.consecutiveFailures = 0
+      ownerStats.circuitOpenUntil = 0
+    } else {
+      ownerStats.failed += 1
+      ownerStats.lastError = String(outcome.error || '').slice(0, 300)
+      ownerStats.consecutiveFailures = Math.max(0, Math.floor(Number(outcome.consecutiveFailures) || 0))
+      ownerStats.circuitOpenUntil = Number(outcome.circuitOpenUntil) || 0
+    }
+    ownerStats.updatedAt = Date.now()
+    saveOwnerStats()
+  }
+  const ownerState = {
+    enabled: ownerEnabled,
+    enabledSource: ownerEnabledSource,
+    status: ownerEnabled ? 'pending' : 'off',
+    code: ownerEnabled ? '' : (cfg.edition === 'core' ? 'core_locked' : 'disabled'),
+    reason: ownerEnabled ? '' : (cfg.edition === 'core'
+      ? '当前是 core 档位：对话压缩（owner 引擎）在 core 下强制关闭，不能启用'
+      : '对话压缩（owner 引擎）未启用；当前由宿主自己的压缩实现负责压缩'),
+    mounted: false,
+    backend: '',
+    backendLabel: '',
+    host: { found: false, version: '', compatible: false, missing: [] },
+    seatOccupiedBy: '',
+    biliActive: false,
+    biliGate: false,
+    installedAt: 0,
+    lastError: '',
+    engine: null,
+  }
+  const refreshOwnerBackendInfo = () => {
+    // 只读探测当前 ctx.compaction 座位占用者与 billion-context 竞争情况
+    try {
+      ownerState.biliActive = globalThis.__BILI_DSH_COMPACTION_VERDICT__ === 'active'
+      const biliGate = (() => { try { return ctx.get('biliBasicCompactionPolicy', false) } catch { return undefined } })()
+      ownerState.biliGate = !!biliGate
+      let seat
+      try { seat = ctx.get('compaction', false) } catch { seat = undefined }
+      if (seat) {
+        const nm = (seat && seat.constructor && seat.constructor.name) || typeof seat
+        ownerState.seatOccupiedBy = ownerState.mounted ? 'memory-tracks owner' : nm
+      } else {
+        ownerState.seatOccupiedBy = ''
+      }
+      if (ownerState.mounted) {
+        ownerState.backend = 'memory-tracks-owner'
+        ownerState.backendLabel = 'memory-tracks owner 压缩引擎'
+      } else if (ownerState.biliActive || ownerState.biliGate) {
+        ownerState.backend = 'billion-context'
+        ownerState.backendLabel = 'billion-context'
+      } else if (ownerState.seatOccupiedBy) {
+        const nm = ownerState.seatOccupiedBy
+        if (/basic/i.test(nm)) { ownerState.backend = 'compaction-basic'; ownerState.backendLabel = '宿主 compaction-basic' }
+        else { ownerState.backend = 'other'; ownerState.backendLabel = nm }
+      } else {
+        ownerState.backend = 'none'
+        ownerState.backendLabel = '无（当前没有压缩实现占座）'
+      }
+    } catch { /* 探测失败不影响主流程 */ }
+  }
+  if (ownerEnabled) {
+    try {
+      const probe = probeOwnerAvailability(ctx, {
+        ownerMode: cfg.ownerMode,
+        thresholdRatio: cfg.ownerThresholdRatio,
+        retainRatio: cfg.ownerRetainRatio,
+        summarizationProvider: cfg.ownerSummarizationProvider,
+        summarizationModel: cfg.ownerSummarizationModel,
+        hostRoot: cfg.ownerHostRoot,
+      })
+      ownerState.host = { found: probe.hostFound, version: probe.hostVersion || '', compatible: !!probe.capabilities.compatible, missing: probe.capabilities.missing || [] }
+      ownerState.biliActive = !!probe.biliActive
+      ownerState.biliGate = !!probe.biliGate
+      ownerState.seatOccupiedBy = probe.seatOccupiedBy || ''
+      if (!probe.ok) {
+        ownerState.status = 'blocked'
+        ownerState.code = probe.code
+        ownerState.reason = probe.reason
+        try { ctx.logger?.warn?.(`memory-tracks: owner 压缩引擎未启用（fail-soft，不占座，回退宿主压缩）：${probe.reason}`) } catch { /* ignore */ }
+      } else {
+        const engine = installOwnerEngine(ctx, {
+          ownerMode: cfg.ownerMode,
+          auto: cfg.ownerAuto,
+          thresholdRatio: cfg.ownerThresholdRatio,
+          retainRatio: cfg.ownerRetainRatio,
+          headroomTokens: cfg.ownerHeadroomTokens,
+          summaryMaxTokens: cfg.ownerSummaryMaxTokens,
+          maxOverflowRetries: cfg.ownerMaxOverflowRetries,
+          compactionRetries: cfg.ownerCompactionRetries,
+          summarizationProvider: cfg.ownerSummarizationProvider,
+          summarizationModel: cfg.ownerSummarizationModel,
+          traceDir: cfg.shadowDir,
+          hostRoot: cfg.ownerHostRoot,
+          logger: ctx.logger,
+          onOutcome: recordOwnerOutcome,
+          breakerState: ownerStats,
+        })
+        testing.ownerEngine = engine
+        ownerState.mounted = true
+        ownerState.status = 'active'
+        ownerState.code = 'active'
+        ownerState.reason = ''
+        ownerState.installedAt = Date.now()
+        ownerState.engine = engine
+        ctx.logger?.info?.(`memory-tracks: owner 压缩引擎已挂载（ctx.compaction，mode=${cfg.ownerMode}）`)
+      }
+    } catch (e) {
+      ownerState.status = 'failed'
+      ownerState.code = 'install_failed'
+      ownerState.lastError = String((e && e.message) || e || '').slice(0, 300)
+      ownerState.reason = `owner 压缩引擎安装失败（fail-soft，不占座，回退宿主压缩）：${ownerState.lastError}`
+      try { ctx.logger?.warn?.(`memory-tracks: ${ownerState.reason}`) } catch { /* ignore */ }
+    }
+  }
+  refreshOwnerBackendInfo()
+  if (ownerEnabled) { try { saveOwnerStats() } catch { /* ignore */ } }
+  testing.ownerState = ownerState
+  try { ctx.on?.('dispose', () => { try { refreshOwnerBackendInfo() } catch { /* ignore */ } }) } catch { /* ignore */ }
 
   reg({
     name: 'mem_shadow_report',
@@ -6267,7 +6436,7 @@ ${rows || '<tr><td colspan="5">还没有有效事实。</td></tr>'}
       auto: (() => { const rt = distillRuntime(); return {
         autoRecall: cfg.autoRecall, reflectAuto: cfg.reflectAuto,
         autoRecallSemantic: cfg.autoRecallSemantic,
-        owner: cfg.owner, shadow: cfg.shadow, autoDistill: rt.autoDistill, distillDaily: rt.distillDaily,
+        owner: ownerEnabled, ownerStatus: ownerState.status, ownerCode: ownerState.code, shadow: cfg.shadow, autoDistill: rt.autoDistill, distillDaily: rt.distillDaily,
       } })(),
     }
   }
@@ -6982,6 +7151,63 @@ ${rows || '<tr><td colspan="5">还没有有效事实。</td></tr>'}
     return { ok: true, rebuilt: persisted, rebuiltMemory: ok, persisted, warning, index: { ...s } }
   }
 
+  // ── 对话压缩（owner 引擎）工作台接口：状态 + 统计 + 启停（需重启生效）
+  const OWNER_PRIVACY_TEXT = '摘要请求走你当前配置的模型路由（与正常对话同一个模型服务）：会话被压缩的片段会发给该模型服务，可能产生真实调用与费用。工作台不会读取或展示你的 API Key；原文仍完整保留在本地 raw/ 原话轨与宿主会话日志里，压缩只替换宿主上下文里的视图。'
+  const wbCompressionState = () => {
+    refreshOwnerBackendInfo()
+    let engineStatus = null
+    try { if (ownerState.engine && typeof ownerState.engine.getStatus === 'function') engineStatus = ownerState.engine.getStatus() } catch { engineStatus = null }
+    const effOwner = cfg.edition === 'core' ? false : (compressionOverride === null ? cfg.owner === true : compressionOverride === true)
+    const reloadRequired = effOwner !== ownerEnabled
+    const sp = cfg.ownerSummarizationProvider || ''
+    const sm = cfg.ownerSummarizationModel || ''
+    return {
+      edition: cfg.edition,
+      coreLocked: cfg.edition === 'core',
+      configured: {
+        yamlOwner: cfg.owner === true,
+        workbenchOwner: compressionOverride,
+        effectiveOwner: effOwner,
+        source: ownerEnabledSource,
+      },
+      enabled: ownerEnabled,
+      status: ownerState.status,
+      code: ownerState.code,
+      reason: ownerState.reason,
+      mounted: ownerState.mounted,
+      backend: { id: ownerState.backend, label: ownerState.backendLabel },
+      seat: { occupiedBy: ownerState.seatOccupiedBy || '' },
+      bili: { active: ownerState.biliActive, gate: ownerState.biliGate },
+      host: ownerState.host,
+      route: {
+        provider: sp, model: sm,
+        summary: sp && sm ? `摘要固定走 ${sp}/${sm}` : '摘要跟随宿主当前会话模型路由（与你聊天用的是同一个模型）',
+      },
+      privacy: OWNER_PRIVACY_TEXT,
+      engine: engineStatus,
+      stats: { ...ownerStats },
+      reloadRequired,
+      reloadHint: reloadRequired ? '工作台开关已保存，但压缩引擎座位在 DSH 启动时注册：需重启 DSH 后生效' : '当前生效状态与已保存设置一致',
+      configFile: workbenchCfgFile,
+      statsFile: ownerStatsFile,
+    }
+  }
+  const wbCompressionGet = async () => wbCompressionState()
+  const wbCompressionToggle = async (body) => {
+    if (cfg.edition === 'core') {
+      return { ok: false, code: 'core_locked', error: '当前是 core 档位：对话压缩（owner 引擎）在 core 下强制关闭，不能启用' }
+    }
+    if (typeof body?.enabled !== 'boolean') {
+      return { ok: false, code: 'bad_request', error: '请求缺少 enabled（true/false）' }
+    }
+    const want = body.enabled === true
+    compressionOverride = want
+    try { saveWorkbenchCfg() } catch (e) {
+      return { ok: false, code: 'persist_failed', error: `开关已在本进程记录，但写入 workbench-config.json 失败：${(e && e.message) || e}` }
+    }
+    return { ok: true, saved: true, requested: want, reloadRequired: true, state: wbCompressionState() }
+  }
+
   const wb = createWorkbench({
     uiDir: WB_UI_DIR,
     readFileAsset: wbReadAsset,
@@ -7007,6 +7233,8 @@ ${rows || '<tr><td colspan="5">还没有有效事实。</td></tr>'}
     distillSave: wbDistillSave,
     distillTest: wbDistillTest,
     distillClear: wbDistillClear,
+    compressionGet: wbCompressionGet,
+    compressionToggle: wbCompressionToggle,
     storage: wbStorage,
     indexStatus: wbIndexStatus,
     indexRebuild: wbIndexRebuild,

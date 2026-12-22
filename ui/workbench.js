@@ -30,6 +30,7 @@
         { id: 'status', label: '运行状态' },
         { id: 'candidates', label: '待审候选', dyn: 'candCount' },
         { id: 'settings', label: '模型归纳设置' },
+        { id: 'compression', label: '对话压缩' },
         { id: 'logs', label: '整理日志' },
       ],
     },
@@ -1845,10 +1846,11 @@
   }
 
   async function renderOrganize(seq, sub) {
-    const [data, dist, cand] = await Promise.all([
+    const [data, dist, cand, comp] = await Promise.all([
       apiGet('organize'),
       apiGet('distill').catch((e) => ({ ok: false, error: String((e && e.message) || e) })),
       apiGet('organize/candidates').catch(() => ({ ok: false, items: [] })),
+      apiGet('compression').catch((e) => ({ ok: false, error: String((e && e.message) || e) })),
     ]);
     if (!alive(seq)) return;
     const items = (cand && cand.items) || [];
@@ -1884,6 +1886,11 @@
     if (sub === 'settings') {
       // 模型归纳设置：表单只在这里
       swap(seq, flashBox, distillSettingsCard(dist));
+      return;
+    }
+    if (sub === 'compression') {
+      // 对话压缩（owner 引擎）：状态 / 启停 / 费用与隐私说明 / 真实统计
+      swap(seq, flashBox, compressionCard(comp));
       return;
     }
     if (sub === 'logs') {
@@ -1972,6 +1979,101 @@
 
     // 3) 候选审核（稿笺化；升格 / 撤销）
     card.appendChild(candidatesBlock(items, { card: false }));
+    return card;
+  }
+
+  // ── 对话压缩卡片（自动整理页内）：owner 压缩引擎的正式入口 ──
+  // 只展示后端真实返回的状态与统计（无记录显示 0 / 尚无记录），不造假数据。
+  function compressionCard(comp) {
+    const card = el('div', { class: 'card', id: 'compressionCard' });
+    card.appendChild(el('h2', { class: 'card-title' }, '对话压缩',
+      el('span', { class: 'hint' }, '宿主上下文的压缩后端：谁在压缩、是否可用、最近压缩的真实统计')));
+    if (!comp || comp.ok === false) {
+      card.appendChild(el('div', { class: 'error-box', role: 'alert' }, `读取对话压缩状态失败：${(comp && comp.error) || '未知原因'}`));
+      return card;
+    }
+    const st = comp.stats || {};
+    const host = comp.host || {};
+    const backend = comp.backend || {};
+    const route = comp.route || {};
+    const badgeCls = comp.mounted ? 'ok' : (comp.status === 'blocked' || comp.status === 'failed' ? 'warn' : 'muted');
+    const statusText = comp.mounted
+      ? '已启用 · 生效中'
+      : comp.status === 'blocked' ? '已请求启用 · 未能启用（已回退宿主压缩）'
+        : comp.status === 'failed' ? '启用失败（已回退宿主压缩）'
+          : (comp.coreLocked ? 'core 档强制关闭' : '未启用');
+    const block = (title, hint, ...kids) => el('div', { class: 'org-block' },
+      el('h3', { class: 'sub-title' }, title, hint ? el('span', { class: 'hint' }, hint) : null), ...kids);
+
+    // 1) 当前状态
+    const statusKids = [
+      el('div', { class: 'row' },
+        el('span', { class: 'badge ' + badgeCls, id: 'compressionBadge' }, statusText),
+        el('span', { class: 'muted' }, `当前压缩后端：${backend.label || '未知'}`)),
+      comp.reason ? el('div', { class: 'distill-msg bad', id: 'compressionReason', role: 'status' }, comp.reason) : null,
+      comp.mounted && comp.engine && comp.engine.circuitOpen
+        ? el('div', { class: 'distill-msg bad', id: 'compressionCircuit', role: 'status' },
+          `熔断中：连续失败 ${comp.engine.consecutiveFailures} 次，自动压缩已暂停（手动 /compact 仍可尝试）；最近错误：${comp.engine.lastFailure || '—'}`)
+        : null,
+      el('dl', { class: 'kv', style: { marginTop: '8px' } },
+        el('dt', null, '宿主版本'), el('dd', null, host.version ? `${host.version}${host.compatible ? ' · 接口兼容' : ' · 接口不兼容：缺少 ' + (host.missing || []).join(', ')}` : (host.found ? '未知' : '未找到宿主压缩模块')),
+        el('dt', null, 'ctx.compaction 座位'), el('dd', null, comp.seat && comp.seat.occupiedBy ? comp.seat.occupiedBy : '空'),
+        el('dt', null, 'billion-context'), el('dd', null, comp.bili && (comp.bili.active || comp.bili.gate) ? '在位（与 owner 冲突，需先移除 billion-context bundle）' : '未检测到'),
+        el('dt', null, '模型路由'), el('dd', null, route.summary || '跟随宿主当前会话模型路由'),
+        el('dt', null, '开关来源'), el('dd', null, comp.coreLocked ? 'core 档强制关闭' : (comp.configured && comp.configured.source === 'workbench' ? '工作台设置（覆盖 YAML）' : (comp.configured && comp.configured.yamlOwner ? 'YAML owner: true' : 'YAML 默认（关闭）'))),
+      ),
+    ];
+    card.appendChild(block('当前状态', '真实状态：来自插件启动时的探测与挂载结果', ...statusKids));
+
+    // 2) 启停
+    const msg = el('div', { class: 'distill-msg', id: 'compressionMsg', role: 'status', 'aria-live': 'polite', hidden: true });
+    const setMsg = (text, kind) => { msg.textContent = text || ''; msg.className = 'distill-msg' + (kind ? ' ' + kind : ''); msg.hidden = !text; };
+    const want = comp.coreLocked ? false : (comp.configured && comp.configured.effectiveOwner === true);
+    const btnOn = el('button', { class: 'btn primary', id: 'compressionEnable', type: 'button', disabled: comp.coreLocked || want }, '启用对话压缩（owner 引擎）');
+    const btnOff = el('button', { class: 'btn', id: 'compressionDisable', type: 'button', disabled: comp.coreLocked || !want }, '停用并回退宿主压缩');
+    const toggle = async (enabled) => {
+      btnOn.disabled = true; btnOff.disabled = true;
+      setMsg(enabled ? '正在保存启用设置…' : '正在保存停用设置…');
+      try {
+        const r = await apiPost('compression/toggle', { enabled });
+        if (!r.ok) { setMsg(`未保存：${r.error || '失败'}`, 'bad'); btnOn.disabled = comp.coreLocked || want; btnOff.disabled = comp.coreLocked || !want; return; }
+        toast(enabled ? '已保存：启用对话压缩' : '已保存：停用对话压缩');
+        orgFlash = { text: r.reloadRequired ? '设置已保存。压缩引擎座位在 DSH 启动时注册，需重启 DSH 后生效。' : '设置已保存并生效。', kind: 'ok' };
+        renderPage();
+      } catch (e) { setMsg(String((e && e.message) || e), 'bad'); btnOn.disabled = comp.coreLocked || want; btnOff.disabled = comp.coreLocked || !want; }
+    };
+    btnOn.addEventListener('click', () => toggle(true));
+    btnOff.addEventListener('click', () => toggle(false));
+    const toggleKids = [
+      el('div', { class: 'row' }, btnOn, btnOff),
+      comp.reloadRequired
+        ? el('div', { class: 'distill-msg', role: 'status' }, comp.reloadHint || '需重启 DSH 后生效')
+        : el('div', { class: 'muted', style: { marginTop: '6px' } }, comp.reloadHint || '当前生效状态与已保存设置一致'),
+      comp.coreLocked ? el('div', { class: 'muted', style: { marginTop: '6px' } }, 'core 档位不提供对话压缩；如需使用请把 edition 设为 full。') : null,
+      msg,
+    ];
+    card.appendChild(block('启用 / 停用', '启用后由 memory-tracks 接管 ctx.compaction；停用后回退宿主压缩（重启 DSH 生效）', ...toggleKids));
+
+    // 3) 费用与隐私
+    card.appendChild(block('费用与隐私', '启用前请先读这一段',
+      el('div', { class: 'distill-msg', id: 'compressionPrivacy', role: 'note' }, comp.privacy || '')));
+
+    // 4) 最近统计（全部来自真实压缩结果；无记录显示 0 / 尚无记录）
+    const has = Number(st.attempts) || 0;
+    const fmtTok = (n) => (n === null || n === undefined) ? '—' : Number(n).toLocaleString('zh-CN');
+    const statsKids = [
+      el('dl', { class: 'kv', id: 'compressionStats' },
+        el('dt', null, '尝试次数'), el('dd', null, String(has)),
+        el('dt', null, '成功 / 失败'), el('dd', null, `${Number(st.ok) || 0} / ${Number(st.failed) || 0}`),
+        el('dt', null, '最近一次'), el('dd', null, st.lastAt ? `${fmtTime(st.lastAt)}${st.lastTrigger ? '（' + st.lastTrigger + '）' : ''}` : '尚无记录'),
+        el('dt', null, '最近成功'), el('dd', null, st.lastOkAt ? fmtTime(st.lastOkAt) : '尚无记录'),
+        el('dt', null, '最近一次节省（估算）'), el('dd', null, st.lastSavedTokens === null || st.lastSavedTokens === undefined ? '尚无记录' : `${fmtTok(st.lastSavedTokens)} tokens（被替换 ${fmtTok(st.lastShadowedTokens)} → 摘要 ${fmtTok(st.lastFramedTokens)}）`),
+        el('dt', null, '累计节省（估算）'), el('dd', null, `${fmtTok(st.totalSavedTokensEst)} tokens`),
+        el('dt', null, '连续失败'), el('dd', null, `${Number(st.consecutiveFailures) || 0} 次${st.circuitOpenUntil && st.circuitOpenUntil > Date.now() ? '（熔断至 ' + fmtTime(st.circuitOpenUntil) + '）' : ''}`),
+        el('dt', null, '最近错误'), el('dd', null, st.lastError ? String(st.lastError).slice(0, 200) : '无'),
+      ),
+    ];
+    card.appendChild(block('最近压缩统计', '来自真实压缩结果（owner-stats.json），不包含原文或摘要内容', ...statsKids));
     return card;
   }
 

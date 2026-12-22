@@ -8,7 +8,7 @@
  *   真实渲染：
  *     V4 总览「今日星报」：masthead / 摘星简报 / 8 张藏品卡 / 7 天潮汐 / 圆点星轨+点珠换全文 / 旧日回声；数字与 API 一致（无假数据）
  *     V5 无外部请求（performance resource 全部同源或 data:）
- *     V6 自动整理：页内 4 tab、点导航后 Key 设置卡一键可达（无需滚动过候选）、整理台三灯、候选稿笺可展开、点「收入记忆册」真实升格
+ *     V6 自动整理：页内 5 tab、点导航后 Key 设置卡一键可达（无需滚动过候选）、整理台三灯、候选稿笺可展开、点「收入记忆册」真实升格
  *     V7 记忆年轮：深蓝舞台 canvas + 角部罗盘 + 图例计数 + 自转/复位按钮
  *     V8 prefers-reduced-motion：matchMedia 生效、团团眼睛/轨道动画为 none、升格成功不产生星屑
  *     V9 空状态：没有旧原话时旧日回声显示团团空态；未配置模型显示「可选模型未配置」中性印章
@@ -51,7 +51,7 @@ const findBrowser = () => [
 const dayOf = (ms) => { const d = new Date(ms); const p = (n) => String(n).padStart(2, '0'); return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}` }
 
 // ── 静态规则 ─────────────────────────────────────────────
-test('纸上天文台静态规则：本地资源、原创 SVG、无外链、无内联事件、reduced-motion、页内 4 tab', () => {
+test('纸上天文台静态规则：本地资源、原创 SVG、无外链、无内联事件、reduced-motion、页内 5 tab', () => {
   const html = readFileSync(join(ROOT, 'ui', 'workbench.html'), 'utf8')
   const css = readFileSync(join(ROOT, 'ui', 'workbench.css'), 'utf8')
   const js = readFileSync(join(ROOT, 'ui', 'workbench.js'), 'utf8')
@@ -97,9 +97,9 @@ test('纸上天文台静态规则：本地资源、原创 SVG、无外链、无�
   assert.ok(/if \(reducedMotion\(\)\) return;/.test(js), '星屑在 reduced-motion 下不生成')
   assert.ok(/if \(reducedMotion\(\) \|\| n <= 0 \|\| n > 100000\) return;/.test(js), '数字滚动在 reduced-motion 下直接显示真实值')
 
-  // 自动整理页内 4 tab
+  // 自动整理页内 5 tab（1.3.0：新增「对话压缩」）
   const orgBlock = js.slice(js.indexOf('organize: {'), js.indexOf('data: {'))
-  for (const [id, label] of [['status', '运行状态'], ['candidates', '待审候选'], ['settings', '模型归纳设置'], ['logs', '整理日志']]) {
+  for (const [id, label] of [['status', '运行状态'], ['candidates', '待审候选'], ['settings', '模型归纳设置'], ['compression', '对话压缩'], ['logs', '整理日志']]) {
     assert.ok(new RegExp(`id: '${id}', label: '${label}'`).test(orgBlock), `自动整理页内 tab：${label}`)
   }
   assert.ok(orgBlock.includes("dyn: 'candCount'"), '待审候选 tab 的数量来自真实接口（dyn candCount）')
@@ -304,13 +304,13 @@ test('真实渲染：今日星报 / 自动整理整理台与 Key 一键可达 / 
     const ext = await evalJs(`performance.getEntriesByType('resource').map((e) => e.name).filter((n) => !n.startsWith(${JSON.stringify(base)}) && !n.startsWith('data:'))`)
     assert.deepEqual(ext, [], '页面只请求本机同源资源：' + ext.join(', '))
 
-    // ── V6 自动整理：页内 4 tab 互斥视图、运行状态晨报式概览 + 三个快捷入口、候选稿笺
+    // ── V6 自动整理：页内 5 tab 互斥视图、运行状态晨报式概览 + 三个快捷入口、候选稿笺
     await evalJs(`(() => { document.querySelector('.nav-card[data-page="organize"]').click(); return true })()`)
     assert.ok(await waitFor(`!!document.getElementById('orgGoCandidates') && !document.querySelector('#content .loading')`), '点「自动整理」默认进入运行状态概览（晨报式 + 三个快捷入口）')
-    assert.ok(await waitFor(`document.querySelectorAll('#subtabs .tab').length === 4`), '自动整理页内 4 个 tab')
+    assert.ok(await waitFor(`document.querySelectorAll('#subtabs .tab').length === 5`), '自动整理页内 5 个 tab')
     const tabs = await evalJs(`Array.from(document.querySelectorAll('#subtabs .tab')).map((t) => ({ sub: t.dataset.sub, label: t.textContent, sel: t.getAttribute('aria-selected'), ctrl: t.getAttribute('aria-controls') }))`)
-    assert.deepEqual(tabs.map((x) => x.sub), ['status', 'candidates', 'settings', 'logs'], 'tab 顺序：运行状态/待审候选/模型归纳设置/整理日志')
-    assert.ok(tabs[0].label.includes('运行状态') && tabs[1].label.includes('待审候选') && tabs[2].label.includes('模型归纳设置') && tabs[3].label.includes('整理日志'), 'tab 名称')
+    assert.deepEqual(tabs.map((x) => x.sub), ['status', 'candidates', 'settings', 'compression', 'logs'], 'tab 顺序：运行状态/待审候选/模型归纳设置/对话压缩/整理日志')
+    assert.ok(tabs[0].label.includes('运行状态') && tabs[1].label.includes('待审候选') && tabs[2].label.includes('模型归纳设置') && tabs[3].label.includes('对话压缩') && tabs[4].label.includes('整理日志'), 'tab 名称')
     assert.ok(tabs.every((x) => x.ctrl === 'content'), 'tab 全部 aria-controls=content')
     assert.equal(tabs[0].sel, 'true', '默认选中运行状态')
     await sleep(300)
