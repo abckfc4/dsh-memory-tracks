@@ -53,7 +53,7 @@ jobs:
       - name: node:test 套件（离线 mock，无浏览器依赖的项）
         run: |
           set -e
-          for t in distill-key distill-neutral distill-privacy http-defense legacy-csrf product-readiness provider-live-smoke; do
+          for t in distill-key distill-neutral distill-privacy http-defense legacy-csrf product-readiness provider-live-smoke quickstart-uat; do
             echo "== tests/$t.test.mjs"
             node --test "tests/$t.test.mjs"
           done
