@@ -21,6 +21,7 @@
 - **加载与真实效果**：`lib/embed.mjs` 支持从 `runtimeDir`（配置 `autoRecallRuntimeDir`，默认 `<数据目录>/semantic-runtime`）解析运行库，新增导出 `cosine`；`index.js` 对模块接口缺失做兜底（缺 `cosine` 用本地实现）；默认 `autoRecallSemThreshold` 由 0.55 校准为 0.42（按 bge-small-zh-v1.5 q8 实测：正确项余弦约 0.43–0.63、无关项约 0.16–0.32，旧阈值过严导致语义问法落空）。
 - **实测（临时目录、真实下载与加载，Windows）**：模型 4 个文件哈希全部通过（config 716B / tokenizer_config 367B / tokenizer 439125B / model_quantized.onnx 24010842B）；`@huggingface/transformers@^4.3.2` 安装 42 包约 44s；加载 286ms、512 维、单条向量 6ms；4 条事实 + 8 条语义问法：纯字面命中 3/8，混合命中 8/8（如「最近有什么饮品爱好」→ 乌龙茶事实 0.490，「去哪旅行」→ 北海道 0.434，「我对什么食物忌口」→ 花生过敏 0.479）。失败回退：缺运行库/缺模型/哈希不符/HTTP 404 均明确失败并退回字面，不影响核心。macOS/Linux 未测；真实 provider 未用。
 - **配置**：`autoRecallRuntimeDir`（可选）；`autoRecallSemThreshold` 默认 0.42；`scripts/semantic-setup.mjs` 纳入 `files`。
+- **Windows 运行库安装修复**：Node 24 下直接 `spawnSync('npm.cmd')`（无 shell）会抛 `EINVAL`（CVE-2024-27980 修复后禁止无 shell 启动 `.cmd/.bat`）；改为经 `cmd.exe /d /s /c` 执行（`lib/semantic-setup.mjs` 的 `runNpmInstall`，工作台「准备」与 CLI 共用），参数逐个加引号，非 Windows 仍直接 `npm install`。
 
 ## 1.2.1-rc.3（预发布候选，未发布）
 
