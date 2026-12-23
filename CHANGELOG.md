@@ -1,3 +1,21 @@
+## 1.3.0-rc.3（预发布候选，未发布）
+
+> **1.3.0-rc.3 尚未发布**（rc.2 的整合候选；正式发布以 npm 为准；当前 npm 已发布仍是 1.2.0）。相对 1.3.0-rc.2 只做两件事：① 处理 rc.2 独立复核指出的 3 条 low（F1–F3）；② 合流已验收的工作台「最近回忆记录 + 一键反馈」（recall receipts）。数据格式、工具集（35/14）、档位与 1.2.0 相同，1.2.0 数据目录直接读写。
+
+### rc.2 独立复核 low 项处置（F1–F3）
+
+- **F1（跨实例误释放监听，真实边界 bug）**：rc.2 的 `index.js` 兜底释放 `releaseOwnerListeners` 除了本实例 `ownerState.engine` 外还顺手释放了模块级 `testing.ownerEngine`（别的实例）；同进程多实例时（A 已占座 active、B 后挂载 blocked/seat_occupied 后卸载，或两个独立 Cordis root），卸载 B 会把 A 的 4 个自动压缩监听清掉，A 仍占座/显示 active 但自动压缩静默失效。修复：只释放闭包捕获的本实例 `ownerState.engine`，不再触碰模块级 `testing.ownerEngine`。回归 `tests/owner-cross-instance.test.mjs`（真实 Cordis：同 root 两实例、两个独立 root、极简 fake ctx；37/0，修复前 8 FAIL）。
+- **F2（发布物 Cordis 语义表述）**：修正 CHANGELOG 与 `tests/owner-dispose.test.mjs` 注释里「fiber 卸载不会自动移除 ctx.on 监听」的错误表述。准确说法：Cordis 4.2.1 的 `ctx.on` 随 fiber 自动移除；rc.2 补的是显式释放 API（`disposeAutomaticCompaction` 幂等）、释放后 `getEngine()` 返回 null 的 no-op 守卫，以及无 fiber 的极简 ctx 下的真实释放；Cordis 4 不派发 `dispose` 事件，`ctx.on('dispose')` 仅为死代码兜底。
+- **F3（文档版本漂移）**：`docs/FAQ.zh.md` 改为 owner 自 `1.3.0-rc.1` 起为正式可选能力（非 rc.2）；恢复 `CHANGELOG.md` 中 `1.3.0-rc.1` 小节标题层级，避免 rc.1 正文悬空在 rc.2 小节内。
+
+### 工作台「最近回忆记录 + 一键反馈」（合流自已验收的 `feat/workbench-recall-receipts`）
+
+- **最近回忆记录卡**（工作台总览，「旧日回声」之后、「更多状态」之前）：每次真实 `mem_recall` 成功返回后，本机记一条轻量回执（`recall-receipts.json`，最近 60 条，只存查询摘要、事实 id/层级/可见分类与公开条截断短标题）；卡片显示刚才召回了什么、每条事实旁一键「帮上忙了 / 没用」，超过 8 条给出提示，可「清空回执」（只清回执、不撤销已学排序权重）。
+- **反馈进入真实重排**：工作台反馈写入 `mem_recall_used` 同一份 `facts-usage.json` 的同一对 `usedOk / usedMiss`，经同一有界系数（[0.9, 1.1]）参与下次 `mem_recall` 重排；改票/撤回按净增量计算（`ok→miss` 为 `usedOk −1, usedMiss +1`），同票幂等，计数下限 0。
+- **隐私边界**：回执落盘不存 private/isolated 事实的标题或正文；工作台读取时按**当前事实库**实时解析标题与可见性——isolated 永不返回（`include_private=1` 也不行）、private 仅当前仍 private 且显式 `include_private=1` 时返回（`hidden:true`，不可投票）、公开事实被删/被取代/过期/转私密/转隔离后不再吐旧标题；反馈按当前可见性拒绝（`hidden_fact` / `unknown_fact`）；旧格式 `p:true` 按最严的 isolated 处理并丢弃旧标题。
+- **接口**：`GET /api/wb/recall/receipts`、`POST /api/wb/recall/feedback`、`POST /api/wb/recall/clear`，全部沿用既有 `/api/wb/` 防线（回环 Host、`x-wb-request`、Origin、JSON Content-Type、64KB body 上限）；不新增 MCP 工具（仍 35/14），不联网、不发模型。
+- **回归**：`tests/recall-receipts.test.mjs` 136/0（含 R9 隐私边界 31 项）、`tests/recall-ui.test.mjs` 55/0（真实浏览器）、既有 `workbench` 132/0、`workbench-ui` 12/0、`selftest` 76/0、`http-defense` 10/0、`visual` 2/0、`a11y-ui` 2/0 全部保持通过。
+
 ## 1.3.0-rc.2（预发布候选，未发布）
 
 > **1.3.0-rc.2 尚未发布**（rc.1 的加固候选；正式发布以 npm 为准；当前 npm 已发布仍是 1.2.0）。相对 1.3.0-rc.1 只处理 rc.1 独立复核指出的 4 条 low 风险项 + 版本/交付材料，不新增功能、不改数据格式/工具集/档位，1.2.0 数据目录直接读写。
