@@ -38,6 +38,10 @@ import { probeSemanticEnv, prepareModel, cleanupParts, runNpmInstall, isSafeMode
 import { createRawIndex } from './lib/raw-index.mjs'
 import { usefulnessCalibration, usefulnessFactor, rerankByUsefulness } from './lib/usefulness.mjs'
 import {
+  RECEIPT_MAX, RECEIPT_ID_RE, FACT_ID_RE,
+  buildRecallReceipt, normalizeReceipts, normalizeVote, voteDelta, applyUsageDelta,
+} from './lib/recall-receipts.mjs'
+import {
   chatCompletion, testConnection as testDistillConnection, normalizeProvider, PROVIDERS as DISTILL_PROVIDERS,
   normalizeBaseUrl, isLoopbackHost,
 } from './lib/distill-provider.mjs'
@@ -481,6 +485,9 @@ export function apply(ctx, rawConfig) {
   const rawRoot = join(cfg.dir, 'raw')
   const factsFile = join(cfg.dir, 'facts.jsonl')
   const usageFileFacts = join(cfg.dir, 'facts-usage.json')
+  // 「最近回忆记录」回执：只存最近 RECEIPT_MAX 条轻量回执（时间/查询摘要/事实 id + 截断标题快照/票状态）。
+  // 不存原话全文、不联网、不发模型；清空回执只清这个文件，不动 facts-usage.json 里已学的排序权重。
+  const receiptsFile = join(cfg.dir, 'recall-receipts.json')
   const alertsFileEarly = join(cfg.dir, 'alerts.jsonl')
   // 自动整理真实日志（工作台「自动整理」页只读展示）：只记录真实发生的合并/取代/补出处/跳过/失败与耗时。
   const organizeLogFile = join(cfg.dir, 'organize-log.jsonl')
@@ -684,6 +691,58 @@ export function apply(ctx, rawConfig) {
   // 事实使用反馈的排序系数：每次召回前先按文件版本刷新 facts-usage.json（不整表重读），
   // 再与事实行内旧字段 usedOk/usedMiss 合并；无反馈恰为 1.0，上下界 [0.9, 1.1]。
   const factUsefulnessFactor = (f) => usefulnessFactor(f, factUsage[String(f && f.id)] || {})
+
+  // ---- 「最近回忆记录」回执存储（recall-receipts.json，原子写，最新在前，最多 RECEIPT_MAX 条）
+  //   · 只在 mem_recall 成功返回后记一条（内部批量扫描 / shadow / 别的工具不算）。
+  //   · 读容错：文件损坏/形状不对一律当空，绝不崩主流程。
+  //   · 写并发：读-改-写整体放在跨进程写锁里（与 facts.jsonl 追加同一把锁），写坏也只会是旧文件完好。
+  let receiptsCache = null
+  let receiptsAt = ''
+  const loadReceipts = () => {
+    try {
+      if (!existsSync(receiptsFile)) { receiptsCache = []; receiptsAt = ''; return receiptsCache }
+      const stamp = fileStamp(receiptsFile)
+      if (receiptsCache && stamp === receiptsAt) return receiptsCache
+      let obj = null
+      try { obj = JSON.parse(readFileSync(receiptsFile, 'utf8')) } catch { obj = null }
+      receiptsCache = normalizeReceipts(obj)
+      receiptsAt = stamp
+      return receiptsCache
+    } catch { receiptsCache = receiptsCache || []; return receiptsCache }
+  }
+  const saveReceipts = (list) => {
+    const clean = normalizeReceipts({ receipts: list }).slice(0, RECEIPT_MAX)
+    atomicWrite(receiptsFile, JSON.stringify({ version: 1, receipts: clean }) + '\n')
+    receiptsCache = clean
+    receiptsAt = ''
+    return clean
+  }
+  const appendRecallReceipt = (query, factsOut, rawN, includePrivate) => {
+    try {
+      withFileLock(cfg.dir, () => {
+        loadReceipts()
+        const rec = buildRecallReceipt(query, factsOut, rawN, { includePrivate })
+        const next = [rec, ...receiptsCache.filter((r) => r.id !== rec.id)].slice(0, RECEIPT_MAX)
+        saveReceipts(next)
+      })
+    } catch { /* 回执写不出不影响检索 */ }
+  }
+  const clearRecallReceipts = () => {
+    try {
+      withFileLock(cfg.dir, () => { saveReceipts([]) })
+      return true
+    } catch { return false }
+  }
+  /** 找到某条回执里的某条事实（只认回执实际返回过的 fact id）。 */
+  const receiptFact = (receiptId, factId) => {
+    if (typeof receiptId !== 'string' || !RECEIPT_ID_RE.test(receiptId)) return null
+    if (typeof factId !== 'string' || !FACT_ID_RE.test(factId)) return null
+    loadReceipts()
+    const rec = receiptsCache.find((r) => r.id === receiptId)
+    if (!rec) return null
+    const item = rec.facts.find((f) => f.id === factId)
+    return item ? { rec, item } : null
+  }
   // ---- 事实轨派生索引（M4）：随 facts 一起失效，按 mtime 懒建。
   //   factGrams[i] 与 facts[i] 对齐（只存有 text 的条目）；deadCache 是 supersededIds() 的缓存。
   //   检索时不再每次对全量事实重新 grams()，也不每次重建 dead Set。
@@ -2361,6 +2420,9 @@ function cleanDebtText(raw) {
             return { rid: x.r.rid, who: x.r.who, at: x.r.at, text: String(x.r.text).slice(0, 400), era: e.era || '', eraLabel: e.label || '' }
           })
       }
+      // 最近回忆记录：真实面向用户的 mem_recall 成功返回后记一条轻量回执（只记时间/查询摘要/返回的 fact 快照）。
+      // 返回格式不变；回执写失败不影响检索。
+      if (scoredFacts.length || raw.length) appendRecallReceipt(query, scoredFacts, raw.length, allowPriv)
       return {
         facts: scoredFacts.map((f) => {
           const u = usageOf(f.id)
@@ -7317,6 +7379,82 @@ ${rows || '<tr><td colspan="5">还没有有效事实。</td></tr>'}
       return { ok: false, code: 'persist_failed', error: `开关已在本进程记录，但写入 workbench-config.json 失败：${(e && e.message) || e}` }
     }
     return { ok: true, saved: true, requested: want, reloadRequired: true, state: wbCompressionState() }
+
+  // ---- 最近回忆记录 + 一键反馈（工作台 API）
+  //   GET  /api/wb/recall/receipts : 最新在前，返回最近回执（默认隐藏 private/isolated 快照）
+  //   POST /api/wb/recall/feedback : { receiptId, factId, vote: 'ok'|'miss'|'none' } → 复用 facts-usage.json 计数
+  //   POST /api/wb/recall/clear    : { confirm: true } → 只清回执，不动已学排序权重
+  // 只读/写本地文件；不联网、不发模型。
+  const wbRecallReceipts = async (q) => {
+    const includePrivate = q.get('include_private') === '1'
+    const limit = Math.max(1, Math.min(RECEIPT_MAX, Number(q.get('limit')) || 20))
+    loadReceipts()
+    const all = receiptsCache.slice().sort((a, b) => (b.at || 0) - (a.at || 0))
+    const dto = (r) => {
+      const facts = []
+      let hidden = 0
+      for (const it of r.facts) {
+        if (it.p && !includePrivate) { hidden++; continue }
+        facts.push({ id: it.id, layer: it.layer, title: it.title, vote: it.v || '', hidden: !!it.p })
+      }
+      return { id: r.id, at: r.at, q: r.q, n: r.n, rawN: r.rawN, priv: !!r.priv, hidden, facts }
+    }
+    const receipts = all.slice(0, limit).map(dto)
+    // 统计按可见范围算（隐藏的私密条不计票）
+    let okTotal = 0, missTotal = 0
+    for (const r of receipts) for (const f of r.facts) { if (f.vote === 'ok') okTotal++; else if (f.vote === 'miss') missTotal++ }
+    return { receipts, total: all.length, limit, max: RECEIPT_MAX, includePrivate, stats: { ok: okTotal, miss: missTotal } }
+  }
+  const wbRecallFeedback = async (body) => {
+    const receiptId = typeof body?.receiptId === 'string' ? body.receiptId : ''
+    const factId = typeof body?.factId === 'string' ? body.factId : ''
+    const rawVote = body?.vote
+    if (!receiptId || !factId) return { ok: false, code: 'bad_request', error: '缺少 receiptId 或 factId' }
+    if (receiptId.length > 40 || factId.length > 64) return { ok: false, code: 'bad_request', error: '参数过长' }
+    if (rawVote !== 'ok' && rawVote !== 'miss' && rawVote !== 'none') return { ok: false, code: 'bad_vote', error: 'vote 只能是 ok / miss / none' }
+    const nextVote = normalizeVote(rawVote)
+    if (!RECEIPT_ID_RE.test(receiptId) || !FACT_ID_RE.test(factId)) return { ok: false, code: 'bad_id', error: '回执号或事实 id 不合法' }
+    let out = null
+    withFileLock(cfg.dir, () => {
+      loadReceipts()
+      const rec = receiptsCache.find((r) => r.id === receiptId)
+      if (!rec) { out = { ok: false, code: 'unknown_receipt', error: '找不到这条回忆回执（可能已被清空或过期）' }; return }
+      const item = rec.facts.find((f) => f.id === factId)
+      if (!item) { out = { ok: false, code: 'fact_not_in_receipt', error: '这条事实不在该回执的召回结果里，不能反馈' }; return }
+      if (item.p === true) { out = { ok: false, code: 'hidden_fact', error: '私密/隔离事实的回执不在工作台展示，也不能在此反馈' }; return }
+      loadFacts()
+      const fact = facts.find((f) => String(f.id) === factId)
+      if (!fact) { out = { ok: false, code: 'unknown_fact', error: '这条事实已不在事实库里（可能被合并或删除）' }; return }
+      const d = voteDelta(item.v || '', nextVote)
+      if (!d.changed) { out = { ok: true, changed: false, vote: item.v || '', factId, receiptId }; return }
+      // 先改计数（同一把锁内，与 mem_recall_used 写的是同一份 facts-usage.json、同一对 usedOk/usedMiss）
+      loadFactUsage()
+      const row = factUsage[factId] || (factUsage[factId] = {})
+      const counts = applyUsageDelta(row, d)
+      if (d.to === 'ok' || d.to === 'miss') row.usedAt = Date.now()
+      saveFactUsage()
+      // 再改回执里的票状态；写失败就回滚计数，保持一致
+      const prev = item.v || ''
+      if (d.to) item.v = d.to; else delete item.v
+      try { saveReceipts(receiptsCache) } catch (e) {
+        if (prev) item.v = prev; else delete item.v
+        applyUsageDelta(row, { ok: -d.ok, miss: -d.miss })
+        saveFactUsage()
+        out = { ok: false, code: 'write_failed', error: '反馈没能写入本地回执文件，请稍后再试' }
+        return
+      }
+      const cal = usefulnessCalibration(fact, row)
+      out = { ok: true, changed: true, vote: d.to, factId, receiptId, calibration: cal, delta: { ok: d.ok, miss: d.miss } }
+    })
+    return out || { ok: false, code: 'write_failed', error: '反馈没能写入' }
+  }
+  const wbRecallClear = async (body) => {
+    if (body?.confirm !== true) return { ok: false, code: 'need_confirm', error: '清空回忆回执需要确认（confirm: true）' }
+    loadReceipts()
+    const before = receiptsCache.length
+    const ok = clearRecallReceipts()
+    if (!ok) return { ok: false, code: 'write_failed', error: '清空失败：本地回执文件写不进去' }
+    return { ok: true, cleared: before, weightsKept: true, note: '只清空了回忆回执；之前点过的「帮上忙 / 没用」已学到的排序权重仍保留在 facts-usage.json，不会被撤销。' }
   }
 
   const wb = createWorkbench({
@@ -7326,6 +7464,9 @@ ${rows || '<tr><td colspan="5">还没有有效事实。</td></tr>'}
     meta: wbMeta,
     overview: wbOverview,
     echo: wbEcho,
+    recallReceipts: wbRecallReceipts,
+    recallFeedback: wbRecallFeedback,
+    recallClear: wbRecallClear,
     modules: wbModules,
     setModule: wbSetModule,
     rawList: wbRawList,

@@ -988,3 +988,55 @@ table.tbl tr:last-child td { border-bottom: none; }
 }
 
 .distill-alert-note { font-size: 12.5px; color: var(--text-2); }
+
+/* ── 总览：最近回忆记录（回忆的回执 + 一键反馈） ───────────── */
+.recall-card { border-left: 4px solid var(--accent-line); }
+.recall-head-actions { margin-left: auto; display: inline-flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.recall-confirm-note { font-size: 12px; color: var(--warn); font-weight: 400; }
+.recall-empty { display: flex; align-items: center; gap: 12px; padding: 14px 16px; border-radius: var(--radius-sm); border: 1px dashed var(--line-strong); background-color: var(--panel-2); color: var(--text-2); font-size: 13px; }
+.recall-empty .empty-art { flex: none; margin: 0; }
+.recall-empty strong { display: block; color: var(--text); font-size: 14px; margin-bottom: 2px; }
+.recall-summary { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; margin: 0 0 12px; font-size: 12px; color: var(--text-2); }
+.recall-sum-chip { display: inline-flex; align-items: center; gap: 5px; padding: 2px 10px; border-radius: 999px; background-color: var(--bg-soft); border: 1px solid var(--line); }
+.recall-sum-chip b { font-family: var(--num); font-size: 13px; color: var(--text); font-variant-numeric: tabular-nums lining-nums; }
+.recall-sum-chip.ok { background-color: var(--accent-soft); border-color: #C5E0D1; color: var(--accent-ink); }
+.recall-sum-chip.miss { background-color: var(--warn-soft); border-color: #EBD6A8; color: var(--warn); }
+.recall-sum-note { margin-left: auto; color: var(--text-3); }
+.recall-list { display: flex; flex-direction: column; gap: 10px; }
+.recall-receipt { padding: 12px 14px 10px; border-radius: var(--radius-sm); border: 1px solid var(--line); background-color: var(--panel-2); }
+.recall-r-head { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 12px; margin-bottom: 8px; }
+.recall-r-query { display: flex; align-items: baseline; gap: 7px; min-width: 0; flex: 1 1 220px; }
+.recall-r-mark { color: var(--gold-ink); flex: none; align-self: center; line-height: 0; }
+.recall-r-qtext { font-family: var(--serif); font-size: 15.5px; font-weight: 700; color: var(--text); overflow-wrap: anywhere; line-height: 1.45; }
+.recall-r-meta { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 10px; flex: none; }
+.recall-r-time { font-size: 12px; color: var(--text-3); font-variant-numeric: tabular-nums; }
+.recall-r-count { font-size: 12px; color: var(--text-2); }
+.recall-r-count b { font-family: var(--num); font-size: 13px; color: var(--accent-ink); font-variant-numeric: tabular-nums lining-nums; }
+.recall-r-none { font-size: 12px; color: var(--text-3); padding: 4px 0 2px; }
+.recall-hits { display: flex; flex-direction: column; gap: 6px; }
+.recall-hit { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; padding: 7px 10px; border-radius: 10px; background-color: var(--panel); border: 1px solid var(--line); transition: border-color .15s, box-shadow .15s; }
+.recall-hit[data-vote="ok"] { border-color: #A9D3BE; box-shadow: inset 3px 0 0 var(--accent); }
+.recall-hit[data-vote="miss"] { border-color: #E6C99B; box-shadow: inset 3px 0 0 var(--gold); }
+.recall-hit-title { flex: 1 1 180px; min-width: 0; font-size: 13.5px; color: var(--text); overflow-wrap: anywhere; line-height: 1.5; }
+.recall-vote-wrap { display: inline-flex; align-items: center; gap: 6px; flex: none; margin-left: auto; }
+.recall-hit-state { font-size: 11.5px; color: var(--text-3); min-width: 0; white-space: nowrap; }
+.recall-vote { display: inline-flex; align-items: center; gap: 4px; padding: 3px 10px; border-radius: 999px; font-size: 12px; font-weight: 600; border: 1px solid var(--line-strong); background-color: var(--panel); color: var(--text-2); transition: background-color .15s, border-color .15s, color .15s, transform .1s; }
+.recall-vote:hover { transform: translateY(-1px); }
+.recall-vote:active { transform: translateY(0); }
+.recall-vote:disabled { opacity: .55; cursor: progress; transform: none; }
+.recall-vote.ok[aria-pressed="true"] { background-color: var(--accent); border-color: var(--accent); color: #FFFFFF; box-shadow: 0 2px 6px rgba(46, 117, 104, .25); }
+.recall-vote.miss[aria-pressed="true"] { background-color: var(--warn); border-color: var(--warn); color: #FFFFFF; box-shadow: 0 2px 6px rgba(135, 80, 20, .22); }
+.recall-vote.ok[aria-pressed="false"]:hover { border-color: var(--accent-line); background-color: var(--accent-soft); color: var(--accent-ink); }
+.recall-vote.miss[aria-pressed="false"]:hover { border-color: #E6C99B; background-color: var(--warn-soft); color: var(--warn); }
+.recall-more-wrap { margin-top: 7px; }
+.recall-foot { display: flex; align-items: flex-start; gap: 6px; margin-top: 12px; padding-top: 10px; border-top: 1px dashed var(--line-strong); font-size: 11.5px; color: var(--text-3); line-height: 1.6; }
+.recall-foot .ico { flex: none; margin-top: 1px; }
+@media (max-width: 560px) {
+  .recall-head-actions { margin-left: 0; }
+  .recall-sum-note { margin-left: 0; }
+  .recall-vote-wrap { margin-left: 0; flex-wrap: wrap; }
+  .recall-hit-title { flex-basis: 100%; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .recall-vote:hover { transform: none; }
+}

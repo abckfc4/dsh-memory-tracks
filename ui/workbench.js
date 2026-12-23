@@ -106,6 +106,24 @@
     const p = (n) => String(n).padStart(2, '0');
     return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`;
   }
+  // 相对时间：刚刚 / N 分钟前 / N 小时前 / 昨天 HH:MM / MM-DD HH:MM；超过 7 天给绝对日期。
+  function fmtAgo(ms) {
+    const t = Number(ms) || 0;
+    if (!t) return '—';
+    const d = new Date(t);
+    if (isNaN(d.getTime())) return '—';
+    const diff = Date.now() - t;
+    const p = (n) => String(n).padStart(2, '0');
+    const hm = `${p(d.getHours())}:${p(d.getMinutes())}`;
+    if (diff < 0) return fmtTime(t);
+    if (diff < 60e3) return '刚刚';
+    if (diff < 3600e3) return `${Math.floor(diff / 60e3)} 分钟前`;
+    if (diff < 24 * 3600e3 && new Date().getDate() === d.getDate()) return `${Math.floor(diff / 3600e3)} 小时前`;
+    const yest = new Date(); yest.setDate(yest.getDate() - 1);
+    if (yest.getDate() === d.getDate() && yest.getMonth() === d.getMonth() && yest.getFullYear() === d.getFullYear()) return `昨天 ${hm}`;
+    if (diff < 7 * 24 * 3600e3) return `${d.getMonth() + 1}月${d.getDate()}日 ${hm}`;
+    return fmtTime(t);
+  }
   // 使用校准的一行文案：只显示计数与排序系数，不展示 usedNote 原文。
   function calibrationText(c) {
     const ok = Math.max(0, Number(c && c.usedOk) || 0);
@@ -167,6 +185,8 @@
     shield: [['path', { d: 'M12 3.2l7 2.6v5.4c0 4.2-2.8 7.6-7 9.6-4.2-2-7-5.4-7-9.6V5.8z' }], ['path', { d: 'M8.6 12.2l2.4 2.4 4.4-4.6' }]],
     lantern: [['path', { d: 'M9 3.5h6' }], ['path', { d: 'M12 3.5v2' }], ['path', { d: 'M7.5 9.5a4.5 4.5 0 0 1 9 0' }], ['path', { d: 'M8 9.5h8v8a2 2 0 0 1-2 2h-4a2 2 0 0 1-2-2z' }], ['path', { d: 'M12 12.4c.9.9 1.3 1.7 1.3 2.4a1.3 1.3 0 0 1-2.6 0c0-.7.4-1.5 1.3-2.4z', fill: 'currentColor', stroke: 'none' }], ['path', { d: 'M10 21.5h4' }]],
     telescope: [['path', { d: 'M3.5 14.5l11-8 3 4.2-11 8z' }], ['path', { d: 'M14.5 6.5l3.2-2.2 2 2.8-2.6 2.2' }], ['path', { d: 'M9.5 13.5l-1 6.5' }], ['path', { d: 'M9.5 13.5l4.2 5.5' }], ['circle', { cx: 17.6, cy: 5.2, r: 0.9, fill: 'currentColor', stroke: 'none' }]],
+    receipt: [['path', { d: 'M6 3.5h12v17l-3-1.8-3 1.8-3-1.8-3 1.8z' }], ['path', { d: 'M9 8.2h6M9 11.6h6M9 15h3.6' }]],
+    broom: [['path', { d: 'M14.5 3.5l6 6' }], ['path', { d: 'M13.4 9.2l1.4-1.4 1.4 1.4-6.2 6.2H7l-.8 3.1-2.7.9.9-2.7 3.1-.8z' }]],
   };
   function icon(name, size, cls) {
     const defs = ICON_DEFS[name] || ICON_DEFS.sparkle;
@@ -620,11 +640,179 @@
     return box;
   }
 
+  // ── 最近回忆记录（回忆的回执）：刚才在对话里回忆了什么 + 一键「帮上忙了 / 没用」
+  //   数据来自 /api/wb/recall/receipts（真实 mem_recall 成功后的本地回执）；反馈走 /api/wb/recall/feedback，
+  //   与 mem_recall_used 共用 facts-usage.json 的 usedOk / usedMiss 与有界排序系数。
+  const RECALL_COLLAPSE_AT = 3;
+  const recallOpen = new Set(); // 展开了全部命中的回执 id（跨重绘保留）
+  function recallReceiptsCard(data, seq) {
+    const receipts = Array.isArray(data && data.receipts) ? data.receipts : [];
+    const stats = (data && data.stats) || { ok: 0, miss: 0 };
+    let total = Number(data && data.total) || receipts.length;
+    const box = el('div', { class: 'card recall-card' });
+    let confirmClear = false;
+
+    const paint = () => {
+      clear(box);
+      const headBtns = el('div', { class: 'recall-head-actions' });
+      if (receipts.length) {
+        if (!confirmClear) {
+          const b = el('button', { class: 'btn ghost small', type: 'button', title: '清空最近回忆记录（不会撤销已学到的排序权重）',
+            on: { click: () => { confirmClear = true; paint(); } } }, icon('broom', 14), '清空回执');
+          headBtns.appendChild(b);
+        } else {
+          const yes = el('button', { class: 'btn danger-ghost small', type: 'button', on: { click: async () => {
+            yes.disabled = true;
+            try {
+              const r = await apiPost('recall/clear', { confirm: true });
+              if (!r.ok) throw new Error(r.error || '清空失败');
+              receipts.length = 0; total = 0;
+              if (data) { data.receipts = []; data.total = 0; data.stats = { ok: 0, miss: 0 }; }
+              confirmClear = false;
+              toast(r.note || '已清空回忆回执（已学的排序权重保留）');
+              paint();
+            } catch (e) { yes.disabled = false; toast('清空失败：' + String((e && e.message) || e), true); }
+          } } }, '确认清空');
+          const no = el('button', { class: 'btn ghost small', type: 'button', on: { click: () => { confirmClear = false; paint(); } } }, '取消');
+          headBtns.appendChild(el('span', { class: 'recall-confirm-note' }, '只清回执，不撤销排序权重'));
+          headBtns.appendChild(yes); headBtns.appendChild(no);
+        }
+      }
+      box.appendChild(el('h2', { class: 'card-title' },
+        icon('receipt', 18),
+        '最近回忆记录',
+        el('span', { class: 'hint' }, '刚才在对话里回忆了什么 · 点一下「帮上忙了 / 没用」，以后的回忆会排得更准'),
+        headBtns,
+      ));
+
+      if (!receipts.length) {
+        box.appendChild(el('div', { class: 'recall-empty' },
+          tuantuan(46, 'empty-art'),
+          el('div', null,
+            el('strong', null, '还没有回忆回执'),
+            el('div', { class: 'muted' }, '去对话里回忆一次（让模型用 mem_recall 查旧事），回执就会出现在这里；每条回执都能点「帮上忙了 / 没用」。'),
+          ),
+        ));
+      } else {
+        box.appendChild(el('div', { class: 'recall-summary', role: 'group', 'aria-label': '回忆回执概览' },
+          el('span', { class: 'recall-sum-chip' }, icon('telescope', 14), '最近 ', el('b', null, String(total)), ' 次回忆'),
+          el('span', { class: 'recall-sum-chip ok' }, icon('check', 14), '帮上忙 ', el('b', null, String(stats.ok || 0)), ' 条'),
+          el('span', { class: 'recall-sum-chip miss' }, icon('x', 14), '没用 ', el('b', null, String(stats.miss || 0)), ' 条'),
+          el('span', { class: 'recall-sum-note' }, '点同一按钮再点一次可撤回'),
+        ));
+        const list = el('div', { class: 'recall-list' });
+        for (const r of receipts) list.appendChild(recallReceiptRow(r, seq, paint));
+        box.appendChild(list);
+      }
+      box.appendChild(el('div', { class: 'recall-foot' },
+        icon('shield', 13),
+        '回执只存在本机数据目录（最近 ' + String(Number(data && data.max) || 60) + ' 条），只记查询摘要和事实的短标题，不存原话全文、不联网。清空回执不会抹掉已经学到的排序权重。',
+      ));
+    };
+
+    // 一条回执：时间（弱） + 查询（主） + 召回条数；命中条目每条带「帮上忙了 / 没用」
+    function recallReceiptRow(r, seqId, repaint) {
+      const facts = Array.isArray(r.facts) ? r.facts : [];
+      const open = recallOpen.has(r.id);
+      const shown = open ? facts : facts.slice(0, RECALL_COLLAPSE_AT);
+      const row = el('article', { class: 'recall-receipt', dataset: { receipt: r.id } });
+      row.appendChild(el('div', { class: 'recall-r-head' },
+        el('div', { class: 'recall-r-query' },
+          el('span', { class: 'recall-r-mark', 'aria-hidden': 'true' }, icon('telescope', 15)),
+          el('span', { class: 'recall-r-qtext' }, r.q || '（空查询）'),
+        ),
+        el('div', { class: 'recall-r-meta' },
+          el('time', { class: 'recall-r-time', datetime: new Date(Number(r.at) || 0).toISOString(), title: fmtTime(r.at) }, fmtAgo(r.at)),
+          el('span', { class: 'recall-r-count' }, '召回 ', el('b', null, String(Number(r.n) || facts.length)), ' 条事实', (Number(r.rawN) || 0) > 0 ? ` · ${r.rawN} 句原话` : ''),
+        ),
+      ));
+      if (!facts.length) {
+        row.appendChild(el('div', { class: 'recall-r-none' }, '这次只召回了原话，没有命中事实；去「记忆库 → 原话时间线」可以翻到。'));
+      } else {
+        const ul = el('div', { class: 'recall-hits' });
+        for (const f of shown) ul.appendChild(recallHit(f, r.id, repaint));
+        row.appendChild(ul);
+        if (facts.length > RECALL_COLLAPSE_AT) {
+          const more = el('button', { class: 'btn ghost small recall-more', type: 'button', 'aria-expanded': open ? 'true' : 'false',
+            on: { click: () => { if (open) recallOpen.delete(r.id); else recallOpen.add(r.id); repaint(); } } },
+            open ? '收起' : `展开其余 ${facts.length - RECALL_COLLAPSE_AT} 条`);
+          row.appendChild(el('div', { class: 'recall-more-wrap' }, more));
+        }
+        if (Number(r.hidden) > 0) {
+          row.appendChild(el('div', { class: 'recall-r-none' }, `另有 ${r.hidden} 条属于私密/隔离范围，按隐私规则不在工作台展示。`));
+        }
+      }
+      return row;
+    }
+
+    // 单条命中：层级签 + 标题 + 两个反馈按钮（aria-pressed 表示当前票）
+    function recallHit(f, receiptId, repaint) {
+      let vote = f.vote === 'ok' || f.vote === 'miss' ? f.vote : '';
+      let busy = false;
+      const item = el('div', { class: 'recall-hit', dataset: { fact: f.id, vote: vote || 'none' } });
+      item.appendChild(el('span', { class: `layer-tag ${f.layer}` }, f.layer));
+      item.appendChild(el('span', { class: 'recall-hit-title', title: f.title }, f.title));
+      const status = el('span', { class: 'recall-hit-state', 'aria-live': 'polite' }, '');
+      const btnOk = el('button', { class: 'recall-vote ok', type: 'button', 'aria-pressed': vote === 'ok' ? 'true' : 'false', title: '这条帮上忙了（再点一次撤回）',
+        on: { click: () => send('ok') } }, icon('check', 14), '帮上忙了');
+      const btnMiss = el('button', { class: 'recall-vote miss', type: 'button', 'aria-pressed': vote === 'miss' ? 'true' : 'false', title: '这条没用（再点一次撤回）',
+        on: { click: () => send('miss') } }, icon('x', 14), '没用');
+      item.appendChild(el('div', { class: 'recall-vote-wrap' }, status, btnOk, btnMiss));
+
+      const reflect = (v) => {
+        item.dataset.vote = v || 'none';
+        btnOk.setAttribute('aria-pressed', v === 'ok' ? 'true' : 'false');
+        btnMiss.setAttribute('aria-pressed', v === 'miss' ? 'true' : 'false');
+        status.textContent = v === 'ok' ? '已记：帮上忙' : v === 'miss' ? '已记：没用' : '';
+      };
+      reflect(vote);
+
+      async function send(which) {
+        if (busy) return;
+        busy = true;
+        btnOk.disabled = true; btnMiss.disabled = true;
+        const prev = vote;
+        // 点当前已选中的按钮 = 撤回（中性）；点另一个 = 改票
+        const next = prev === which ? 'none' : which;
+        try {
+          const r = await apiPost('recall/feedback', { receiptId, factId: f.id, vote: next });
+          if (!r || r.ok !== true) throw new Error((r && r.error) || '反馈失败');
+          vote = next === 'none' ? '' : next;
+          f.vote = vote;
+          if (data && data.stats) {
+            if (prev === 'ok') data.stats.ok = Math.max(0, (data.stats.ok || 0) - 1);
+            if (prev === 'miss') data.stats.miss = Math.max(0, (data.stats.miss || 0) - 1);
+            if (vote === 'ok') data.stats.ok = (data.stats.ok || 0) + 1;
+            if (vote === 'miss') data.stats.miss = (data.stats.miss || 0) + 1;
+          }
+          reflect(vote);
+          if (vote === 'ok') toast('记下了：这条帮上忙了（下次回忆会稍微靠前）');
+          else if (vote === 'miss') toast('记下了：这条没用（下次回忆会稍微靠后）');
+          else toast('已撤回这条反馈');
+          // 刷新顶部统计数字（不重绘整张卡，焦点不丢）
+          const chips = box.querySelectorAll('.recall-sum-chip b');
+          if (chips.length >= 3 && data && data.stats) { chips[1].textContent = String(data.stats.ok || 0); chips[2].textContent = String(data.stats.miss || 0); }
+        } catch (e) {
+          reflect(prev);
+          toast('反馈没记上：' + String((e && e.message) || e), true);
+        } finally {
+          busy = false;
+          btnOk.disabled = false; btnMiss.disabled = false;
+        }
+      }
+      return item;
+    }
+
+    paint();
+    return box;
+  }
+
   async function renderOverview(seq) {
-    const [ov, graph, dist] = await Promise.all([
+    const [ov, graph, dist, receipts] = await Promise.all([
       apiGet('overview'),
       apiGet('graph?facts=28').catch(() => null),
       apiGet('distill').catch(() => null),
+      apiGet('recall/receipts?limit=8').catch(() => null),
     ]);
     if (!alive(seq)) return;
     const nodes = [];
@@ -650,6 +838,8 @@
     }
 
     nodes.push(echoCard(ov.echo || null, ov.recentFacts || []));
+    // 最近回忆记录：接在旧日回声之后、系统体检之前；接口失败也给出安静空态，不打断总览。
+    nodes.push(recallReceiptsCard(receipts || { receipts: [], total: 0, stats: { ok: 0, miss: 0 } }, seq));
     nodes.push(moreStatusCard(ov));
 
     swap(seq, nodes);
