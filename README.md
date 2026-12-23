@@ -21,9 +21,9 @@
 
 > **发行状态**：当前已发布版本 **v1.2.0**——新增工作台视觉主题「纸上天文台」、模型归纳不默认绑定任何厂商（用户自选）、工作台 API Key 系统保护存储（Windows DPAPI CurrentUser）、工作台真实闭环修复、使用反馈参与事实召回、meow-memory 单向导入与主线切换工具。发行说明见 [CHANGELOG](CHANGELOG.md)，发布检查见 [发行检查清单](docs/RELEASE-CHECKLIST.md)。
 >
-> **预发布候选 1.3.0-rc.3（未发布 · 开发预览）**：在 rc.2 基础上做两件事——① 处理 rc.2 独立复核指出的 3 条 low（跨实例 owner 监听误释放修复、Cordis 语义表述、FAQ/CHANGELOG 版本漂移）；② 合流工作台「最近回忆记录 + 一键反馈」：每次 `mem_recall` 后在工作台总览看到最近回忆回执，可对每条事实一键「帮上忙了 / 没用」，反馈写入 `mem_recall_used` 同一份计数并参与下次召回重排（私密/隔离事实不落标题、不进工作台，按当前事实库实时解析）。相对已发布的 1.2.0 另有两项变化：① 单 owner 压缩引擎正式产品化（`owner: true`，`full` 下可在工作台「自动整理 → 对话压缩」查看状态/启停，默认关，需重启生效，`core` 强制关；宿主模块缺失/座位被占/版本不兼容时 fail-soft 不抢座不拖垮插件；连续失败有界重试与熔断；摘要走当前模型路由、产生真实调用/费用）；② 可选语义召回准备流程（工作台「语义召回（可选增强）」卡片或 `node scripts/semantic-setup.mjs prepare --yes`，显式同意才联网下载模型与运行库，哈希校验，失败回退字面匹配）。数据格式、工具集与 1.2.0 相同。详见 [CHANGELOG 的 1.3.0-rc.3 小节](CHANGELOG.md)。**尚未在 npm 发布；1.3.0 稳定版尚未转正，线上仍为 1.2.0；Windows 已实测，macOS/Linux 未测。**
+> **预发布候选 1.3.0-rc.4（未发布 · 开发预览）**：在 rc.3 基础上只多一项——把工作台只读「注入占用 · 召回概览」作为 `full` 下显式 opt-in 的实验功能纳入候选（`injectionStats` 默认关、`core` 强制关、开关需重载宿主生效、只在本机 `injection-stats.json` 记纯数字样本 ≤120 条，不记正文/查询/事实 id；工具数不变 35/14，数据格式与 1.2.0 相同）。rc.3 的内容全部保留：① 处理 rc.2 独立复核指出的 3 条 low（跨实例 owner 监听误释放修复、Cordis 语义表述、FAQ/CHANGELOG 版本漂移）；② 合流工作台「最近回忆记录 + 一键反馈」：每次 `mem_recall` 后在工作台总览看到最近回忆回执，可对每条事实一键「帮上忙了 / 没用」，反馈写入 `mem_recall_used` 同一份计数并参与下次召回重排（私密/隔离事实不落标题、不进工作台，按当前事实库实时解析）。相对已发布的 1.2.0 另有两项变化：① 单 owner 压缩引擎正式产品化（`owner: true`，`full` 下可在工作台「自动整理 → 对话压缩」查看状态/启停，默认关，需重启生效，`core` 强制关；宿主模块缺失/座位被占/版本不兼容时 fail-soft 不抢座不拖垮插件；连续失败有界重试与熔断；摘要走当前模型路由、产生真实调用/费用）；② 可选语义召回准备流程（工作台「语义召回（可选增强）」卡片或 `node scripts/semantic-setup.mjs prepare --yes`，显式同意才联网下载模型与运行库，哈希校验，失败回退字面匹配）。数据格式、工具集与 1.2.0 相同。详见 [CHANGELOG 的 1.3.0-rc.4 小节](CHANGELOG.md)。**尚未在 npm 发布；1.3.0 稳定版尚未转正，线上仍为 1.2.0；Windows 已实测，macOS/Linux 未测。**
 >
-> **另一条预发布线路 1.2.1-rc.3（未发布，待选型）**：相对 1.2.0 只做安全加固、大规模性能修复与文档/体验打磨，不新增功能、不改数据格式（详见 [CHANGELOG 的 1.2.1-rc.3 小节](CHANGELOG.md)）；与 1.3.0-rc.3 是两条独立候选，尚未决定取舍。
+> **另一条预发布线路 1.2.1-rc.3（未发布，待选型）**：相对 1.2.0 只做安全加固、大规模性能修复与文档/体验打磨，不新增功能、不改数据格式（详见 [CHANGELOG 的 1.2.1-rc.3 小节](CHANGELOG.md)）；与 1.3.0-rc.4 是两条独立候选，尚未决定取舍。
 
 <p align="center">
   <img src="docs/demo.gif" alt="dsh-memory-tracks: raw quotes, facts with refs, and reflection reports" width="100%">
@@ -166,7 +166,8 @@ allowBuilds:
 | `index/raw-index-v1.jsonl` | 原文轨的可重建索引缓存。**不是数据**：删掉整个 `index/` 即可，下次自动从 `raw/` + `archive/` 重建，结果不变 |
 | `export/`、`reflections/`、`diary/`、`experiences/`、`cards/`、`trace/` 等 | 导出包、反思报告、日记、经验、方法卡与实验产出（完整列表见进阶文档） |
 | `facts-usage.json` | 事实的使用计数：`hits` / `lastHit` 与 `mem_recall_used` 记下的 `usedOk` / `usedMiss` / `usedNote`（使用校准系数的来源；清空相应记录即回到中性 `1.0`） |
-| `workbench-config.json` | 本地工作台「功能开关」的持久化设置（v2：`overrides` 用户覆盖层 + 派生 `disabledModules` 列表；原子写；删掉即回到 `edition` 预设） |
+| `workbench-config.json` | 本地工作台「功能开关」的持久化设置（v2：`overrides` 用户覆盖层 + 派生 `disabledModules` 列表；另可记 `compression.owner` 与实验功能 `injectionStats`；原子写；删掉即回到 `edition` 预设） |
+| `injection-stats.json` | 实验功能（`injectionStats`，默认关，仅 `full`）的自动注入占用统计：纯数字滚动窗口 ≤120 条，无正文/查询/事实 id；不开启时不创建 |
 | （不在数据目录）用户配置目录 `dsh-memory-tracks/distill.json` | 工作台「模型归纳设置」保存的服务/模型/Base URL/自动开关与 API Key（Windows `%APPDATA%\dsh-memory-tracks`，macOS `~/Library/Application Support/dsh-memory-tracks`，Linux `$XDG_CONFIG_HOME` 或 `~/.config/dsh-memory-tracks`；可用 `distillSecretsDir` 或环境变量 `DSH_MEMORY_TRACKS_SECRETS_DIR` 覆盖）。**刻意不放在数据目录**：不进备份包、不进 `mem_export`、不随数据同步。文件格式 version 2：**Windows 默认用当前用户的 DPAPI 加密 Key**（`enc: "os-dpapi"`，密文绑定提供商 + Base URL，防篡改/防换目标复用）；Electron 宿主 `safeStorage` 实际可用时优先用它；其它平台没有可用保护时**拒绝保存 Key（不落明文）**（见「隐私与边界」） |
 | `organize-log.jsonl` | 自动整理真实写盘的留痕（`dream` 合并、`mem_reflect report/commit`、`auto-distill`；dryRun 不记），供工作台「自动整理」只读展示 |
 | `imports/` | 工作台「导入导出」列出的待导入 `.jsonl` 候选文件（可放这里，也可直接填绝对路径） |

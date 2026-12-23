@@ -272,6 +272,8 @@ node bench/m4-baseline.mjs --label before --dir "%TEMP%/m4corpus" --runs 5 --mod
 | `backup/` | `mem_backup` 的 `.tgz` 备份包（在数据目录里面：清空数据目录前先把包拷出去） |
 | `index/raw-index-v1.jsonl` | 原文轨的可重建索引缓存（M4）。**不是数据**：删掉整个 `index/` 目录即可，下次自动从 `raw/` + `archive/` 重建，结果不变 |
 | `alerts.jsonl`、`autocheck.jsonl`、`embeddings.json`、`facts-usage.json`、`sessions-era.json`、`distill-state.json`、`distill-daily.jsonl`、`auto-recall-seen.json`、`vault.html`、`vault-assets/` | 辅助状态文件（告警、自检、向量缓存、使用计数、会话纪元、归纳状态、年轮页面等） |
+| `recall-receipts.json` | 工作台「最近回忆记录」回执（最近 60 条；只存查询摘要、事实 id/层级/可见分类与公开条截断短标题；不存正文/原话，私密/隔离标题不落盘） |
+| `injection-stats.json` | 实验功能（`injectionStats`，默认关，仅 `full`）的自动注入占用统计：纯数字滚动窗口 ≤120 条，无正文/查询/事实 id；不开启时不创建 |
 
 `rid` 是回读原话的钥匙；`ref` 指向支撑一条事实的那句原话；`supersedes` 指向旧版本。**取代不删**，旧条留在文件里但不再生效。
 

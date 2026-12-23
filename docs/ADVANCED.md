@@ -271,6 +271,8 @@ Default `~/.dsh/memory-tracks/` (overridable via `dir`):
 | `backup/` | `mem_backup` `.tgz` archives (inside the data dir: copy them out before clearing) |
 | `index/raw-index-v1.jsonl` | Rebuildable raw-track index cache (M4). **Not data**: delete `index/` and it rebuilds from `raw/` + `archive/`, same results |
 | `alerts.jsonl`, `autocheck.jsonl`, `embeddings.json`, `facts-usage.json`, `sessions-era.json`, `distill-state.json`, `distill-daily.jsonl`, `auto-recall-seen.json`, `vault.html`, `vault-assets/` | Auxiliary state (alerts, self-check, vector cache, usage counters, session era, distillation state, vault page …) |
+| `recall-receipts.json` | Workbench "Recent recall" receipts (last 60; query digest, fact id/layer/visibility class and truncated title of public items only; no raw quotes; private/isolated titles never stored) |
+| `injection-stats.json` | Experimental (`injectionStats`, off by default, `full` only) auto-injection footprint stats: numeric-only rolling window ≤120 samples, no text/query/fact id; not created unless enabled |
 
 `rid` is the key to read a quote back; `ref` points at the quote supporting a fact; `supersedes` points at the older version. **Supersede, never delete** — the old line stays on disk but stops being authoritative.
 
