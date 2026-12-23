@@ -729,8 +729,13 @@
           el('span', { class: 'recall-r-count' }, '召回 ', el('b', null, String(Number(r.n) || facts.length)), ' 条事实', (Number(r.rawN) || 0) > 0 ? ` · ${r.rawN} 句原话` : ''),
         ),
       ));
+      const hiddenN = Number(r.hidden) || 0;
+      const hiddenNote = hiddenN > 0
+        ? el('div', { class: 'recall-r-none recall-hidden-note' }, `另有 ${hiddenN} 条属于私密/隔离范围，或已不在事实库里，按隐私规则不在工作台展示。`)
+        : null;
       if (!facts.length) {
-        row.appendChild(el('div', { class: 'recall-r-none' }, '这次只召回了原话，没有命中事实；去「记忆库 → 原话时间线」可以翻到。'));
+        if (hiddenNote) row.appendChild(hiddenNote);
+        else row.appendChild(el('div', { class: 'recall-r-none' }, '这次只召回了原话，没有命中事实；去「记忆库 → 原话时间线」可以翻到。'));
       } else {
         const ul = el('div', { class: 'recall-hits' });
         for (const f of shown) ul.appendChild(recallHit(f, r.id, repaint));
@@ -741,9 +746,7 @@
             open ? '收起' : `展开其余 ${facts.length - RECALL_COLLAPSE_AT} 条`);
           row.appendChild(el('div', { class: 'recall-more-wrap' }, more));
         }
-        if (Number(r.hidden) > 0) {
-          row.appendChild(el('div', { class: 'recall-r-none' }, `另有 ${r.hidden} 条属于私密/隔离范围，按隐私规则不在工作台展示。`));
-        }
+        if (hiddenNote) row.appendChild(hiddenNote);
       }
       return row;
     }

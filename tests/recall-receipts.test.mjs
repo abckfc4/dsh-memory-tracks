@@ -96,7 +96,16 @@ try {
     ok(rec.at === 1700000000000 && rec.q === '发布窗口' && rec.n === 1 && rec.rawN === 2, '纯函数：回执字段完整')
     ok(rec.facts[0].id === 'f1' && rec.facts[0].layer === 'L2' && rec.facts[0].title.length <= 81, '纯函数：事实只存 id/层级/截断短标题')
     ok(!('text' in rec.facts[0]) && rec.facts[0].title.length === 81 && rec.facts[0].title.endsWith('…') && !('text' in rec.facts[0]), '纯函数：回执不复制整条事实全文（标题截断到上限）')
-    ok(buildRecallReceipt('q', [{ id: 'fp', layer: 'L2', text: 'x', ns: 'private' }], 0, { now: 1, rand: () => 0.5 }).facts[0].p === true, '纯函数：private 事实只打标记')
+    const recPriv = buildRecallReceipt('q', [{ id: 'fp', layer: 'L2', text: '私密正文不该落盘', ns: 'private' }], 0, { now: 1, rand: () => 0.5 })
+    ok(recPriv.facts[0].c === 'priv' && !('title' in recPriv.facts[0]) && recPriv.priv === true && !JSON.stringify(recPriv).includes('私密正文'), '纯函数：private 事实只记 id/层/分类 c=priv，不抄标题，priv=true')
+    const recIso = buildRecallReceipt('q', [{ id: 'fi', layer: 'L2', text: '隔离正文不该落盘', ns: 'isolated' }], 0, { now: 1, rand: () => 0.5 })
+    ok(recIso.facts[0].c === 'iso' && !('title' in recIso.facts[0]) && recIso.priv === true && !JSON.stringify(recIso).includes('隔离正文'), '纯函数：isolated 事实只记 id/层/分类 c=iso，不抄标题')
+    const recMix = buildRecallReceipt('q', [{ id: 'fpub1', layer: 'L2', text: '公开标题' }, { id: 'fp2', layer: 'L2', text: '私密', ns: 'private' }], 0, { now: 1, rand: () => 0.5 })
+    ok(recMix.facts[0].c === 'pub' && recMix.facts[0].title === '公开标题' && recMix.facts[1].c === 'priv' && recMix.priv === true, '纯函数：混合回执只给公开条存标题；priv 由实际含私密条推出')
+    // 旧格式兼容：p:true 按最严 iso 处理，旧标题丢弃
+    const oldFmt = normalizeReceipts({ receipts: [{ id: 'r123456', q: 'q', facts: [{ id: 'fold1', layer: 'L2', title: '旧私密标题', p: true }, { id: 'fold2', layer: 'L2', title: '旧公开标题' }] }] })
+    ok(oldFmt[0].facts[0].c === 'iso' && !('title' in oldFmt[0].facts[0]) && !JSON.stringify(oldFmt).includes('旧私密标题'), '旧格式 p:true 按最严 iso 处理且丢弃旧标题')
+    ok(oldFmt[0].facts[1].c === 'pub' && oldFmt[0].facts[1].title === '旧公开标题', '旧格式公开条保留标题')
 
     // 票状态机：6 种转移 + 同票幂等
     ok(voteDelta('', 'ok').ok === 1 && voteDelta('', 'ok').miss === 0, '状态机：未反馈→ok  ok+1')
@@ -148,7 +157,8 @@ try {
       ok(r2.facts.some((f) => f.id === 'fpriv'), 'R1 include_private 时私密事实照旧可返回')
       const disk2 = JSON.parse(readFileSync(join(env.dir, 'recall-receipts.json'), 'utf8'))
       const rec2 = disk2.receipts.find((x) => x.facts.some((f) => f.id === 'fpriv'))
-      ok(rec2 && rec2.priv === true && rec2.facts.find((f) => f.id === 'fpriv').p === true, 'R1 含私密的回执带 priv 标记，私密条只记标记')
+      const fp2 = rec2 && rec2.facts.find((f) => f.id === 'fpriv')
+      ok(rec2 && rec2.priv === true && fp2 && fp2.c === 'priv' && !('title' in fp2) && !readFileSync(join(env.dir, 'recall-receipts.json'), 'utf8').includes('私密内容'), 'R1 含私密的回执带 priv 标记，私密条只记 id/层/分类 c=priv，不抄标题（盘上无「私密内容」）')
       // 空查询不记回执
       const before = disk2.receipts.length
       const empty = await recall.execute({ query: '   ' })
@@ -166,7 +176,14 @@ try {
       ok(withPriv && !withPriv.facts.some((f) => f.id === 'fpriv') && withPriv.hidden === 1, 'R1 含私密回执默认隐藏私密条（hidden=1）')
       const listPriv = await getJson(env.base, '/api/wb/recall/receipts?include_private=1')
       const withPriv2 = listPriv.body.receipts.find((x) => x.priv === true)
-      ok(withPriv2 && withPriv2.facts.some((f) => f.id === 'fpriv'), 'R1 显式 include_private=1 时私密条才出现')
+      const privDto = withPriv2 && withPriv2.facts.find((f) => f.id === 'fpriv')
+      ok(privDto && privDto.hidden === true && privDto.title.includes('私密内容'), 'R1 显式 include_private=1 时私密条按当前事实库实时解析标题后出现')
+      // 公开条标题也实时解析：改掉 facts.jsonl 里公开事实正文，旧回执跟着变（不读旧快照）
+      writeFileSync(join(env.dir, 'facts.jsonl'), rows.map((f) => JSON.stringify(f.id === 'fhi' ? { ...f, text: '部署端口 9090 改过的标题' } : f)).join('\n') + '\n', 'utf8')
+      const listChanged = await getJson(env.base, '/api/wb/recall/receipts')
+      const changedRec = listChanged.body.receipts.find((x) => x.facts.some((f) => f.id === 'fhi'))
+      const changedHit = changedRec && changedRec.facts.find((f) => f.id === 'fhi')
+      ok(changedHit && changedHit.title === '部署端口 9090 改过的标题', `R1 公开条标题按当前事实库实时解析（${changedHit && changedHit.title}）`)
     } finally { env.dispose() }
   }
 
@@ -202,9 +219,12 @@ try {
       const listBad = await getJson(env.base, '/api/wb/recall/receipts')
       ok(listBad.status === 200 && listBad.body.ok === true, 'R2 损坏后工作台 list 接口照常 200')
       // 坏形状（不是对象 / 数组里混入垃圾）
+      // 坏形状条目跳过：非对象/坏 id/坏 fact id 都跳过；合法公开条目保留（且按当前事实库解析标题，事实库里没有就不显示）
       writeFileSync(join(env.dir, 'recall-receipts.json'), JSON.stringify({ receipts: [null, 42, { id: 'bad id!' }, { id: 'r123456', at: 'x', q: 5, facts: [{ id: 'okid', layer: 'L2', title: '标题' }, { id: 'bad id', title: 'x' }] }] }), 'utf8')
-      const listShape = await getJson(env.base, '/api/wb/recall/receipts')
-      ok(listShape.body.receipts.length === 1 && listShape.body.receipts[0].facts.length === 1 && listShape.body.receipts[0].facts[0].id === 'okid', 'R2 坏形状条目被跳过，合法条目保留')
+      const listShape0 = await getJson(env.base, '/api/wb/recall/receipts')
+      ok(listShape0.body.receipts.length === 1 && listShape0.body.receipts[0].facts.length === 0 && listShape0.body.receipts[0].hidden === 1, 'R2 坏形状条目被跳过；合法但事实库已不存在的条目不吐旧标题（hidden=1）')
+      const nShape = normalizeReceipts({ receipts: [{ id: 'r123456', facts: [{ id: 'okid', layer: 'L2', title: '标题' }, { id: 'bad id', title: 'x' }] }] })
+      ok(nShape.length === 1 && nShape[0].facts.length === 1 && nShape[0].facts[0].id === 'okid', 'R2 normalizeReceipts 跳过坏 fact id，合法条保留')
       const n = normalizeReceipts({ receipts: [{ id: 'r123456', facts: 'not array' }] })
       ok(n.length === 1 && n[0].facts.length === 0, 'R2 normalizeReceipts 对非数组 facts 容错')
     } finally { env.dispose() }
@@ -369,6 +389,112 @@ try {
       // 合法请求仍成功
       const good = await postJson(env.base, '/api/wb/recall/feedback', { receiptId: rid, factId: fid, vote: 'ok' })
       ok(good.body.ok === true && good.body.vote === 'ok', 'R8 合法同源请求成功')
+    } finally { env.dispose() }
+  }
+
+  // ============================================================
+  // 5. R9 隐私边界回归（阿深独立验收发现：isolated 永不进工作台、private 不落盘标题、事实事后转私密/隔离/删除不再吐标题）
+  // ============================================================
+  {
+    const now = Date.now()
+    const ISO_MARK = '隔离区暗号-只应留原处-7f3c'
+    const rows = [
+      { id: 'fpub', at: now - 5000, layer: 'L2', text: '公开探针 主题词 青鸟', src: 'mem_note' },
+      { id: 'fpriv', at: now - 4000, layer: 'L2', text: '私密探针 主题词 青鸟 密码本在左边', ns: 'private', src: 'mem_note' },
+      { id: 'fiso', at: now - 3000, layer: 'L2', text: `${ISO_MARK} 主题词 青鸟`, ns: 'isolated', src: 'mem_note' },
+    ]
+    const env = await startEnv('r9', rows)
+    const writeFacts = (list) => writeFileSync(join(env.dir, 'facts.jsonl'), list.map((f) => JSON.stringify(f)).join('\n') + '\n', 'utf8')
+    try {
+      const recall = env.tools.get('mem_recall')
+      // ① isolated：落盘不含正文/标记；默认与 include_private=1 都不出现在回执接口
+      const r = await recall.execute({ query: '主题词 青鸟', k: 10 })
+      ok(r.facts.some((f) => f.id === 'fiso') && r.facts.some((f) => f.id === 'fpub'), 'R9 真实 mem_recall 返回公开 + 隔离事实（返回 shape 不变）')
+      const diskRaw = readFileSync(join(env.dir, 'recall-receipts.json'), 'utf8')
+      ok(!diskRaw.includes(ISO_MARK), 'R9 ① isolated 事实落盘不含正文/暗号标记')
+      ok(!diskRaw.includes('私密探针') && !diskRaw.includes('密码本'), 'R9 ① private 事实落盘也不含标题/正文')
+      const disk = JSON.parse(diskRaw)
+      const rec0 = disk.receipts[0]
+      const isoItem = rec0.facts.find((f) => f.id === 'fiso')
+      ok(isoItem && isoItem.c === 'iso' && !('title' in isoItem) && !('text' in isoItem), 'R9 ① isolated 快照只有 id/layer/c=iso，无 title/text')
+      ok(rec0.priv === true, 'R9 priv 口径 = 本次回执实际含 private/isolated 条')
+      const dflt = (await getJson(env.base, '/api/wb/recall/receipts')).body
+      ok(!JSON.stringify(dflt).includes('fiso') && !JSON.stringify(dflt).includes(ISO_MARK), 'R9 ① 默认 GET 不含 isolated（id 与标记都没有）')
+      ok(!JSON.stringify(dflt).includes('fpriv') && !JSON.stringify(dflt).includes('密码本'), 'R9 ① 默认 GET 不含 private')
+      const inc = (await getJson(env.base, '/api/wb/recall/receipts?include_private=1')).body
+      ok(!JSON.stringify(inc).includes('fiso') && !JSON.stringify(inc).includes(ISO_MARK), 'R9 ① include_private=1 仍不含 isolated（id 与标记都没有）')
+      const incRec = inc.receipts.find((x) => x.id === rec0.id)
+      ok(incRec && incRec.facts.every((f) => f.id !== 'fiso') && incRec.hidden === 1, 'R9 ① include_private=1 时 isolated 仍隐藏（hidden 计入）')
+      // ② private：显式查询时落盘不含私有标题；include_private=1 只能读当前仍可见的 private（标题实时解析）
+      const r2 = await recall.execute({ query: '主题词 青鸟', k: 10, include_private: true })
+      ok(r2.facts.some((f) => f.id === 'fpriv'), 'R9 ② include_private=true 时 mem_recall 照旧可返回 private 事实')
+      const disk2Raw = readFileSync(join(env.dir, 'recall-receipts.json'), 'utf8')
+      ok(!disk2Raw.includes('私密探针') && !disk2Raw.includes('密码本') && !disk2Raw.includes(ISO_MARK), 'R9 ② 显式查询 private 后落盘仍无私有/隔离标题')
+      const disk2 = JSON.parse(disk2Raw)
+      const recPriv = disk2.receipts.find((x) => x.facts.some((f) => f.id === 'fpriv'))
+      const pi = recPriv && recPriv.facts.find((f) => f.id === 'fpriv')
+      ok(pi && pi.c === 'priv' && !('title' in pi), 'R9 ② private 快照只有 id/layer/c=priv，无 title')
+      const inc2 = (await getJson(env.base, '/api/wb/recall/receipts?include_private=1')).body
+      const inc2Rec = inc2.receipts.find((x) => x.id === recPriv.id)
+      const inc2Priv = inc2Rec && inc2Rec.facts.find((f) => f.id === 'fpriv')
+      ok(inc2Priv && inc2Priv.hidden === true && inc2Priv.title.includes('私密探针'), 'R9 ② include_private=1 读当前仍 private 的条（标题按当前事实库实时解析）')
+      ok(!JSON.stringify(inc2).includes('fiso'), 'R9 ② include_private=1 仍不含 isolated')
+      const dflt2 = (await getJson(env.base, '/api/wb/recall/receipts')).body
+      const dflt2Rec = dflt2.receipts.find((x) => x.id === recPriv.id)
+      ok(dflt2Rec && !dflt2Rec.facts.some((f) => f.id === 'fpriv') && dflt2Rec.hidden === 2, 'R9 ② 默认 GET：private + isolated 都隐藏（hidden=2）')
+      // ③ 公开事实事后变 private / isolated / 删除 / 被取代：旧回执不再吐标题，feedback 拒绝
+      const pubRecId = rec0.id
+      // 3a. 公开事实改成 private
+      writeFacts(rows.map((f) => (f.id === 'fpub' ? { ...f, ns: 'private' } : f)))
+      const afterPriv = (await getJson(env.base, '/api/wb/recall/receipts')).body
+      ok(!JSON.stringify(afterPriv).includes('公开探针'), 'R9 ③ 公开事实事后转 private：默认 GET 不再吐旧标题')
+      const afterPrivRec = afterPriv.receipts.find((x) => x.id === pubRecId)
+      ok(afterPrivRec && !afterPrivRec.facts.some((f) => f.id === 'fpub') && afterPrivRec.hidden >= 1, 'R9 ③ 转 private 后该条隐藏（hidden 计入）')
+      const fbPriv = await postJson(env.base, '/api/wb/recall/feedback', { receiptId: pubRecId, factId: 'fpub', vote: 'ok' })
+      ok(fbPriv.body.ok === false && fbPriv.body.code === 'hidden_fact', 'R9 ③ 转 private 后 feedback 被拒（hidden_fact）')
+      // include_private=1 时当前 private 可以看，但不能投票（工作台按钮只对公开事实开放）
+      const afterPrivInc = (await getJson(env.base, '/api/wb/recall/receipts?include_private=1')).body
+      const apIncRec = afterPrivInc.receipts.find((x) => x.id === pubRecId)
+      ok(apIncRec && apIncRec.facts.some((f) => f.id === 'fpub' && f.hidden === true), 'R9 ③ 转 private 后仅 include_private=1 可见（hidden 标记）')
+      const fbPriv2 = await postJson(env.base, '/api/wb/recall/feedback', { receiptId: pubRecId, factId: 'fpub', vote: 'ok' })
+      ok(fbPriv2.body.ok === false && fbPriv2.body.code === 'hidden_fact', 'R9 ③ 转 private 后 feedback 仍被拒（即使 include_private=1 可读）')
+      // 3b. 公开事实改成 isolated
+      writeFacts(rows.map((f) => (f.id === 'fpub' ? { ...f, ns: 'isolated' } : f)))
+      const afterIso = (await getJson(env.base, '/api/wb/recall/receipts?include_private=1')).body
+      ok(!JSON.stringify(afterIso).includes('公开探针') && !afterIso.receipts.some((x) => x.facts.some((f) => f.id === 'fpub')), 'R9 ③ 公开事实事后转 isolated：连 include_private=1 也不再吐标题')
+      const fbIso = await postJson(env.base, '/api/wb/recall/feedback', { receiptId: pubRecId, factId: 'fpub', vote: 'ok' })
+      ok(fbIso.body.ok === false && fbIso.body.code === 'hidden_fact', 'R9 ③ 转 isolated 后 feedback 被拒（hidden_fact）')
+      // 3c. 公开事实被删除
+      writeFacts(rows.filter((f) => f.id !== 'fpub'))
+      const afterDel = (await getJson(env.base, '/api/wb/recall/receipts?include_private=1')).body
+      ok(!JSON.stringify(afterDel).includes('公开探针'), 'R9 ③ 公开事实删除后旧回执不再吐旧标题')
+      const fbDel = await postJson(env.base, '/api/wb/recall/feedback', { receiptId: pubRecId, factId: 'fpub', vote: 'ok' })
+      ok(fbDel.body.ok === false && fbDel.body.code === 'unknown_fact', 'R9 ③ 删除后 feedback 被拒（unknown_fact）')
+      // 3d. 公开事实被取代（supersedes 指向它）
+      writeFacts([...rows.filter((f) => f.id !== 'fpub'), { id: 'fpub_new', at: now - 1000, layer: 'L2', text: '公开探针 新版本', supersedes: 'fpub', src: 'mem_note' }])
+      const afterSup = (await getJson(env.base, '/api/wb/recall/receipts')).body
+      ok(!JSON.stringify(afterSup).includes('公开探针'), 'R9 ③ 公开事实被取代后旧回执不再吐旧标题')
+      const fbSup = await postJson(env.base, '/api/wb/recall/feedback', { receiptId: pubRecId, factId: 'fpub', vote: 'ok' })
+      ok(fbSup.body.ok === false && fbSup.body.code === 'unknown_fact', 'R9 ③ 被取代后 feedback 被拒（unknown_fact）')
+      // ④ 正常公开事实的投票/改票/撤回/重排不退化（全部恢复成公开后重新召回一条新回执）
+      writeFacts(rows.map((f) => { const x = { ...f }; delete x.ns; return x }))
+      await recall.execute({ query: '主题词 青鸟', k: 10 })
+      const list3 = (await getJson(env.base, '/api/wb/recall/receipts?limit=1')).body
+      const newRec = list3.receipts[0]
+      ok(newRec && newRec.facts.length === 3 && newRec.facts.some((f) => f.id === 'fpub' && f.title === '公开探针 主题词 青鸟'), 'R9 ④ 恢复公开后的新回执正常返回 3 条公开事实')
+      const okVote = await postJson(env.base, '/api/wb/recall/feedback', { receiptId: newRec.id, factId: 'fpub', vote: 'ok' })
+      ok(okVote.body.ok === true && okVote.body.changed === true && okVote.body.vote === 'ok', 'R9 ④ 公开事实正常投票成功')
+      const swVote = await postJson(env.base, '/api/wb/recall/feedback', { receiptId: newRec.id, factId: 'fpub', vote: 'miss' })
+      ok(swVote.body.ok === true && swVote.body.changed === true && swVote.body.vote === 'miss', 'R9 ④ 公开事实改票成功')
+      const unVote = await postJson(env.base, '/api/wb/recall/feedback', { receiptId: newRec.id, factId: 'fpub', vote: 'none' })
+      ok(unVote.body.ok === true && unVote.body.changed === true && unVote.body.vote === '', 'R9 ④ 公开事实撤回成功')
+      const usageNow = JSON.parse(readFileSync(join(env.dir, 'facts-usage.json'), 'utf8'))
+      ok((usageNow.fpub.usedOk || 0) === 0 && (usageNow.fpub.usedMiss || 0) === 0, 'R9 ④ 撤回后公开事实计数复原 0/0')
+      // 旧回执（落盘时 c=iso/priv）即使事实后来变公开，仍保守不显示、不可投票
+      const oldRecNow = (await getJson(env.base, '/api/wb/recall/receipts')).body.receipts.find((x) => x.id === rec0.id)
+      ok(oldRecNow && !oldRecNow.facts.some((f) => f.id === 'fiso' || f.id === 'fpriv'), 'R9 ④ 旧回执里落盘为 iso/priv 的条目不因事实后来变公开而解禁')
+      const fbOld = await postJson(env.base, '/api/wb/recall/feedback', { receiptId: rec0.id, factId: 'fiso', vote: 'ok' })
+      ok(fbOld.body.ok === false && fbOld.body.code === 'hidden_fact', 'R9 ④ 旧回执里落盘为 iso 的条目 feedback 仍拒')
     } finally { env.dispose() }
   }
 } catch (e) {

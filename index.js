@@ -38,8 +38,9 @@ import { probeSemanticEnv, prepareModel, cleanupParts, runNpmInstall, isSafeMode
 import { createRawIndex } from './lib/raw-index.mjs'
 import { usefulnessCalibration, usefulnessFactor, rerankByUsefulness } from './lib/usefulness.mjs'
 import {
-  RECEIPT_MAX, RECEIPT_ID_RE, FACT_ID_RE,
+  RECEIPT_MAX, RECEIPT_ID_RE, FACT_ID_RE, TITLE_MAX,
   buildRecallReceipt, normalizeReceipts, normalizeVote, voteDelta, applyUsageDelta,
+  sanitizePreview, factClass,
 } from './lib/recall-receipts.mjs'
 import {
   chatCompletion, testConnection as testDistillConnection, normalizeProvider, PROVIDERS as DISTILL_PROVIDERS,
@@ -717,11 +718,12 @@ export function apply(ctx, rawConfig) {
     receiptsAt = ''
     return clean
   }
-  const appendRecallReceipt = (query, factsOut, rawN, includePrivate) => {
+  const appendRecallReceipt = (query, factsOut, rawN) => {
     try {
       withFileLock(cfg.dir, () => {
         loadReceipts()
-        const rec = buildRecallReceipt(query, factsOut, rawN, { includePrivate })
+        // 落盘只留 id / layer / 可见分类 c；private / isolated 条不抄标题，priv 由实际含私密条推出。
+        const rec = buildRecallReceipt(query, factsOut, rawN)
         const next = [rec, ...receiptsCache.filter((r) => r.id !== rec.id)].slice(0, RECEIPT_MAX)
         saveReceipts(next)
       })
@@ -2422,7 +2424,7 @@ function cleanDebtText(raw) {
       }
       // 最近回忆记录：真实面向用户的 mem_recall 成功返回后记一条轻量回执（只记时间/查询摘要/返回的 fact 快照）。
       // 返回格式不变；回执写失败不影响检索。
-      if (scoredFacts.length || raw.length) appendRecallReceipt(query, scoredFacts, raw.length, allowPriv)
+      if (scoredFacts.length || raw.length) appendRecallReceipt(query, scoredFacts, raw.length)
       return {
         facts: scoredFacts.map((f) => {
           const u = usageOf(f.id)
@@ -7385,27 +7387,50 @@ ${rows || '<tr><td colspan="5">还没有有效事实。</td></tr>'}
   //   POST /api/wb/recall/feedback : { receiptId, factId, vote: 'ok'|'miss'|'none' } → 复用 facts-usage.json 计数
   //   POST /api/wb/recall/clear    : { confirm: true } → 只清回执，不动已学排序权重
   // 只读/写本地文件；不联网、不发模型。
+  /** 回执条目落盘分类（兼容旧格式：旧 p:true 不知道是 private 还是 isolated，按最严的 iso 处理）。 */
+  const receiptItemClass = (it) => (it && (it.c === 'priv' || it.c === 'iso') ? it.c : (it && it.p === true ? 'iso' : 'pub'))
   const wbRecallReceipts = async (q) => {
     const includePrivate = q.get('include_private') === '1'
     const limit = Math.max(1, Math.min(RECEIPT_MAX, Number(q.get('limit')) || 20))
     loadReceipts()
+    loadFacts()
+    const dead = supersededIds()
+    const byId = new Map(facts.map((f) => [String(f.id), f]))
     const all = receiptsCache.slice().sort((a, b) => (b.at || 0) - (a.at || 0))
+    // 隐私口径与工作台既有 wbFactVisible 一致并更严：
+    //   · 当前事实是 isolated（或落盘时就是 isolated）→ 永不返回（include_private=1 也不行）
+    //   · 当前事实是 private（或落盘时是 private）→ 仅显式 include_private=1 且当前仍在库时返回（标题取当前事实库）
+    //   · 公开事实被删/被取代/过期 → 不再吐旧标题、不可投票（计入 hidden）
+    //   · 标题一律按当前事实库实时解析，不读回执里可能过期的旧标题（公开条落盘的 title 只作事实库读不到时的兜底不再使用）
     const dto = (r) => {
-      const facts = []
+      const out = []
       let hidden = 0
       for (const it of r.facts) {
-        if (it.p && !includePrivate) { hidden++; continue }
-        facts.push({ id: it.id, layer: it.layer, title: it.title, vote: it.v || '', hidden: !!it.p })
+        const c0 = receiptItemClass(it)
+        const cur = byId.get(String(it.id))
+        const alive = !!(cur && !dead.has(cur.id))
+        const curClass = alive ? factClass(cur) : ''
+        if (c0 === 'iso' || curClass === 'iso') { hidden++; continue }
+        if (c0 === 'priv' || curClass === 'priv') {
+          if (!includePrivate || !alive) { hidden++; continue }
+          out.push({ id: it.id, layer: cur.layer || it.layer, title: sanitizePreview(cur.text, TITLE_MAX) || '（无标题）', vote: '', hidden: true })
+          continue
+        }
+        if (!alive) { hidden++; continue }
+        out.push({ id: it.id, layer: cur.layer || it.layer, title: sanitizePreview(cur.text, TITLE_MAX) || '（无标题）', vote: it.v === 'ok' || it.v === 'miss' ? it.v : '', hidden: false })
       }
-      return { id: r.id, at: r.at, q: r.q, n: r.n, rawN: r.rawN, priv: !!r.priv, hidden, facts }
+      return { id: r.id, at: r.at, q: r.q, n: r.n, rawN: r.rawN, priv: !!r.priv, hidden, facts: out }
     }
     const receipts = all.slice(0, limit).map(dto)
-    // 统计按全部回执的可见范围算（隐藏的私密条不计票），与「最近 N 次回忆」的 N 口径一致；
+    // 统计按全部回执的可见票算（隐藏条不计票），与「最近 N 次回忆」的 N 口径一致；
     // 工作台总览只取前 8 条展示，但顶部数字仍代表全部回执。
     let okTotal = 0, missTotal = 0
     for (const r of all) {
       for (const it of r.facts) {
-        if (it.p && !includePrivate) continue
+        const c0 = receiptItemClass(it)
+        const cur = byId.get(String(it.id))
+        const alive = !!(cur && !dead.has(cur.id))
+        if (!alive || c0 !== 'pub' || factClass(cur) !== 'pub') continue
         if (it.v === 'ok') okTotal++
         else if (it.v === 'miss') missTotal++
       }
@@ -7428,10 +7453,15 @@ ${rows || '<tr><td colspan="5">还没有有效事实。</td></tr>'}
       if (!rec) { out = { ok: false, code: 'unknown_receipt', error: '找不到这条回忆回执（可能已被清空或过期）' }; return }
       const item = rec.facts.find((f) => f.id === factId)
       if (!item) { out = { ok: false, code: 'fact_not_in_receipt', error: '这条事实不在该回执的召回结果里，不能反馈' }; return }
-      if (item.p === true) { out = { ok: false, code: 'hidden_fact', error: '私密/隔离事实的回执不在工作台展示，也不能在此反馈' }; return }
+      // 按当前事实库的可见性拒绝：隔离永不投票；私密只在显式可见时也不行（工作台按钮只对公开事实开放）；
+      // 事实已删/被取代/过期 → 拒绝。落盘时是隔离的，即使后来变公开也拒绝（保守）。
       loadFacts()
+      const c0 = receiptItemClass(item)
+      if (c0 === 'iso') { out = { ok: false, code: 'hidden_fact', error: '隔离范围的事实不在工作台展示，也不能在此反馈' }; return }
+      const dead = supersededIds()
       const fact = facts.find((f) => String(f.id) === factId)
-      if (!fact) { out = { ok: false, code: 'unknown_fact', error: '这条事实已不在事实库里（可能被合并或删除）' }; return }
+      if (!fact || dead.has(fact.id)) { out = { ok: false, code: 'unknown_fact', error: '这条事实已不在事实库里（可能被合并、取代或删除）' }; return }
+      if (factClass(fact) !== 'pub') { out = { ok: false, code: 'hidden_fact', error: '私密/隔离范围的事实不在工作台展示，也不能在此反馈' }; return }
       const d = voteDelta(item.v || '', nextVote)
       if (!d.changed) { out = { ok: true, changed: false, vote: item.v || '', factId, receiptId }; return }
       // 先改计数（同一把锁内，与 mem_recall_used 写的是同一份 facts-usage.json、同一对 usedOk/usedMiss）
