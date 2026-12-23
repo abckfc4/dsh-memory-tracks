@@ -6022,7 +6022,14 @@ function cleanDebtText(raw) {
   refreshOwnerBackendInfo()
   if (ownerEnabled) { try { saveOwnerStats() } catch { /* ignore */ } }
   testing.ownerState = ownerState
-  try { ctx.on?.('dispose', () => { try { refreshOwnerBackendInfo() } catch { /* ignore */ } }) } catch { /* ignore */ }
+  // L1（rc.2）：卸载/热重载兜底——释放 owner 自动压缩监听（owner-engine 已挂 ctx.effect，这里再挂 dispose 兜底；
+  // disposeAutomaticCompaction 幂等，重复调用安全）。监听归属在 owner-engine，index.js 只负责触发。
+  const releaseOwnerListeners = () => {
+    try { const e = ownerState.engine; if (e && typeof e.disposeAutomaticCompaction === 'function') e.disposeAutomaticCompaction() } catch { /* ignore */ }
+    try { if (testing.ownerEngine && testing.ownerEngine !== ownerState.engine && typeof testing.ownerEngine.disposeAutomaticCompaction === 'function') testing.ownerEngine.disposeAutomaticCompaction() } catch { /* ignore */ }
+  }
+  try { ctx.effect?.(() => releaseOwnerListeners) } catch { /* ignore */ }
+  try { ctx.on?.('dispose', () => { releaseOwnerListeners(); try { refreshOwnerBackendInfo() } catch { /* ignore */ } }) } catch { /* ignore */ }
 
   reg({
     name: 'mem_shadow_report',
