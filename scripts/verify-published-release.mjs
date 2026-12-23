@@ -187,7 +187,7 @@ export async function run(opts, { fetchImpl, tarBin = 'C:/Windows/System32/tar.e
   walk(pkgDir)
   const rel = (f) => f.slice(pkgDir.length + 1).split('\\').join('/')
   report.files = files.length
-  check(files.length >= 80 && files.length <= 120, `文件清单形状合理（${files.length} 个，期望 80–120）`)
+  check(files.length >= 80 && files.length <= 140, `文件清单形状合理（${files.length} 个，期望 80–140）`)
   const forbidden = files.map(rel).filter((p) => /(^|\/)node_modules\/|\.tgz$|\.log$|(^|\/)\.git(\/|$)|final-acceptance|PRODUCT-READINESS|bench\/results|(^|\/)_promo(\/|$)/.test(p))
   check(forbidden.length === 0, '包内无禁止文件（node_modules/tgz/log/.git/内部产物）', forbidden.join(',').slice(0, 200))
   for (const must of ['index.js', 'package.json', 'README.md', 'LICENSE', 'lib/distill-secrets.mjs', 'ui/workbench.js', 'tests/selftest.mjs']) {

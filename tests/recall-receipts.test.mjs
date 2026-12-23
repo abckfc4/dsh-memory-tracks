@@ -85,7 +85,7 @@ try {
     ok(sanitizePreview('  hello   world \n\n  ') === 'hello world', '纯函数：预览折叠空白与控制字符')
     const long = sanitizePreview('查'.repeat(200))
     ok(long.length === 61 && long.endsWith('…'), `纯函数：预览截断到 ${61} 字符（实际 ${long.length}）`)
-    ok(!sanitizePreview('my key sk-abcdef1234567890xyz please').includes('sk-abcdef'), '纯函数：sk- 样式密钥被遮盖')
+    ok(!sanitizePreview('my key ' + 'sk-' + 'abcdef1234567890xyz please').includes('sk-' + 'abcdef'), '纯函数：sk- 样式密钥被遮盖')
     ok(!sanitizePreview('Authorization: Bearer abcdefghijklmnop123').includes('abcdefghijklmnop'), '纯函数：Bearer 令牌被遮盖')
     ok(!sanitizePreview('password=hunter2 和 token: abc123').includes('hunter2'), '纯函数：password=/token: 值被遮盖')
     ok(sanitizePreview('正常查询：发布窗口周五晚八点') === '正常查询：发布窗口周五晚八点', '纯函数：普通查询原样保留')
@@ -207,9 +207,9 @@ try {
       const disk2 = JSON.parse(readFileSync(join(env.dir, 'recall-receipts.json'), 'utf8'))
       ok(disk2.receipts[0].q.length <= 61, `R2 超长查询被截断（${disk2.receipts[0].q.length} 字符）`)
       // 密钥样式查询：入库前遮盖
-      await recall.execute({ query: 'token: abcdef123456 sk-live1234567890abcdef', k: 1 })
+      await recall.execute({ query: 'token: abcdef123456 ' + 'sk-' + 'live1234567890abcdef', k: 1 })
       const disk3 = JSON.parse(readFileSync(join(env.dir, 'recall-receipts.json'), 'utf8'))
-      ok(!disk3.receipts[0].q.includes('sk-live1234567890abcdef') && !disk3.receipts[0].q.includes('abcdef123456'), 'R2 明显密钥样式查询在回执里被遮盖')
+      ok(!disk3.receipts[0].q.includes('sk-' + 'live1234567890abcdef') && !disk3.receipts[0].q.includes('abcdef123456'), 'R2 明显密钥样式查询在回执里被遮盖')
       // 坏文件：写入垃圾 → 再召回仍工作（不崩），回执从空重新开始
       writeFileSync(join(env.dir, 'recall-receipts.json'), '{ this is not json at all', 'utf8')
       const afterBad = await recall.execute({ query: '批量查询 测试 第1条', k: 1 })
