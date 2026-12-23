@@ -7381,6 +7381,7 @@ ${rows || '<tr><td colspan="5">还没有有效事实。</td></tr>'}
       return { ok: false, code: 'persist_failed', error: `开关已在本进程记录，但写入 workbench-config.json 失败：${(e && e.message) || e}` }
     }
     return { ok: true, saved: true, requested: want, reloadRequired: true, state: wbCompressionState() }
+  }
 
   // ---- 最近回忆记录 + 一键反馈（工作台 API）
   //   GET  /api/wb/recall/receipts : 最新在前，返回最近回执（默认隐藏 private/isolated 快照）
