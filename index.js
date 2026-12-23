@@ -6027,9 +6027,11 @@ function cleanDebtText(raw) {
   testing.ownerState = ownerState
   // L1（rc.2）：卸载/热重载兜底——释放 owner 自动压缩监听（owner-engine 已挂 ctx.effect，这里再挂 dispose 兜底；
   // disposeAutomaticCompaction 幂等，重复调用安全）。监听归属在 owner-engine，index.js 只负责触发。
+  // F1（rc.3）：只释放本实例的 ownerState.engine（闭包捕获），绝不碰模块级 testing.ownerEngine——
+  // 同进程多实例时（如后挂载实例 blocked/seat_occupied 后卸载）不会误释放另一实例的监听。
+  // 注：Cordis 4 不派发 'dispose' 事件，ctx.on('dispose') 为死代码兜底，仅对派发 dispose 的极简 ctx 有意义。
   const releaseOwnerListeners = () => {
     try { const e = ownerState.engine; if (e && typeof e.disposeAutomaticCompaction === 'function') e.disposeAutomaticCompaction() } catch { /* ignore */ }
-    try { if (testing.ownerEngine && testing.ownerEngine !== ownerState.engine && typeof testing.ownerEngine.disposeAutomaticCompaction === 'function') testing.ownerEngine.disposeAutomaticCompaction() } catch { /* ignore */ }
   }
   try { ctx.effect?.(() => releaseOwnerListeners) } catch { /* ignore */ }
   try { ctx.on?.('dispose', () => { releaseOwnerListeners(); try { refreshOwnerBackendInfo() } catch { /* ignore */ } }) } catch { /* ignore */ }
