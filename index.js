@@ -7400,9 +7400,16 @@ ${rows || '<tr><td colspan="5">还没有有效事实。</td></tr>'}
       return { id: r.id, at: r.at, q: r.q, n: r.n, rawN: r.rawN, priv: !!r.priv, hidden, facts }
     }
     const receipts = all.slice(0, limit).map(dto)
-    // 统计按可见范围算（隐藏的私密条不计票）
+    // 统计按全部回执的可见范围算（隐藏的私密条不计票），与「最近 N 次回忆」的 N 口径一致；
+    // 工作台总览只取前 8 条展示，但顶部数字仍代表全部回执。
     let okTotal = 0, missTotal = 0
-    for (const r of receipts) for (const f of r.facts) { if (f.vote === 'ok') okTotal++; else if (f.vote === 'miss') missTotal++ }
+    for (const r of all) {
+      for (const it of r.facts) {
+        if (it.p && !includePrivate) continue
+        if (it.v === 'ok') okTotal++
+        else if (it.v === 'miss') missTotal++
+      }
+    }
     return { receipts, total: all.length, limit, max: RECEIPT_MAX, includePrivate, stats: { ok: okTotal, miss: missTotal } }
   }
   const wbRecallFeedback = async (body) => {

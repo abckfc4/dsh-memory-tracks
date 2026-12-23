@@ -267,6 +267,10 @@ try {
       // 刷新后回执状态持久一致
       const listAfter = (await getJson(env.base, '/api/wb/recall/receipts')).body.receipts.find((x) => x.id === rec.id)
       ok(listAfter && listAfter.facts.find((f) => f.id === 'fb').vote === 'miss', 'R5 刷新后票状态持久一致（fb=miss）')
+      // 顶部统计口径：limit 只限制返回条数，total/stats 仍按全部回执算（总览只取前 8 条展示）
+      const lim1 = (await getJson(env.base, '/api/wb/recall/receipts?limit=1')).body
+      ok(lim1.receipts.length === 1 && lim1.total >= 2, `R5 limit 只截断返回列表，total 仍是全部回执数（${lim1.receipts.length}/${lim1.total}）`)
+      ok(lim1.stats.miss === 1 && lim1.stats.ok === 0 && !lim1.receipts.some((r) => r.id === rec.id), 'R5 limit=1 时 stats 仍按全部回执统计（不是只算返回的那 1 条）')
       // 改票后排序：fb 变回 fa 后（负反馈）
       const missOrder = (await recall.execute({ query: '部署端口 9090', k: 10 })).facts.map((f) => f.id)
       ok(missOrder.indexOf('fa') < missOrder.indexOf('fb'), `R6 负反馈后 fb 回到 fa 后（${missOrder.join(',')}）`)

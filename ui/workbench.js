@@ -703,6 +703,9 @@
         const list = el('div', { class: 'recall-list' });
         for (const r of receipts) list.appendChild(recallReceiptRow(r, seq, paint));
         box.appendChild(list);
+        if (total > receipts.length) {
+          box.appendChild(el('div', { class: 'recall-r-none recall-more-note' }, `这里只列出最近 ${receipts.length} 条，共 ${total} 条；更早的回执仍保留在本机数据目录里。`));
+        }
       }
       box.appendChild(el('div', { class: 'recall-foot' },
         icon('shield', 13),
