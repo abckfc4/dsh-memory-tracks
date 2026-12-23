@@ -19,10 +19,9 @@
 
 import { existsSync, mkdirSync } from 'node:fs'
 import { join, resolve } from 'node:path'
-import { spawnSync } from 'node:child_process'
 import {
   DEFAULT_MODEL_ID, DEFAULT_DTYPE, DEFAULT_ENDPOINT, RUNTIME_PACKAGE, RUNTIME_RANGE,
-  probeSemanticEnv, prepareModel, runtimeStatus, cleanupParts,
+  probeSemanticEnv, prepareModel, runtimeStatus, cleanupParts, runNpmInstall,
 } from '../lib/semantic-setup.mjs'
 
 function parseArgs(argv) {
@@ -102,11 +101,9 @@ async function main() {
         console.log(`运行库已安装：${RUNTIME_PACKAGE}@${rs.version}（${rs.dir}）`)
       } else {
         mkdirSync(p.runtimeDir, { recursive: true })
-        const npmCmd = process.platform === 'win32' ? 'npm.cmd' : 'npm'
         console.log(`安装可选运行库 ${RUNTIME_PACKAGE}@${RUNTIME_RANGE} 到 ${p.runtimeDir} ...`)
-        const r = spawnSync(npmCmd, ['install', '--no-save', '--no-audit', '--no-fund', `${RUNTIME_PACKAGE}@${RUNTIME_RANGE}`], {
-          cwd: p.runtimeDir, stdio: 'inherit', env: { ...process.env, npm_config_update_notifier: 'false' },
-        })
+        const r = runNpmInstall({ cwd: p.runtimeDir, args: [`${RUNTIME_PACKAGE}@${RUNTIME_RANGE}`], stdio: 'inherit' })
+        if (r.error) console.error(`运行库安装启动失败：${r.error.code || ''} ${r.error.message || r.error}`)
         runtimeOk = r.status === 0 && runtimeStatus(p.runtimeDir).installed
         if (!runtimeOk) console.error('运行库安装失败：可稍后重试，或只准备模型（--no-runtime）后自行安装运行库；核心功能不受影响。')
       }

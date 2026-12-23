@@ -21,7 +21,7 @@
 import { existsSync, mkdirSync, appendFileSync, readFileSync, readdirSync, statSync, writeFileSync, rmSync, renameSync, cpSync, copyFileSync, openSync, closeSync, readSync, fstatSync } from 'node:fs'
 import { gzipSync, gunzipSync } from 'node:zlib'
 import { join, dirname, basename, resolve, sep, isAbsolute } from 'node:path'
-import { execFileSync, spawnSync } from 'node:child_process'
+import { execFileSync } from 'node:child_process'
 import { createServer } from 'node:http'
 import { homedir } from 'node:os'
 import { fileURLToPath, pathToFileURL } from 'node:url'
@@ -34,7 +34,7 @@ import { traceStatus, linkStats, traceRef } from './lib/source-trace.mjs'
 import { createShadowObserver, summarizeShadow, SHADOW_FILE } from './lib/source-shadow.mjs'
 import { installOwnerEngine, probeOwnerAvailability, probeHostCapabilities } from './lib/owner-engine.mjs'
 import { writeTgz, readTgzFile, safeEntryPath } from './lib/archive.mjs'
-import { probeSemanticEnv, prepareModel, cleanupParts, DEFAULT_MODEL_ID, DEFAULT_ENDPOINT, RUNTIME_PACKAGE } from './lib/semantic-setup.mjs'
+import { probeSemanticEnv, prepareModel, cleanupParts, runNpmInstall, DEFAULT_MODEL_ID, DEFAULT_ENDPOINT, RUNTIME_PACKAGE } from './lib/semantic-setup.mjs'
 import { createRawIndex } from './lib/raw-index.mjs'
 import { usefulnessCalibration, usefulnessFactor, rerankByUsefulness } from './lib/usefulness.mjs'
 import {
@@ -7260,8 +7260,8 @@ ${rows || '<tr><td colspan="5">还没有有效事实。</td></tr>'}
           const rt = probeSemanticEnv({ modelId: cfg.autoRecallModel, dtype: cfg.autoRecallDtype, cacheDir, runtimeDir })
           if (!rt.runtime.resolved) {
             ensureDir(runtimeDir)
-            const npmCmd = process.platform === 'win32' ? 'npm.cmd' : 'npm'
-            const r = spawnSync(npmCmd, ['install', '--no-save', '--no-audit', '--no-fund', `${RUNTIME_PACKAGE}@^4.3.2`], { cwd: runtimeDir, encoding: 'utf8', timeout: 15 * 60 * 1000, env: { ...process.env, npm_config_update_notifier: 'false' } })
+            const r = runNpmInstall({ cwd: runtimeDir, args: [`${RUNTIME_PACKAGE}@^4.3.2`], timeout: 15 * 60 * 1000 })
+            if (r.error) throw new Error(`运行库安装启动失败（${r.error.code || ''}）：${String(r.error.message || r.error).slice(0, 300)}`)
             if (r.status !== 0) throw new Error(`运行库安装失败（npm exit ${r.status}）：${String(r.stderr || r.stdout || '').split('\n').filter(Boolean).slice(-3).join(' | ').slice(0, 400)}`)
             push('runtime', '运行库安装完成')
           } else push('runtime', '运行库已就绪')

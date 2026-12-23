@@ -12,6 +12,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import {
   probeSemanticEnv, prepareModel, filesForDtype, modelDirFor, sha256File, runtimeStatus, cleanupParts,
+  runNpmInstall, buildNpmCmdLine,
   __test as setupTest,
 } from '../lib/semantic-setup.mjs'
 
@@ -180,6 +181,27 @@ ok(setupTest.fileUrlFor('https://huggingface.co', modelId, 'config.json') === 'h
   ok(wb.includes("case 'semantic'") && wb.includes("case 'semantic/prepare'") && wb.includes("case 'semantic/clean'"), '工作台路由含 semantic / semantic/prepare / semantic/clean')
   const idx = readFileSync(join(process.cwd(), 'index.js'), 'utf8')
   ok(idx.includes("code: 'consent_required'"), '服务端 prepare 无 consent 时拒绝（consent_required）')
+}
+
+// 12) npm 安装运行库的 Windows 启动方式（Node 24 下 spawnSync('npm.cmd') 无 shell 会 EINVAL，须经 cmd.exe /d /s /c）
+{
+  const calls = []
+  const fakeSpawn = (cmd, args, opts) => { calls.push({ cmd, args, opts }); return { status: 0, stdout: 'ok', stderr: '' } }
+  runNpmInstall({ platform: 'win32', cwd: 'C://tmp//rt', args: ['@huggingface/transformers@^4.3.2'], spawn: fakeSpawn, comspec: 'cmd.exe' })
+  ok(calls.length === 1 && calls[0].cmd === 'cmd.exe', 'Windows 经 cmd.exe 启动 npm（不直接 spawnSync npm.cmd）')
+  ok(calls[0].args[0] === '/d' && calls[0].args[1] === '/s' && calls[0].args[2] === '/c', 'cmd.exe 参数为 /d /s /c')
+  ok(calls[0].args[3].startsWith('npm.cmd "install" "--no-save" "--no-audit" "--no-fund"'), '命令行含 npm.cmd 与安全参数：' + calls[0].args[3].slice(0, 60))
+  ok(calls[0].args[3].includes('"@huggingface/transformers@^4.3.2"'), '包名参数加引号（^ 不被 cmd 解释）')
+  ok(calls[0].opts.windowsVerbatimArguments === true, 'windowsVerbatimArguments=true（保持引号原样）')
+  ok(calls[0].opts.cwd === 'C://tmp//rt' && calls[0].opts.env.npm_config_update_notifier === 'false', 'cwd 与 npm_config_update_notifier 透传')
+  ok(buildNpmCmdLine(['install', '--dry-run']) === 'npm.cmd "install" "--dry-run"', 'buildNpmCmdLine 形状')
+  calls.length = 0
+  runNpmInstall({ platform: 'linux', cwd: '/tmp/rt', args: ['x'], spawn: fakeSpawn })
+  ok(calls[0].cmd === 'npm' && calls[0].args[0] === 'install' && !calls[0].opts.windowsVerbatimArguments, '非 Windows 直接 npm install')
+  const idx = readFileSync(join(process.cwd(), 'index.js'), 'utf8')
+  ok(idx.includes('runNpmInstall({ cwd: runtimeDir') && !idx.includes("spawnSync(npmCmd"), 'index.js 工作台 prepare 改用 runNpmInstall')
+  const cli = readFileSync(join(process.cwd(), 'scripts', 'semantic-setup.mjs'), 'utf8')
+  ok(cli.includes('runNpmInstall({ cwd: p.runtimeDir') && !cli.includes("spawnSync(npmCmd"), 'CLI prepare 改用 runNpmInstall')
 }
 
 console.log(`\n${passed} passed, ${failed} failed`)
