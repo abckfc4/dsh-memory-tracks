@@ -1583,9 +1583,12 @@ function cleanDebtText(raw) {
   const onnxFileForDtype = (dtype) => (dtype === 'q8' ? 'model_quantized.onnx' : 'model.onnx')
   const hasLocalOnnx = (cacheDir, modelId, dtype) => {
     if (!cacheDir || !modelId) return false
+    // L2（rc.2）：本地模型路径派生统一守卫——坏 autoRecallModel（.. / 绝对路径 / 盘符 / 反斜杠 / NUL / 空串 / 多段）
+    // 在 stat 之前拒绝，只探测 cacheDir 内路径；合法 modelId 仍按原逻辑探测（含内置默认模型回退）。
+    if (!isSafeModelId(modelId)) return false
     const file = onnxFileForDtype(dtype)
     const cands = [
-      join(cacheDir, modelId, 'onnx', file),
+      join(cacheDir, ...String(modelId).split('/'), 'onnx', file),
       join(cacheDir, 'Xenova', 'bge-small-zh-v1.5', 'onnx', file),
     ]
     return cands.some((p) => existsSync(p))
