@@ -4,12 +4,13 @@
 
 ### rc.1 独立复核 low 项处置（L1–L4）
 
-- **L1（owner 自动压缩监听热卸载/重载释放）**：`installOwnerEngine` 之前把 4 个监听 disposer 存进 `engine._listenerDisposers` 却没有卸载路径调用；现在新增幂等的 `disposeAutomaticCompaction()`，并在安装时通过 `ctx.effect` 挂到所属 fiber 的清理（Cordis 4 不派发 `dispose` 事件，fiber 卸载不会自动移除 `ctx.on` 监听），`index.js` 另挂 `ctx.effect`/`ctx.on('dispose')` 兜底；释放后 `getEngine()` 返回 null，即使有残留监听也不再触发旧引擎。回归 `tests/owner-dispose.test.mjs` 用宿主真实 `@deepseek-ai/cordis` 的 `plugin()`/`fiber.dispose()` 验证卸载、热重载、重复释放、单个 disposer 抛错、极简 fake ctx 场景。
+- **L1（owner 自动压缩监听热卸载/重载释放）**：`installOwnerEngine` 之前把 4 个监听 disposer 存进 `engine._listenerDisposers` 却没有卸载路径调用；现在新增幂等的 `disposeAutomaticCompaction()`，并在安装时通过 `ctx.effect` 挂到所属 fiber 的清理（注：Cordis 4.2.1 的 `ctx.on` 本身随 fiber 自动移除；本次补的是显式释放 API、幂等释放和释放后 `getEngine()` 返回 null 的 no-op 守卫；Cordis 4 不派发 `dispose` 事件，`ctx.on('dispose')` 只是死代码兜底），`index.js` 另挂 `ctx.effect` 兜底；释放后即使有残留监听也不再触发旧引擎。回归 `tests/owner-dispose.test.mjs` 用宿主真实 `@deepseek-ai/cordis` 的 `plugin()`/`fiber.dispose()` 验证卸载、热重载、重复释放、单个 disposer 抛错、极简 fake ctx 场景。
 - **L2（坏 `autoRecallModel` 本地路径守卫）**：`lib/embed.mjs` 的 `onnxFileFor`/`loadEmbedder` 与 `index.js` 的 `hasLocalOnnx` 统一走 `isSafeModelId`（`owner/name` 两段安全字符），在 stat/加载之前拒绝 `..`、绝对路径、盘符、反斜杠、NUL/控制字符、多段等，安全回退字面/未就绪，不读 cacheDir 之外文件。回归 `tests/modelid-guard.test.mjs`（含 cacheDir 外放置假模型文件证明旧实现会命中、新实现不 stat）。
 - **L3（下载重定向逐跳校验）**：`lib/semantic-setup.mjs` 的 `fetchWithResume` 从 `redirect:'follow'` 改为 `redirect:'manual'` 逐跳校验：每一跳在发出请求前过 `checkDownloadUrl`，允许列表为官方 `https://huggingface.co`、官方 CDN（`cdn-lfs.huggingface.co`、`cdn-lfs-us-1.huggingface.co`、`cdn-lfs.hf.co`、`cas-bridge.xethub.hf.co`、`xethub.hf.co`，仅 HTTPS）与回环 http；拒绝第三方域/账号密码/锚点/非 http(s)，跳数上限 5；保留 Range 续传、416 语义与 sha256 完整性校验。回归 `tests/redirect-guard.test.mjs`（loopback→evil、官方→未授权域、相对 Location、超跳数、合法官方/CDN 跳转、拒绝时后续 fetch=0）。
 - **L4（npm 命令行参数边界）**：复核认定当前调用方只传内部常量（`RUNTIME_PACKAGE`/`RUNTIME_RANGE`），无用户可控入口，非漏洞；rc.2 保留 `cmd.exe /d /s /c` 路线（Node 24 下无 shell 启动 `npm.cmd` 会 `EINVAL`），在 `buildNpmCmdLine` 加纵深防御（非字符串或含 `"` `%` `!` CR LF NUL 直接拒绝），回归 `tests/npm-arg-guard.test.mjs` 锁定两处调用方只传常量、请求 body 不流入 args，并用临时假 `npm.cmd` 验证真实 cmd 路线参数原样到达、`npm.cmd --version` 正常。
 - **版本与文档**：版本号/文档/发布说明统一为 1.3.0-rc.2 未发布预发布候选；rc.1 冻结包与报告未改动。
 
+## 1.3.0-rc.1（预发布候选，未发布）
 
 > **1.3.0-rc.1 尚未发布**（首个预发布候选，供安装试用与反馈；正式发布以 npm 为准；当前 npm 已发布仍是 1.2.0）。相对已发布的 1.2.0：单 owner 压缩引擎从实验能力转为**正式可选能力**（`full` 下可在工作台启用，默认仍关；`core` 强制关闭），新增工作台「对话压缩」状态与启停、失败熔断、宿主兼容性探测与 fail-soft 回退；可选语义召回新增工作台/CLI 准备流程与真实混合召回校准。数据格式、工具集、档位与 1.2.0 相同，可直接读写 1.2.0 数据。
 >

@@ -2,8 +2,9 @@
  * L1（rc.2）回归：owner 自动压缩监听在真实 Cordis 生命周期（插件卸载/热重载）下被释放。
  *
  * 背景：rc.1 独立复核指出 installOwnerEngine 把 4 个监听 disposer 存进 engine._listenerDisposers，
- * 但没有任何卸载路径调用它们；Cordis 4 的 fiber 卸载不会自动移除 ctx.on 注册的监听（on 返回的
- * disposer 才是唯一真实释放途径），且 Cordis 4 不派发 'dispose' 事件。
+ * 但没有任何卸载路径调用它们。注：Cordis 4.2.1 的 ctx.on 随 fiber 自动移除（on 内部走 fiber.effect），
+ * 本回归验证的是显式释放 API（disposeAutomaticCompaction 幂等）、释放后 getEngine() no-op 守卫，
+ * 以及无 fiber 的极简 ctx 下的真实释放；Cordis 4 不派发 'dispose' 事件。
  *
  * 本测试用宿主真实 @deepseek-ai/cordis 的 Context/plugin/fiber.dispose 跑生命周期：
  *   A. 挂载后：4 个监听注册在 root.events；agent/pre-step 会调用 engine.compactIfNeeded；compaction 座位被占。
