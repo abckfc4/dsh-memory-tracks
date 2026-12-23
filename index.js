@@ -34,7 +34,7 @@ import { traceStatus, linkStats, traceRef } from './lib/source-trace.mjs'
 import { createShadowObserver, summarizeShadow, SHADOW_FILE } from './lib/source-shadow.mjs'
 import { installOwnerEngine, probeOwnerAvailability, probeHostCapabilities } from './lib/owner-engine.mjs'
 import { writeTgz, readTgzFile, safeEntryPath } from './lib/archive.mjs'
-import { probeSemanticEnv, prepareModel, cleanupParts, runNpmInstall, DEFAULT_MODEL_ID, DEFAULT_ENDPOINT, RUNTIME_PACKAGE } from './lib/semantic-setup.mjs'
+import { probeSemanticEnv, prepareModel, cleanupParts, runNpmInstall, isSafeModelId, normalizeEndpoint, DEFAULT_MODEL_ID, DEFAULT_ENDPOINT, RUNTIME_PACKAGE } from './lib/semantic-setup.mjs'
 import { createRawIndex } from './lib/raw-index.mjs'
 import { usefulnessCalibration, usefulnessFactor, rerankByUsefulness } from './lib/usefulness.mjs'
 import {
@@ -7246,6 +7246,11 @@ ${rows || '<tr><td colspan="5">还没有有效事实。</td></tr>'}
     if (body?.consent !== true) {
       return { ok: false, code: 'consent_required', error: '需要显式同意（consent: true）才会联网下载可选运行库与模型' }
     }
+    if (!isSafeModelId(cfg.autoRecallModel)) {
+      return { ok: false, code: 'bad_model_id', error: `配置的 autoRecallModel 不合法（只允许 owner/name 两段安全字符）：${String(cfg.autoRecallModel).slice(0, 80)}` }
+    }
+    const epCheck = normalizeEndpoint(body.endpoint)
+    if (!epCheck.ok) return { ok: false, code: 'bad_endpoint', error: epCheck.error }
     if (semanticJob && semanticJob.running) return { ok: true, started: false, alreadyRunning: true, job: semanticJob }
     const steps = []
     const job = { running: true, phase: 'starting', detail: '准备开始', startedAt: Date.now(), endedAt: 0, ok: false, error: '', steps }
@@ -7268,7 +7273,7 @@ ${rows || '<tr><td colspan="5">还没有有效事实。</td></tr>'}
         }
         push('model', `下载模型 ${cfg.autoRecallModel} / ${cfg.autoRecallDtype} 并校验哈希`)
         const res = await prepareModel({
-          consent: true, modelId: cfg.autoRecallModel, dtype: cfg.autoRecallDtype, cacheDir, endpoint: body.endpoint || DEFAULT_ENDPOINT,
+          consent: true, modelId: cfg.autoRecallModel, dtype: cfg.autoRecallDtype, cacheDir, endpoint: epCheck.endpoint,
           onProgress: (e) => push('model', `${e.phase} ${e.path}${e.bytes != null ? ` (${e.bytes} bytes)` : ''}${e.ms != null ? ` ${e.ms}ms` : ''}`),
         })
         if (!res.ok) throw new Error(res.error || '模型准备失败')

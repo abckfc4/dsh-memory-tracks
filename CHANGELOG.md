@@ -22,6 +22,7 @@
 - **实测（临时目录、真实下载与加载，Windows）**：模型 4 个文件哈希全部通过（config 716B / tokenizer_config 367B / tokenizer 439125B / model_quantized.onnx 24010842B）；`@huggingface/transformers@^4.3.2` 安装 42 包约 44s；加载 286ms、512 维、单条向量 6ms；4 条事实 + 8 条语义问法：纯字面命中 3/8，混合命中 8/8（如「最近有什么饮品爱好」→ 乌龙茶事实 0.490，「去哪旅行」→ 北海道 0.434，「我对什么食物忌口」→ 花生过敏 0.479）。失败回退：缺运行库/缺模型/哈希不符/HTTP 404 均明确失败并退回字面，不影响核心。macOS/Linux 未测；真实 provider 未用。
 - **配置**：`autoRecallRuntimeDir`（可选）；`autoRecallSemThreshold` 默认 0.42；`scripts/semantic-setup.mjs` 纳入 `files`。
 - **Windows 运行库安装修复**：Node 24 下直接 `spawnSync('npm.cmd')`（无 shell）会抛 `EINVAL`（CVE-2024-27980 修复后禁止无 shell 启动 `.cmd/.bat`）；改为经 `cmd.exe /d /s /c` 执行（`lib/semantic-setup.mjs` 的 `runNpmInstall`，工作台「准备」与 CLI 共用），参数逐个加引号，非 Windows 仍直接 `npm install`。
+- **准备流程安全加固**：模型 ID 必须是 `owner/name` 两段安全字符（拒绝 `..`、绝对路径、反斜杠，防路径穿越）；下载源只允许官方 `https://huggingface.co` 或本机回环 `http://127.0.0.1` / `localhost` 镜像（拒绝第三方 URL、带账号密码、带查询串、`file://`）；工作台 `POST /api/wb/semantic/prepare` 与 `prepareModel` 走同一校验，非法时直接返回 `bad_model_id` / `bad_endpoint` 且不联网。文档同步说明「不自动下载」与显式准备入口。
 
 ## 1.2.1-rc.3（预发布候选，未发布）
 

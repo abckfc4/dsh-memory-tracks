@@ -55,8 +55,8 @@
 ## 数据与隐私边界
 
 - **本地优先**：默认只读写本地文件，不向外部发送数据；没有内置密钥。数据目录默认 `~/.dsh/memory-tracks/`，可用 `dir` 改；与 DSH profile 完全分离，卸载不删数据。
-- **例外只有你显式开启的**：自动归纳（`autoDistill` / `distillDaily`，默认关，仅 `full`，需配置 API Key）会调用你主动选择并配置的模型服务（OpenAI 兼容接口；不预设厂商、没有默认模型）；单 owner 压缩引擎（`owner: true`，默认关，仅 `full` 实验能力）摘要走你当前配置的模型路由、产生真实模型调用。两者 `core` 下强制关闭。
-- **可选语义检索**：运行库 `@huggingface/transformers` 是可选 peer dependency，模型 `Xenova/bge-small-zh-v1.5`（MIT）的权重不再随包分发；使用者自行下载后放到 `<数据目录>/models/` 或 `autoRecallModelCache`，由本机推理，插件不联网下载。缺运行库或模型时自动退回字面匹配，`mem_status` 写明原因，核心工具照常可用；目录、默认 `q8` 与校验见 `models/README.md`。
+- **例外只有你显式开启的**：自动归纳（`autoDistill` / `distillDaily`，默认关，仅 `full`，需配置 API Key）会调用你主动选择并配置的模型服务（OpenAI 兼容接口；不预设厂商、没有默认模型）；单 owner 压缩引擎（`owner: true`，默认关，`full` 下正式可选能力，可在工作台「对话压缩」启停）摘要走你当前配置的模型路由、产生真实模型调用。两者 `core` 下强制关闭。
+- **可选语义检索**：运行库 `@huggingface/transformers` 是可选 peer dependency，模型 `Xenova/bge-small-zh-v1.5`（MIT）的权重不再随包分发；使用者自行下载后放到 `<数据目录>/models/` 或 `autoRecallModelCache`，或走显式准备入口（工作台「自动整理 → 模型归纳设置」底部「语义召回（可选增强）」卡片勾选同意后点「准备」，或 `node scripts/semantic-setup.mjs prepare --yes`）；插件绝不静默下载，下载源只允许官方 `https://huggingface.co` 或本机回环镜像。由本机推理。缺运行库或模型时自动退回字面匹配，`mem_status` 写明原因，核心工具照常可用；目录、默认 `q8` 与校验见 `models/README.md`。
 - **不夸「绝对安全」**：数据是本机明文 JSONL，能读目录的人就能读内容，没有静态加密；`ns=private` / `ns=isolated` 只是插件内过滤（不进自动报告、健康抽检与合并建议），不是加密。
 - **不删 / 可恢复**：原文轨永不自动删（超过 `maxRawDays` 的旧日期压缩进 `archive/`，校验成功才移走）；事实被取代不删；`mem_restore` 只补缺、不覆盖、不删除；备份包在数据目录内，清空前先拷出；删掉数据目录即归零。
 - **升级/降级**：1.1.0 直接读 v1.0.2 数据、无需迁移；用回旧版也能读新版写的数据（`raw/`、`facts.jsonl` 格式未变）。

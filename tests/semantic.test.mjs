@@ -12,7 +12,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import {
   probeSemanticEnv, prepareModel, filesForDtype, modelDirFor, sha256File, runtimeStatus, cleanupParts,
-  runNpmInstall, buildNpmCmdLine,
+  runNpmInstall, buildNpmCmdLine, isSafeModelId, normalizeEndpoint,
   __test as setupTest,
 } from '../lib/semantic-setup.mjs'
 
@@ -204,6 +204,40 @@ ok(setupTest.fileUrlFor('https://huggingface.co', modelId, 'config.json') === 'h
   ok(cli.includes('runNpmInstall({ cwd: p.runtimeDir') && !cli.includes("spawnSync(npmCmd"), 'CLI prepare 改用 runNpmInstall')
 }
 
-console.log(`\n${passed} passed, ${failed} failed`)
+// 13) 安全加固（rc.1 安全审查）：modelId 路径穿越与下载源白名单
+{
+  ok(isSafeModelId('Xenova/bge-small-zh-v1.5') === true, 'isSafeModelId 接受合法 owner/name')
+  ok(isSafeModelId('../../outside') === false, 'isSafeModelId 拒绝 .. 穿越')
+  ok(isSafeModelId('Xenova/../../outside') === false, 'isSafeModelId 拒绝中段 ..')
+  ok(isSafeModelId('C:/Windows') === false, 'isSafeModelId 拒绝盘符/绝对路径')
+  ok(isSafeModelId('Xenova\bge') === false, 'isSafeModelId 拒绝反斜杠')
+  ok(isSafeModelId('a/b/c') === false && isSafeModelId('') === false && isSafeModelId(null) === false, 'isSafeModelId 拒绝多段/空')
+  let threw = ''
+  try { modelDirFor('C:/tmp/models', '../../outside') } catch (e) { threw = String(e.message || e) }
+  ok(/模型 ID 不合法/.test(threw), 'modelDirFor 对非法 modelId 抛错（不再拼出穿越路径）')
+  const pBad = probeSemanticEnv({ cacheDir: join(tmp, 'models'), modelId: '../../outside', dtype: 'q8', runtimeDir: join(tmp, 'no-runtime') })
+  ok(pBad.modelReady === false && pBad.ready === false && pBad.modelDir === '' && /模型 ID 不合法/.test(pBad.error || ''), 'probeSemanticEnv 对非法 modelId 返回不可用且不触碰磁盘')
+  let fetched = 0
+  const rBadId = await prepareModel({ consent: true, cacheDir: join(tmp, 'models'), modelId: '../../outside', fetchImpl: async () => { fetched++; return new Response('x') } })
+  ok(rBadId.ok === false && /模型 ID 不合法/.test(rBadId.error || '') && fetched === 0, 'prepareModel 非法 modelId 直接拒绝、不联网')
+  ok(cleanupParts(join(tmp, 'models'), '../../outside', 'q8') === 0, 'cleanupParts 非法 modelId 不动磁盘')
+  ok(normalizeEndpoint('').ok === true && normalizeEndpoint('').endpoint === 'https://huggingface.co', 'normalizeEndpoint 空值 → 官方源')
+  ok(normalizeEndpoint('https://huggingface.co/').ok === true, 'normalizeEndpoint 接受官方源（去尾斜杠）')
+  ok(normalizeEndpoint('http://127.0.0.1:8123').ok === true && normalizeEndpoint('http://localhost:9000/mirror').ok === true, 'normalizeEndpoint 接受回环 http（测试/镜像）')
+  ok(normalizeEndpoint('https://evil.example.com').ok === false, 'normalizeEndpoint 拒绝第三方 https')
+  ok(normalizeEndpoint('http://huggingface.co').ok === false, 'normalizeEndpoint 拒绝官方源明文 http')
+  ok(normalizeEndpoint('https://huggingface.co.evil.com').ok === false, 'normalizeEndpoint 拒绝后缀伪装域名')
+  ok(normalizeEndpoint('https://user:pw@huggingface.co').ok === false, 'normalizeEndpoint 拒绝带账号密码')
+  ok(normalizeEndpoint('https://huggingface.co/?x=1').ok === false, 'normalizeEndpoint 拒绝带查询串')
+  ok(normalizeEndpoint('file:///C:/x').ok === false && normalizeEndpoint('not a url').ok === false, 'normalizeEndpoint 拒绝 file:// 与非法 URL')
+  let f2 = 0
+  const rBadEp = await prepareModel({ consent: true, cacheDir: join(tmp, 'models-ep'), endpoint: 'https://evil.example.com', fetchImpl: async () => { f2++; return new Response('x') } })
+  ok(rBadEp.ok === false && /下载源只允许/.test(rBadEp.error || '') && f2 === 0, 'prepareModel 非法下载源直接拒绝、不联网')
+  const idx = readFileSync(join(process.cwd(), 'index.js'), 'utf8')
+  ok(idx.includes("code: 'bad_endpoint'") && idx.includes("code: 'bad_model_id'") && idx.includes('endpoint: epCheck.endpoint'), '工作台 prepare 走同样的 modelId/下载源校验（bad_endpoint/bad_model_id）')
+}
+
 try { rmSync(tmp, { recursive: true, force: true }) } catch {}
+
+console.log(`\n${passed} passed, ${failed} failed`)
 process.exit(failed ? 1 : 0)
