@@ -187,8 +187,10 @@ function resolveConfig(raw) {
     autoRecallModelCache: str(o.autoRecallModelCache, ''),
     // 可选语义运行库（@huggingface/transformers）安装目录；默认 <dir>/semantic-runtime，由 scripts/semantic-setup.mjs 准备
     autoRecallRuntimeDir: str(o.autoRecallRuntimeDir, ''),
-    // 实验功能：自动注入占用/召回概览的本地只读统计（只记数字，不记正文/查询/事实 id；默认开启，仅本地小文件）
-    injectionStats: o.injectionStats !== false,
+    // 实验功能：自动注入占用/召回概览的本地只读统计（只记数字，不记正文/查询/事实 id；仅本地小文件）。
+    // 与其它实验能力一致：默认关（opt-in），显式 injectionStats:true 才开启；core 下强制关闭。
+    // 也可在工作台总览的注入卡上开关（写 workbench-config.json，需重载宿主后生效）。
+    injectionStats: !isCore && o.injectionStats === true,
     // ---- 反思（0.9.11）：本地规则报告 + 游标留档 + 空闲调度
     reflectAuto: o.reflectAuto !== false,
     reflectIdleMinutes: Math.max(0.001, Number(o.reflectIdleMinutes ?? 15)),
@@ -1897,14 +1899,30 @@ function cleanDebtText(raw) {
       return normalizeInjectionStats(obj)
     } catch { return normalizeInjectionStats(null) }
   }
+  // 工作台开关覆盖层（<dir>/workbench-config.json 的 injectionStats: true|false；null = 跟随 YAML）。
+  // 采样状态在插件启动时确定（与 owner 开关同模式）：工作台改了只写配置并如实返回 reloadRequired，
+  // 不即时假装生效；重载宿主后才真正开始/停止采样。旧数值样本一律保留，不删。
+  const wbCfgFileForStats = join(cfg.dir, 'workbench-config.json')
+  let injectionStatsOverride = (() => {
+    try {
+      const o = JSON.parse(readFileSync(wbCfgFileForStats, 'utf8'))
+      const v = o && o.injectionStats
+      if (typeof v === 'boolean') return v
+      if (v && typeof v === 'object' && typeof v.enabled === 'boolean') return v.enabled
+      return null
+    } catch { return null }
+  })()
+  const injectionStatsWanted = () => (cfg.edition === 'core' ? false : (injectionStatsOverride === null ? cfg.injectionStats === true : injectionStatsOverride === true))
+  const injectionStatsActive = injectionStatsWanted() // 本次启动实际是否采样
   const recordInjectionSample = (blockText, hits) => {
-    if (!cfg.injectionStats) return
+    if (!injectionStatsActive) return
     try {
       const sample = buildInjectionSample(blockText, hits)
+      // 统计写锁用短超时（best-effort）：pre-step 是关键路径，锁被别的进程占住时最多等 300ms 就放弃本次样本，不拖慢对话。
       withFileLock(cfg.dir, () => {
         const next = appendInjectionSample(loadInjectionStats(), sample)
         atomicWrite(injectionStatsFile, JSON.stringify(next) + '\n')
-      })
+      }, { timeoutMs: 300 })
     } catch { /* 统计写不出不影响自动回忆 */ }
   }
 
@@ -1914,6 +1932,8 @@ function cleanDebtText(raw) {
     render: renderAutoRecall,
     loadInjectionStats,
     injectionStatsView: () => computeInjectionStats(loadInjectionStats()),
+    injectionStatsActive: () => injectionStatsActive,
+    injectionStatsWanted: () => injectionStatsWanted(),
     estimateTokens,
     seenFor: autoSeenFor,
     remember: rememberAutoSeen,
@@ -2039,6 +2059,7 @@ function cleanDebtText(raw) {
       updatedAt: Date.now(),
     }
     if (compressionOverride !== null) out.compression = { owner: compressionOverride }
+    if (injectionStatsOverride !== null) out.injectionStats = injectionStatsOverride === true
     atomicWrite(workbenchCfgFile, JSON.stringify(out, null, 2) + '\n')
   }
   const reg = (def, opts = {}) => {
@@ -7539,20 +7560,60 @@ ${rows || '<tr><td colspan="5">还没有有效事实。</td></tr>'}
   // ---- 自动注入占用 / 召回概览（工作台只读 API）
   //   GET /api/wb/injection-stats : 只返回聚合数字与最近 30 个样本的数值趋势；无样本时 sampled=false。
   //   不返回任何正文/查询/事实 id；不联网、不发模型。
+  const wbInjectionStatsState = () => {
+    const wanted = injectionStatsWanted()
+    const coreLocked = cfg.edition === 'core'
+    const reloadRequired = wanted !== injectionStatsActive
+    return {
+      // enabled = 本次进程实际是否在采样（真话）；coreLocked / reloadRequired / configured 说明为什么
+      enabled: injectionStatsActive,
+      coreLocked,
+      reloadRequired,
+      reloadHint: reloadRequired
+        ? '设置已保存，但统计采样在插件启动时读取：需重载宿主后生效（旧样本保留）'
+        : '当前采样状态与已保存设置一致',
+      configured: {
+        yaml: cfg.injectionStats === true,
+        workbench: injectionStatsOverride,
+        effective: wanted,
+        source: coreLocked ? 'core 强制关闭' : (injectionStatsOverride === null ? 'config' : 'workbench'),
+      },
+      statsFile: 'injection-stats.json',
+    }
+  }
   const wbInjectionStats = async () => {
     let stats
     try { stats = computeInjectionStats(loadInjectionStats()) } catch { stats = computeInjectionStats(null) }
     return {
-      enabled: !!cfg.injectionStats,
+      ...wbInjectionStatsState(),
       ...stats,
       // 口径说明随接口返回，前端原样展示（不硬编码数字）
       method: {
         chars: 'blockChars 为注入块 UTF-16 字符数，含首行提示与每条「· [事实]/[原话]」标签；bodyChars 为纯记忆正文（不含提示与标签）',
         bytes: 'blockBytes 为注入块 UTF-8 字节数',
         tokens: '估算 token：CJK 字每字约 1 token，其余字符每 4 个约 1 token（向上取整）；本地确定性估算，不是真实 tokenizer，也不等于计费',
-        window: `滚动窗口最近 ${INJECTION_STATS_MAX} 次自动回忆评估；含空召回，不含用户手调 mem_recall`,
+        window: `滚动窗口最近 ${INJECTION_STATS_MAX} 次自动回忆评估；含未注入/空召回，不含用户手调 mem_recall`,
+        rate: '自动注入率 = 实际注入的轮次 / 评估轮次；同会话已注入过的条目不重复注入，会记为未注入（不是检索成功率）',
       },
     }
+  }
+  // POST /api/wb/injection-stats/toggle：{ enabled: true|false }。只写 workbench-config.json，
+  // 不删旧样本；返回 reloadRequired（启动时读取 → 需重载宿主生效），不即时假装生效。
+  const wbInjectionStatsToggle = async (body) => {
+    if (cfg.edition === 'core') {
+      return { ok: false, code: 'core_locked', error: '当前是 core 档位：自动注入占用统计是实验功能，core 下强制关闭，不能启用' }
+    }
+    if (typeof body?.enabled !== 'boolean') {
+      return { ok: false, code: 'bad_request', error: '请求缺少 enabled（true/false）' }
+    }
+    const want = body.enabled === true
+    const prev = injectionStatsOverride
+    injectionStatsOverride = want
+    try { saveWorkbenchCfg() } catch (e) {
+      injectionStatsOverride = prev
+      return { ok: false, code: 'persist_failed', error: `设置未能写入 workbench-config.json：${(e && e.message) || e}` }
+    }
+    return { ok: true, saved: true, requested: want, reloadRequired: true, state: wbInjectionStatsState() }
   }
 
   const wb = createWorkbench({
@@ -7563,6 +7624,7 @@ ${rows || '<tr><td colspan="5">还没有有效事实。</td></tr>'}
     overview: wbOverview,
     echo: wbEcho,
     injectionStats: wbInjectionStats,
+    injectionStatsToggle: wbInjectionStatsToggle,
     recallReceipts: wbRecallReceipts,
     recallFeedback: wbRecallFeedback,
     recallClear: wbRecallClear,

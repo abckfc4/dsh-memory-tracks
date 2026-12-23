@@ -13,7 +13,7 @@
 
 - **过渡期默认 `full`**：不写 `edition`（或 `undefined`）时保持现有行为，老用户升级不会突然少工具。
 - **显式值生效**：`edition: core` 或 `edition: full`；其他任何值（大小写不符、空串、数字等）都会**明确抛错**，不会静默当成 `full`。
-- **`core` 不只是少注册**：未注册的工具在注册表和内部 `localTools` 里都不存在（不可调用）；注入卡与压缩快照不出现隐藏工具名或陪伴文案；`owner: true`、`shadow: true`、`autoDistill: true`、`distillDaily: true` 在 `core` 下全部不生效；通用的 `autoRecall` 与自动反思默认照旧。
+- **`core` 不只是少注册**：未注册的工具在注册表和内部 `localTools` 里都不存在（不可调用）；注入卡与压缩快照不出现隐藏工具名或陪伴文案；`owner: true`、`shadow: true`、`autoDistill: true`、`distillDaily: true`、`injectionStats: true` 在 `core` 下全部不生效；通用的 `autoRecall` 与自动反思默认照旧。
 - **实验 4 个**（`mem_source_status`、`mem_source_link`、`mem_trace`、`mem_shadow_report`）与**陪伴 10 个**只存在于 `full`，不进大众核心。
 - 工具分层：**核心 14** = `mem_note`、`mem_recall`、`mem_glance`、`mem_read`、`mem_status`、`mem_search`、`mem_timeline`、`mem_chain`、`mem_reflect`、`mem_import`、`mem_export`、`mem_backup`、`mem_restore`、`mem_vault`；**进阶整理 7** = `mem_card`、`mem_card_used`、`mem_recall_used`、`mem_rule_used`、`mem_intend`、`mem_exp`、`mem_distill`；**陪伴与个人记录 10** = `mem_diary`、`mem_letter`、`mem_poem`、`mem_mood`、`mem_mark`、`mem_days`、`mem_greet`、`mem_night`、`mem_fridge`、`mem_anniv`；**实验 4** = `mem_source_status`、`mem_source_link`、`mem_trace`、`mem_shadow_report`。
 
@@ -241,6 +241,7 @@ node bench/m4-baseline.mjs --label before --dir "%TEMP%/m4corpus" --runs 5 --mod
     ownerSummarizationProvider: ''  # 可选：摘要请求的 provider（空则跟随已配置/已回答路由）
     ownerSummarizationModel: ''     # 可选：摘要请求的 model
     ownerHostRoot: ''               # 可选：宿主模块根（默认自动探测）
+    injectionStats: false           # 实验：自动注入占用/召回概览的本地只读统计（默认关，仅 full；工作台总览注入卡可开关，需重载生效）
 ```
 
 - **shadow-run 观察器（默认关）**：只有 `shadow: true` 时才注册 `llm/stream` 监听，只观察请求、不修改请求也不消费/改写流；每条请求只把粗估数字与 id 计数追加写入 `shadowDir` 下的 `shadow.jsonl`（不落 prompt 正文）。文本映射优先读 `trace/msg-index.json`（`mem_source_link apply` 产出的紧凑索引，几 MB），没有该文件的老 trace 才回退解析 `trace/messages.jsonl`。用 `mem_shadow_report` 汇总；观察器出错或写盘失败一律静默，不影响主请求。
@@ -251,6 +252,7 @@ node bench/m4-baseline.mjs --label before --dir "%TEMP%/m4corpus" --runs 5 --mod
 - **本地语义检索（可选增强）**：`@huggingface/transformers` 是可选 peer dependency，核心不依赖它；权重不再随包分发，`models/` 只保留 `README.md` 空位说明。想用的人自行准备运行库并下载 `Xenova/bge-small-zh-v1.5`，默认要 `q8`（约 24 MB），放到 `<数据目录>/models/Xenova/bge-small-zh-v1.5/` 或 `autoRecallModelCache`；插件不会自动联网下载。缺运行库、模型缺失或加载失败时自动退回字面匹配（不报错、不挡核心工具），`mem_status` 的「语义回忆」会写明是「已开启 / 已关闭 / 未安装语义模型（可选）… / 待加载（…）/ 字面模式（缺运行库/模型加载失败：原因）」；模型文件不在本地时直接写「未安装语义模型（可选）：当前用字面匹配；不会自动下载模型」。**显式准备入口**：工作台「自动整理 → 模型归纳设置」底部「语义召回（可选增强）」卡片（只读状态 + 文件哈希校验 + 勾选同意后「准备」按钮，POST `/api/wb/semantic/prepare` 必须 `consent: true`；GET `/api/wb/semantic` 只读探测）；或 CLI `node scripts/semantic-setup.mjs status|verify|prepare --yes|clean`（`--dir`/`--cache`/`--runtime`/`--dtype`/`--endpoint`；`prepare` 无 `--yes` 拒绝联网）。运行库装到 `<数据目录>/semantic-runtime/`（或 `autoRecallRuntimeDir`），模型按官方 sha256 下载到 `<数据目录>/models/`（`.part` → 校验 → 原子 rename，失败清理，已就绪跳过，支持 Range 续传）。默认阈值 `autoRecallSemThreshold` 0.42（按 bge-small-zh-v1.5 q8 实测校准，可用配置覆盖）；`lib/embed.mjs` 加载运行库时优先 `runtimeDir`，并导出 `cosine`。
 - **自动归纳**：只在显式开启并配置 API Key 时调用你选定的模型服务（OpenAI 兼容 `POST {baseUrl}/chat/completions` 协议；DashScope 兼容模式与 OpenAI 兼容服务都走这个协议）；默认关闭，不开启就不联网。**不预设厂商**：全新安装时服务商与模型都为空，必须由你主动选择服务商并填写模型名（没有默认模型）。**发送范围（1.2.0 起）**：只发公开、有效、未被取代、未过期且 `audit` 通过的事实；`ns=private` / `ns=isolated`、被 `supersedes` 指向的旧条、`audit:"no"`、`expired` 一律不发；原话不外发；每次 ≤120 条、单条正文 ≤120 字符、事实清单 ≤16000 字符。模型输出只写成 `experiences/work/auto-*.md` 且带 `status: candidate`（无直写正式经验的通道）；`when` 含控制字符/换行/冒号、`do`/`dont` >200 字符、`evidence` 不是本次发送集合里的真实 id、事实 id 混进 `do`/`dont` 的整条拒绝（`tests/distill-privacy.test.mjs` P1–P6）。
 - **注入卡**：每轮固定的小段说明，只保留变化很慢的内容，避免每轮改字导致前缀缓存重算。
+- **自动注入占用 / 召回概览（实验，`injectionStats`，默认关，仅 `full`）**：开启后（`injectionStats: true`，或在本地工作台总览「注入占用 · 召回概览」卡上点「开启采样（仅本地数字）」；开关写 `workbench-config.json` 的 `injectionStats`，与 `compression.owner` 同模式，**保存后需重载宿主才生效**，不即时假装生效，也不删旧样本）每次自动回忆（`agent/pre-step` 第一步）在本机数据目录追加一条**纯数字**样本到 `injection-stats.json`（滚动窗口最近 120 条，约 13 KB；只含条数 / 字符数 / 字节数 / 估算 token / 时间戳，**不存注入正文、原始查询、事实 id/标题、会话 id**），工作台总览卡片展示实际自动注入次数、自动注入率、每次注入块大小与估算 token、最近 30 次趋势（空心柱 = 未注入/空召回）。「自动注入率」= 本轮实际注入了记忆的轮次 / 参与评估的轮次；同会话已注入过的条目不重复注入、记为未注入，因此不是「检索成功率」。token 为本地确定性轻量估算（CJK 每字约 1、其余每 4 字符约 1），不是真实 tokenizer、不等于计费。`core` 下强制关闭（即使写 `true` 或工作台保存开启也不采样）；坏文件/写失败 fail-soft，不影响正常自动回忆；不联网、不调模型。不提供删除样本的接口，清空 `injection-stats.json` 即回到无样本。
 
 ## 数据目录完整列表
 

@@ -16,6 +16,13 @@
 - **接口**：`GET /api/wb/recall/receipts`、`POST /api/wb/recall/feedback`、`POST /api/wb/recall/clear`，全部沿用既有 `/api/wb/` 防线（回环 Host、`x-wb-request`、Origin、JSON Content-Type、64KB body 上限）；不新增 MCP 工具（仍 35/14），不联网、不发模型。
 - **回归**：`tests/recall-receipts.test.mjs` 136/0（含 R9 隐私边界 31 项）、`tests/recall-ui.test.mjs` 55/0（真实浏览器）、既有 `workbench` 132/0、`workbench-ui` 12/0、`selftest` 76/0、`http-defense` 10/0、`visual` 2/0、`a11y-ui` 2/0 全部保持通过。
 
+### 实验功能（候选分支 `feat/workbench-budget-insights`，未发布）：工作台只读「注入占用 · 召回概览」
+
+- **新增数据文件 `injection-stats.json`**（仅当开启 `injectionStats` 时写入）：本机数据目录下的纯数字滚动窗口，最多 120 个样本（约 13 KB）；每个样本只有条数 / 字符数 / 字节数 / 估算 token / 时间戳，**不存注入正文、原始查询、事实 id/标题、会话 id**；不往 `facts.jsonl` / `facts-usage.json` 混写。原子写 + 跨进程锁（超时 300 ms，被占则放弃本次样本），坏文件/写失败 fail-soft，不影响自动回忆。
+- **开关 `injectionStats`**：实验功能，**默认关**（opt-in），仅 `full` 生效，`core` 下强制关闭；YAML 写 `injectionStats: true`，或在本地工作台总览「注入占用 · 召回概览」卡片上开关（`POST /api/wb/injection-stats/toggle`，沿用 `/api/wb/` 写防线，写 `workbench-config.json`，保存后需重载宿主才生效，不删旧样本）。
+- **卡片口径**：只统计 `agent/pre-step` 自动回忆注入块（含首行提示与 `[事实]/[原话]` 标签），不含用户手调 `mem_recall`、注入卡与 owner 压缩摘要；「自动注入率」= 实际注入了记忆的轮次 / 参与评估的轮次，同会话已注入过的条目不重复注入、记为未注入（不是检索成功率）；token 为本地确定性轻量估算（CJK 每字约 1、其余每 4 字符约 1），不是真实 tokenizer、不等于计费；未开启/无样本时显示空态，不显示一排 0。
+- **回归**：`tests/injection-stats.test.mjs`（纯函数/持久化/开关安全边界/默认关与 core 门控/隐私/fail-soft）、`tests/injection-ui.test.mjs`（真实浏览器：空态、趋势、空召回柱几何高度/宽度、开关交互与重载提示、窄屏/对比度/无 console 错误）。
+
 ## 1.3.0-rc.2（预发布候选，未发布）
 
 > **1.3.0-rc.2 尚未发布**（rc.1 的加固候选；正式发布以 npm 为准；当前 npm 已发布仍是 1.2.0）。相对 1.3.0-rc.1 只处理 rc.1 独立复核指出的 4 条 low 风险项 + 版本/交付材料，不新增功能、不改数据格式/工具集/档位，1.2.0 数据目录直接读写。

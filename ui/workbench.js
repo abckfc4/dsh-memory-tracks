@@ -814,10 +814,12 @@
     return box;
   }
 
-  // ── 自动注入占用 / 召回概览（实验功能，只读）：自动回忆每次塞进上下文的真实体积与命中情况
+  // ── 自动注入占用 / 召回概览（实验功能，只读）：自动回忆每次塞进上下文的真实体积与注入情况
   //   数据来自 /api/wb/injection-stats（agent/pre-step 自动回忆的本地数值聚合，无正文/查询/事实 id）。
   //   口径：只统计自动注入（不含用户手调 mem_recall）；token 为本地确定性估算，不是账单。
+  //   「自动注入率」= 实际注入轮次 / 评估轮次；同会话已注入过的条目不重复注入，记为未注入（不是检索成功率）。
   const injNum = (v) => { const n = Number(v); return Number.isFinite(n) ? Math.round(n).toLocaleString('zh-CN') : '0' }
+  const injDec = (v) => { const n = Number(v); return Number.isFinite(n) ? (Math.round(n * 100) / 100).toLocaleString('zh-CN', { maximumFractionDigits: 2 }) : '0' }
   const injPct = (v) => {
     const n = Number(v)
     if (!Number.isFinite(n)) return '—'
@@ -826,23 +828,57 @@
   function injectionStatsCard(data) {
     const d = data && typeof data === 'object' ? data : {}
     const sampled = d.sampled === true && (Number(d.window) || 0) > 0
+    const coreLocked = d.coreLocked === true
+    const enabled = d.enabled !== false
+    const reloadRequired = d.reloadRequired === true
     const box = el('div', { class: 'card inject-card' });
     const headBtns = el('div', { class: 'inject-head-tag' }, el('span', { class: 'inject-exp-tag' }, '实验功能'));
     box.appendChild(el('h2', { class: 'card-title' },
       icon('gauge', 18),
       '注入占用 · 召回概览',
-      el('span', { class: 'hint' }, '每次自动回忆塞进上下文的真实体积与命中情况 · 仅本地估算，不是账单'),
+      el('span', { class: 'hint' }, '每次自动回忆塞进上下文的真实体积与注入情况 · 仅本地估算，不是账单'),
       headBtns,
     ));
+
+    // 采样开关（写 workbench-config.json，需重载宿主生效；不即时假装生效，不删旧样本）
+    const msg = el('div', { class: 'distill-msg inject-toggle-msg', role: 'status', 'aria-live': 'polite', hidden: true });
+    const setMsg = (text, kind) => { msg.textContent = text || ''; msg.className = 'distill-msg inject-toggle-msg' + (kind ? ' ' + kind : ''); msg.hidden = !text; };
+    const toggleRow = el('div', { class: 'inject-toggle-row' });
+    if (coreLocked) {
+      toggleRow.appendChild(el('span', { class: 'muted' }, 'core 档位：自动注入占用统计是实验功能，core 下强制关闭（如需使用请把 edition 设为 full）。'));
+    } else {
+      const btn = el('button', { class: 'btn ghost small inject-toggle-btn', type: 'button', id: 'injectToggleBtn' },
+        enabled ? '停止采样（需重载生效）' : '开启采样（仅本地数字）');
+      btn.addEventListener('click', async () => {
+        btn.disabled = true;
+        setMsg('正在保存设置…');
+        try {
+          const r = await apiPost('injection-stats/toggle', { enabled: !enabled });
+          if (!r || !r.ok) throw new Error((r && r.error) || '保存失败');
+          setMsg(r.reloadRequired
+            ? '设置已保存。统计采样在插件启动时读取：需重载宿主后生效（已记录的旧样本保留，不会删除）。'
+            : '设置已保存并生效。', 'ok');
+          toast('设置已保存' + (r.reloadRequired ? '（需重载宿主生效）' : ''));
+        } catch (e) { setMsg('未保存：' + String((e && e.message) || e), 'bad'); }
+        btn.disabled = false;
+      });
+      toggleRow.appendChild(btn);
+      toggleRow.appendChild(el('span', { class: 'muted' }, enabled
+        ? '当前：采样中（只在本机记数字，不记正文/查询/事实 id）'
+        : '当前：未采样（默认关闭；开启后只在本机记数字，不记正文/查询/事实 id）'));
+      if (reloadRequired) toggleRow.appendChild(el('span', { class: 'badge warn' }, '已改设置 · 需重载宿主生效'));
+    }
+    box.appendChild(toggleRow);
+    box.appendChild(msg);
 
     if (!sampled) {
       box.appendChild(el('div', { class: 'inject-empty' },
         tuantuan(46, 'empty-art'),
         el('div', null,
           el('strong', null, '还没有自动注入样本'),
-          el('div', { class: 'muted' }, d.enabled === false
-            ? '自动注入占用统计当前被关闭（配置 injectionStats:false）；打开后会在本机记下每次自动回忆的数值样本。'
-            : '开启自动回忆后，每在对话里说一句需要回忆的话（自动塞入一段记忆），这里就会记下它的体积与命中情况；还没发生时不显示 0 以免误导。'),
+          el('div', { class: 'muted' }, enabled
+            ? '开启自动回忆后，每在对话里说一句需要回忆的话（自动塞入一段记忆），这里就会记下它的体积与注入情况；还没发生时不显示 0 以免误导。'
+            : '自动注入占用统计当前未开启（实验功能，默认关）。点上面的「开启采样（仅本地数字）」保存后重载宿主，之后每次自动回忆都会在本机记一个数值样本。'),
         ),
       ));
       box.appendChild(el('div', { class: 'inject-foot' },
@@ -855,9 +891,14 @@
     // 顶部口径行
     box.appendChild(el('div', { class: 'inject-meta' },
       el('span', { class: 'recall-sum-chip' }, icon('telescope', 14), '滚动窗口最近 ', el('b', null, String(d.window || 0)), ` / ${String(d.max || 120)} 次自动回忆评估`),
-      el('span', { class: 'recall-sum-chip ok' }, icon('check', 14), '命中 ', el('b', null, String(d.hits || 0)), ' 次'),
-      el('span', { class: 'recall-sum-chip miss' }, icon('x', 14), '空召回 ', el('b', null, String(d.empty || 0)), ' 次'),
-      el('span', { class: 'recall-sum-note' }, d.since ? `统计起始 ${fmtTime(d.since)} · 最近 ${fmtAgo(d.until)}` : ''),
+      el('span', { class: 'recall-sum-chip ok' }, icon('check', 14), '命中注入 ', el('b', null, String(d.hits || 0)), ' 次'),
+      el('span', { class: 'recall-sum-chip miss' }, icon('x', 14), '未注入 ', el('b', null, String(d.empty || 0)), ' 次'),
+      !enabled ? el('span', { class: 'recall-sum-chip miss inject-off-chip' }, '统计已关闭（仅显示旧样本）') : null,
+      reloadRequired && enabled && d.configured && d.configured.effective === false
+        ? el('span', { class: 'recall-sum-chip miss inject-reload-chip' }, '已保存关闭 · 需重载宿主生效（旧样本保留）') : null,
+      reloadRequired && !(d.configured && d.configured.effective === false)
+        ? el('span', { class: 'recall-sum-chip miss inject-reload-chip' }, '已保存开启 · 需重载宿主生效') : null,
+      el('span', { class: 'recall-sum-note' }, d.since ? `窗口起始 ${fmtTime(d.since)} · 最近 ${fmtAgo(d.until)}` : ''),
     ));
 
     // 四个大数字
@@ -867,13 +908,13 @@
       el('div', { class: 'inject-big-sub' }, sub || ''),
     );
     box.appendChild(el('div', { class: 'inject-grid', role: 'group', 'aria-label': '自动注入占用概览' },
-      big('实际自动注入', injNum(d.hits), '次', `共评估 ${injNum(d.attempts)} 次 · 空召回 ${injNum(d.empty)} 次`),
-      big('召回命中率', injPct(d.hitRate), '', `有注入的轮次占评估轮次之比（${injNum(d.hits)}/${injNum(d.attempts)}）`),
+      big('实际自动注入', injNum(d.hits), '次', `共评估 ${injNum(d.attempts)} 次 · 未注入 ${injNum(d.empty)} 次`),
+      big('自动注入率', injPct(d.hitRate), '', `本轮实际注入了记忆的轮次 / 评估轮次（${injNum(d.hits)}/${injNum(d.attempts)}）；同会话已注入过的条目不重复注入，记为未注入`),
       big('每次注入块', injNum(d.avgBlockChars), '字符', `≈ ${injNum(d.avgBlockBytes)} 字节 · 纯正文 ${injNum(d.avgBodyChars)} 字符`),
-      big('每次估算 token', injNum(d.avgTokens), 'token', `约数（本地估算）· 最近一次约 ${injNum(d.lastTokens)} token`),
+      big('每次估算 token', injNum(d.avgTokens), 'token', `约数（本地估算）· 最近一次注入约 ${injNum(d.lastTokens)} token`),
     ));
 
-    // 趋势：最近样本的注入块字符数（空心 = 空召回）
+    // 趋势：最近样本的注入块字符数（空心 = 未注入/空召回）
     const trend = Array.isArray(d.trend) ? d.trend.slice(-30) : []
     if (trend.length) {
       const maxC = Math.max(1, ...trend.map((t) => Number(t.blockChars) || 0))
@@ -882,9 +923,9 @@
         const chars = Number(t.blockChars) || 0
         const items = Number(t.items) || 0
         const h = items > 0 ? Math.max(8, Math.round((chars / maxC) * 100)) : 6
-        const tip = `${fmtTime(t.at)} · ${items > 0 ? `${items} 条 · ${injNum(chars)} 字符 · 约 ${injNum(t.tokens)} token` : '空召回（未注入）'}`
+        const tip = `${fmtTime(t.at)} · ${items > 0 ? `${items} 条 · ${injNum(chars)} 字符 · 约 ${injNum(t.tokens)} token` : '未注入（空召回）'}`
         bars.appendChild(el('span', {
-          class: 'inject-bar' + (items > 0 ? '' : ' empty'),
+          class: 'inject-bar' + (items > 0 ? '' : ' is-empty'),
           title: tip,
           style: { height: `${h}%` },
         }));
@@ -894,12 +935,12 @@
           el('span', null, '最近样本 · 注入块字符数'),
           el('span', { class: 'inject-trend-legend' },
             el('i', { class: 'inject-dot solid', 'aria-hidden': 'true' }), '命中注入 ',
-            el('i', { class: 'inject-dot hollow', 'aria-hidden': 'true' }), '空召回',
+            el('i', { class: 'inject-dot hollow', 'aria-hidden': 'true' }), '未注入（空召回）',
           ),
         ),
         bars,
         el('div', { class: 'inject-trend-foot' },
-          `范围 ${injNum(d.minBlockChars)} – ${injNum(d.maxBlockChars)} 字符 · 平均每次命中注入 ${injNum(d.avgItems)} 条（事实 ${injNum(d.avgFacts)} / 原话 ${injNum(d.avgRaw)}）`,
+          `范围 ${injNum(d.minBlockChars)} – ${injNum(d.maxBlockChars)} 字符 · 平均每次命中注入 ${injDec(d.avgItems)} 条（事实 ${injDec(d.avgFacts)} / 原话 ${injDec(d.avgRaw)}）`,
         ),
       ));
     }
@@ -907,6 +948,7 @@
     box.appendChild(el('div', { class: 'inject-foot' },
       icon('shield', 13),
       '口径：只统计自动回忆真正注入的那段记忆（含首行提示与「· [事实]/[原话]」轻量标签，不含压缩摘要、用户输入或模型输出），不含用户手调 mem_recall。'
+      + '「自动注入率」= 本轮实际注入了记忆的轮次 / 参与评估的轮次；同会话已注入过的条目不重复注入，会记为未注入（不是检索成功率）。'
       + 'token 为本地估算（CJK 每字约 1、其余字符每 4 个约 1），不是真实 tokenizer，也不等于计费。只存数字，不存正文、查询或事实 id，不联网。',
     ));
     return box;

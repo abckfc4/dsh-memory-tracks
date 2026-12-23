@@ -1065,8 +1065,13 @@ table.tbl tr:last-child td { border-bottom: none; }
 .inject-trend { display: flex; align-items: flex-end; gap: 3px; height: 64px; padding: 0 1px; border-bottom: 1px solid var(--line); }
 .inject-bar { flex: 1 1 0; min-width: 2px; max-width: 18px; border-radius: 3px 3px 0 0; background-color: var(--accent-line); transition: background-color .15s; }
 .inject-bar:hover { background-color: var(--accent); }
-.inject-bar.empty { background-color: transparent; border: 1.5px dashed var(--line-strong); border-bottom: none; }
+/* 空召回（未注入）柱：独立类名 is-empty，避免与全局 .empty（空态块：padding 26px 16px）撞类名被撑高；
+   同时显式 padding:0 做纵深防御，保证高度严格等于 inline height。 */
+.inject-bar.is-empty { padding: 0; border: 1.5px dashed var(--line-strong); border-bottom: none; border-radius: 3px 3px 0 0; background-color: transparent; }
 .inject-trend-foot { font-size: 11.5px; color: var(--text-3); margin-top: 7px; line-height: 1.5; overflow-wrap: anywhere; }
+.inject-toggle-row { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; margin: 0 0 10px; font-size: 12px; }
+.inject-toggle-msg { margin-top: 0; margin-bottom: 10px; }
+.inject-off-chip, .inject-reload-chip { font-weight: 600; }
 .inject-foot { display: flex; align-items: flex-start; gap: 6px; margin-top: 12px; padding-top: 10px; border-top: 1px dashed var(--line-strong); font-size: 11.5px; color: var(--text-3); line-height: 1.6; }
 .inject-foot .ico { flex: none; margin-top: 1px; }
 @media (max-width: 920px) {

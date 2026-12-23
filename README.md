@@ -222,6 +222,7 @@ allowBuilds:
     shadow: false                   # shadow-run 观察器（实验性，默认关；true 才注册 llm/stream 旁听）
     autoDistill: false              # 自动归纳候选（需配置 API Key；默认关；也可在工作台「自动整理 → 模型归纳设置」里开关）
     distillDaily: false             # 每日自动归纳（默认关；同上）
+    injectionStats: false           # 自动注入占用/召回概览的本地只读统计（实验，默认关，仅 full；工作台总览注入卡可开关，需重载生效；只记数字到 <dir>/injection-stats.json，≤120 样本）
     # 模型归纳不预设厂商：下面两项留空 = 未选择（手动归纳/自动归纳都不可用，本地规则反思不受影响）；
     # 请在工作台「自动整理 → 模型归纳设置」里主动选择服务商并填写模型名，或在 YAML 里显式写：
     # distillProvider: dashscope    # 可选：dashscope（阿里云百炼）| openai（OpenAI 兼容服务）

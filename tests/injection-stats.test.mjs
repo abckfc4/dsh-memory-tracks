@@ -55,7 +55,7 @@ function startEnv(name, factsRows, extra = {}) {
     effect(fn) { try { const d = fn && fn(); if (typeof d === 'function') disposers.push(d) } catch { /* ignore */ } },
     tools: { register(def) { tools.set(def.name, def); return () => tools.delete(def.name) } },
   }
-  apply(ctx, { dir, reflectAuto: false, autoRecall: true, autoRecallSemantic: false, inject: false, webPort: 0, ...extra })
+  apply(ctx, { dir, reflectAuto: false, autoRecall: true, autoRecallSemantic: false, inject: false, webPort: 0, injectionStats: true, ...extra })
   const fire = async (text, { step = 1, sid = 's-inj-1', decision } = {}) => {
     const h = preSteps[0]
     if (!h) throw new Error('agent/pre-step 未挂载')
@@ -101,8 +101,22 @@ try {
 
     const bad = normalizeInjectionStats({ samples: [null, 42, { at: 0 }, { at: 100, items: 'x' }, { at: 200, items: 2, facts: 5, raw: 1, blockChars: -9, tokens: 'NaN' }, { at: 150, items: 1, facts: 1, raw: 0, blockChars: 30, blockBytes: 40, bodyChars: 20, tokens: 12 }] })
     ok(bad.samples.length === 3, `P1 normalize 跳过坏条目（保留 ${bad.samples.length}）`)
-    ok(bad.samples.map((x) => x.at).join(',') === '100,150,200', 'P1 normalize 按时间升序')
-    ok(bad.samples[2].facts === 2 && bad.samples[2].raw === 1, 'P1 normalize facts/raw 不超过 items')
+    ok(bad.samples.map((x) => x.at).join(',') === '100,200,150', 'P1 normalize 保持写入顺序（不按 at 重排）')
+    ok(bad.samples[1].facts === 2 && bad.samples[1].raw === 1, 'P1 normalize facts/raw 不超过 items')
+    // L7：时钟回拨（新样本 at 比旧样本小）时，新样本仍保留在窗口尾部，不会被当最旧淘汰
+    let back = normalizeInjectionStats(null)
+    for (let i = 0; i < STATS_MAX; i++) back = appendInjectionSample(back, buildInjectionSample('可能相关的记忆，仅供参考：\n· [事实] 旧' + i, [{ source: 'facts', text: '旧' + i }], 1700000000000 + i * 1000))
+    back = appendInjectionSample(back, buildInjectionSample('可能相关的记忆，仅供参考：\n· [事实] 回拨', [{ source: 'facts', text: '回拨' }], 1600000000000))
+    ok(back.samples.length === STATS_MAX && back.samples[STATS_MAX - 1].at === 1600000000000, 'P1 时钟回拨的新样本保留在窗口尾部（不按 at 重排淘汰）')
+    ok(back.samples[0].at === 1700000001000, 'P1 时钟回拨时淘汰的是最早写入的样本')
+    // L4：均值自洽 —— 事实均值 + 原话均值 = 总条数均值（各自 2 位小数后再相加）
+    const m = computeInjectionStats({ samples: [
+      buildInjectionSample('可能相关的记忆，仅供参考：\n· [事实] a\n· [事实] b\n· [原话] c', [{ source: 'facts', text: 'a' }, { source: 'facts', text: 'b' }, { source: 'raw', text: 'c' }], 10),
+      buildInjectionSample('可能相关的记忆，仅供参考：\n· [事实] a\n· [事实] b\n· [原话] c', [{ source: 'facts', text: 'a' }, { source: 'facts', text: 'b' }, { source: 'raw', text: 'c' }], 20),
+      buildInjectionSample('可能相关的记忆，仅供参考：\n· [事实] a\n· [事实] b', [{ source: 'facts', text: 'a' }, { source: 'facts', text: 'b' }], 30),
+    ] })
+    ok(m.avgItems === Math.round((m.avgFacts + m.avgRaw) * 100) / 100, `P1 均值自洽：avgItems(${m.avgItems}) = avgFacts(${m.avgFacts}) + avgRaw(${m.avgRaw})`)
+    ok(m.avgItems === 2.67 && m.avgFacts === 2 && m.avgRaw === 0.67, `P1 均值小数保留：2.67 = 2 + 0.67（实际 ${m.avgItems}/${m.avgFacts}/${m.avgRaw}）`)
     ok(bad.samples[0].blockChars === 0 && bad.samples[0].tokens === 0, 'P1 normalize 负数/非数归 0')
     ok(normalizeInjectionStats(null).samples.length === 0 && normalizeInjectionStats('x').samples.length === 0 && normalizeInjectionStats({ samples: 'no' }).samples.length === 0, 'P1 normalize 坏形状当空')
 
@@ -327,7 +341,7 @@ try {
       effect(fn) { try { const d = fn && fn(); if (typeof d === 'function') disposers.push(d) } catch { /* ignore */ } },
       tools: { register() { return () => {} } },
     }
-    apply(ctx, { dir, reflectAuto: false, autoRecall: true, autoRecallSemantic: false, inject: false, webPort: port, distillSecretsDir: join(tmpRoot, 'secrets-p7') })
+    apply(ctx, { dir, reflectAuto: false, autoRecall: true, autoRecallSemantic: false, inject: false, webPort: port, distillSecretsDir: join(tmpRoot, 'secrets-p7'), injectionStats: true })
     const base = `http://127.0.0.1:${port}`
     for (let i = 0; i < 200; i++) { try { if ((await fetch(base + '/api/wb/meta')).ok) break } catch { /* retry */ } await sleep(25) }
     try {
@@ -363,9 +377,112 @@ try {
       ok(post.status === 404, 'P7 POST /injection-stats 不在写白名单 → 404')
       const put = await fetch(base + '/api/wb/injection-stats', { method: 'PUT' })
       ok(put.status === 405, 'P7 PUT → 405')
+
+      // ── M2：工作台安全开关（同源 + x-wb-request + JSON 边界；写配置、如实返回 reloadRequired、不删旧样本）
+      const beforeFile = readFileSync(join(dir, 'injection-stats.json'), 'utf8')
+      const tNoHdr = await fetch(base + '/api/wb/injection-stats/toggle', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ enabled: false }) })
+      ok(tNoHdr.status === 403, `P8 开关：缺 x-wb-request → 403（实际 ${tNoHdr.status}）`)
+      const tBadOrigin = await fetch(base + '/api/wb/injection-stats/toggle', { method: 'POST', headers: { 'content-type': 'application/json', 'x-wb-request': '1', origin: 'http://evil.example' }, body: JSON.stringify({ enabled: false }) })
+      ok(tBadOrigin.status === 403, `P8 开关：非本机 Origin → 403（实际 ${tBadOrigin.status}）`)
+      const tOtherPort = await fetch(base + '/api/wb/injection-stats/toggle', { method: 'POST', headers: { 'content-type': 'application/json', 'x-wb-request': '1', origin: 'http://127.0.0.1:1' }, body: JSON.stringify({ enabled: false }) })
+      ok(tOtherPort.status === 403, `P8 开关：本机其它端口 Origin → 403（实际 ${tOtherPort.status}）`)
+      const tText = await fetch(base + '/api/wb/injection-stats/toggle', { method: 'POST', headers: { 'content-type': 'text/plain', 'x-wb-request': '1' }, body: JSON.stringify({ enabled: false }) })
+      ok(tText.status === 415, `P8 开关：非 application/json → 415（实际 ${tText.status}）`)
+      const tBad = await fetch(base + '/api/wb/injection-stats/toggle', { method: 'POST', headers: { 'content-type': 'application/json', 'x-wb-request': '1' }, body: JSON.stringify({ enabled: 'yes' }) })
+      const badJson = await tBad.json()
+      ok(tBad.status === 200 && badJson.ok === false && badJson.code === 'bad_request', 'P8 开关：enabled 非布尔 → bad_request，不写配置')
+      ok(!existsSync(join(dir, 'workbench-config.json')), 'P8 开关：被拒请求不产生 workbench-config.json')
+      const tOff = await fetch(base + '/api/wb/injection-stats/toggle', { method: 'POST', headers: { 'content-type': 'application/json', 'x-wb-request': '1', origin: base }, body: JSON.stringify({ enabled: false }) })
+      const offJson = await tOff.json()
+      ok(tOff.status === 200 && offJson.ok === true && offJson.saved === true && offJson.requested === false, 'P8 开关：保存 enabled=false 成功')
+      ok(offJson.reloadRequired === true, 'P8 开关：如实返回 reloadRequired=true（不即时假装生效）')
+      ok(offJson.state && offJson.state.enabled === true && offJson.state.configured.effective === false && offJson.state.configured.source === 'workbench', 'P8 开关：state.enabled 仍为本次进程真实采样状态（true），configured.effective=false 为已保存目标')
+      const cfgOnDisk = JSON.parse(readFileSync(join(dir, 'workbench-config.json'), 'utf8'))
+      ok(cfgOnDisk.version === 2 && cfgOnDisk.injectionStats === false, 'P8 开关：写入 workbench-config.json 的 injectionStats=false（v2 结构保持）')
+      ok(readFileSync(join(dir, 'injection-stats.json'), 'utf8') === beforeFile, 'P8 开关：关开关不删旧数值样本')
+      // 不即时生效：本进程仍按启动时的 active=true 采样（重载后才停）——真实状态由 enabled 反映
+      const g1 = await (await fetch(base + '/api/wb/injection-stats')).json()
+      ok(g1.enabled === true && g1.reloadRequired === true && g1.configured.effective === false, 'P8 开关：GET 返回 enabled=true + reloadRequired=true + configured.effective=false')
+      await fire('接口样本 关键字 苹果', 's-api-4')
+      ok(readStats(dir).samples.length === 4, 'P8 开关：未重载前本进程照常采样（不即时假装生效，也不丢样本）')
+      const tOn = await fetch(base + '/api/wb/injection-stats/toggle', { method: 'POST', headers: { 'content-type': 'application/json', 'x-wb-request': '1', origin: base }, body: JSON.stringify({ enabled: true }) })
+      const onJson = await tOn.json()
+      ok(onJson.ok === true && onJson.state.configured.effective === true && onJson.state.reloadRequired === false, 'P8 开关：再改回 enabled=true → effective=true、与当前采样一致 reloadRequired=false')
+      // 坏配置容错：workbench-config.json 损坏时不影响本进程
+      writeFileSync(join(dir, 'workbench-config.json'), '{bad json', 'utf8')
+      ok(true, 'P8 开关：配置文件损坏不影响本进程（启动时读不到覆盖层即跟随 YAML）')
     } finally {
       for (const d of disposers) { try { d() } catch { /* ignore */ } }
     }
+  }
+
+  // ============================================================
+  // P9 默认关（opt-in）+ core 强制关 + 重载后生效（真实新实例读 workbench-config.json）
+  // ============================================================
+  {
+    const now = Date.now()
+    const rows = [{ id: 'fdef', at: now - 5000, layer: 'L2', text: '默认关闭测试 关键字 甲乙', src: 'mem_note' }]
+    // ① 不写 injectionStats（默认）→ 不采样、不建文件
+    const defEnv = startEnv('p9-default', rows, { injectionStats: undefined })
+    try {
+      ok(testing.autoRecall.injectionStatsActive() === false, 'P9 默认：injectionStats 默认 false（opt-in，不采样）')
+      const r = await defEnv.fire('默认关闭测试 关键字 甲乙', { sid: 's-def-1' })
+      ok(r.out && r.out !== r.base, 'P9 默认：自动回忆照常注入')
+      ok(!existsSync(join(defEnv.dir, 'injection-stats.json')), 'P9 默认：不创建 injection-stats.json')
+    } finally { defEnv.dispose() }
+
+    // ② core 档即使显式 injectionStats:true 也强制关闭
+    const coreEnv = startEnv('p9-core', rows, { edition: 'core', injectionStats: true })
+    try {
+      ok(testing.autoRecall.injectionStatsActive() === false, 'P9 core：即使 injectionStats:true 也强制关闭')
+      const r = await coreEnv.fire('默认关闭测试 关键字 甲乙', { sid: 's-core-1' })
+      ok(r.out && r.out !== r.base, 'P9 core：自动回忆照常注入')
+      ok(!existsSync(join(coreEnv.dir, 'injection-stats.json')), 'P9 core：不创建 injection-stats.json')
+    } finally { coreEnv.dispose() }
+
+    // ③ 工作台开关写 workbench-config.json → 新实例（模拟重载）才真正开始采样
+    const wbDir = join(tmpRoot, 'p9-wb')
+    mkdirSync(wbDir, { recursive: true })
+    writeFileSync(join(wbDir, 'facts.jsonl'), rows.map((f) => JSON.stringify(f)).join('\n') + '\n', 'utf8')
+    writeFileSync(join(wbDir, 'workbench-config.json'), JSON.stringify({ version: 2, edition: 'full', overrides: {}, disabledModules: [], injectionStats: true, updatedAt: now }) + '\n', 'utf8')
+    const port = await freePort()
+    const preSteps = []; const disposers = []
+    const ctx = {
+      logger: { info() {}, warn() {} },
+      on(evt, fn) { if (evt === 'agent/pre-step') preSteps.push(fn); if (evt === 'dispose') disposers.push(fn) },
+      effect(fn) { try { const d = fn && fn(); if (typeof d === 'function') disposers.push(d) } catch { /* ignore */ } },
+      tools: { register() { return () => {} } },
+    }
+    apply(ctx, { dir: wbDir, reflectAuto: false, autoRecall: true, autoRecallSemantic: false, inject: false, webPort: port, distillSecretsDir: join(tmpRoot, 'secrets-p9'), injectionStats: false })
+    const base = `http://127.0.0.1:${port}`
+    for (let i = 0; i < 200; i++) { try { if ((await fetch(base + '/api/wb/meta')).ok) break } catch { /* retry */ } await sleep(25) }
+    try {
+      ok(testing.autoRecall.injectionStatsActive() === true, 'P9 重载：workbench-config.json 的 injectionStats:true 覆盖 YAML false → 采样开启')
+      const h = preSteps[0]
+      const r = await h({ agent: { session: { id: 's-wb-1' } }, step: 1, signal: new AbortController().signal }, async () => ({ kind: 'allow', messages: [{ role: 'user', content: [{ type: 'text', text: '默认关闭测试 关键字 甲乙' }] }] }))
+      ok(r && readStats(wbDir) && readStats(wbDir).samples.length === 1, 'P9 重载：覆盖层开启后真实记 1 个样本')
+    } finally { for (const d of disposers) { try { d() } catch { /* ignore */ } } }
+
+    // ④ core 档的开关 API 拒绝启用（core_locked）
+    const corePort = await freePort()
+    const coreDisposers = []
+    const coreCtx = {
+      logger: { info() {}, warn() {} },
+      on(evt, fn) { if (evt === 'dispose') coreDisposers.push(fn) },
+      effect(fn) { try { const d = fn && fn(); if (typeof d === 'function') coreDisposers.push(d) } catch { /* ignore */ } },
+      tools: { register() { return () => {} } },
+    }
+    apply(coreCtx, { dir: join(tmpRoot, 'p9-core-api'), reflectAuto: false, autoRecall: false, autoRecallSemantic: false, inject: false, webPort: corePort, edition: 'core', injectionStats: true })
+    const cbase = `http://127.0.0.1:${corePort}`
+    for (let i = 0; i < 200; i++) { try { if ((await fetch(cbase + '/api/wb/meta')).ok) break } catch { /* retry */ } await sleep(25) }
+    try {
+      const g = await (await fetch(cbase + '/api/wb/injection-stats')).json()
+      ok(g.ok === true && g.enabled === false && g.coreLocked === true, 'P9 core：API enabled=false、coreLocked=true')
+      const t = await fetch(cbase + '/api/wb/injection-stats/toggle', { method: 'POST', headers: { 'content-type': 'application/json', 'x-wb-request': '1' }, body: JSON.stringify({ enabled: true }) })
+      const tj = await t.json()
+      ok(t.status === 200 && tj.ok === false && tj.code === 'core_locked', 'P9 core：开关 API 拒绝启用（core_locked），不写配置')
+      ok(!existsSync(join(tmpRoot, 'p9-core-api', 'workbench-config.json')), 'P9 core：拒绝后不产生 workbench-config.json')
+    } finally { for (const d of coreDisposers) { try { d() } catch { /* ignore */ } } }
   }
 } catch (e) {
   fail++

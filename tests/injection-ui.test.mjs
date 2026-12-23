@@ -104,7 +104,7 @@ try {
       tools: { register(def) { tools.set(def.name, def); return () => { tools.delete(def.name) } } },
     }
     const webPort = await freePort()
-    apply(ctx, { dir, reflectAuto: false, autoRecall: true, autoRecallSemantic: false, inject: false, webPort, distillSecretsDir: join(tmpRoot, 'secrets') })
+    apply(ctx, { dir, reflectAuto: false, autoRecall: true, autoRecallSemantic: false, inject: false, webPort, distillSecretsDir: join(tmpRoot, 'secrets'), injectionStats: true })
     const base = `http://127.0.0.1:${webPort}`
     let up = false
     for (let i = 0; i < 100; i++) {
@@ -187,6 +187,8 @@ try {
           tag: (ic.querySelector('.inject-exp-tag') || {}).textContent || '',
           foot: (ic.querySelector('.inject-foot') || {}).textContent || '',
           btnsNoName: [...ic.querySelectorAll('button')].filter((b) => !b.textContent.trim() && !b.getAttribute('aria-label')).length,
+          toggleBtn: (ic.querySelector('#injectToggleBtn') || {}).textContent || '',
+          toggleHint: (ic.querySelector('.inject-toggle-row') || {}).textContent || '',
         };
       })()`)
       ok(empty.recall >= 0 && empty.inject === empty.recall + 1 && empty.more > empty.inject, `注入卡位于最近回忆记录之后、more-status 之前（${empty.recall} < ${empty.inject} < ${empty.more}）`)
@@ -195,6 +197,8 @@ try {
       ok(empty.title.includes('注入占用') && empty.title.includes('召回概览') && empty.tag === '实验功能', '标题与「实验功能」标签')
       ok(empty.foot.includes('不存注入正文') && empty.foot.includes('不联网'), '卡脚说明只存数字、不联网')
       ok(empty.btnsNoName === 0, '卡内无不可读按钮')
+      ok(empty.toggleBtn === '停止采样（需重载生效）', `卡上有采样开关按钮（实际：${empty.toggleBtn}）`)
+      ok(empty.toggleHint.includes('采样中'), '开关行写明当前采样中')
 
       // 2. 产生真实样本：4 次命中 + 2 次空召回
       await fire('发布窗口 回滚脚本', 'ui-s1')
@@ -226,9 +230,11 @@ try {
           isEmpty: !!ic.querySelector('.inject-empty'),
           bigs,
           chips: [...ic.querySelectorAll('.inject-meta .recall-sum-chip b')].map((x) => x.textContent),
-          metaNote: (ic.querySelector('.inject-meta .recall-sum-note') || {}).textContent || '',
+          metaText: (ic.querySelector('.inject-meta') || {}).textContent || '',
           bars: ic.querySelectorAll('.inject-bar').length,
-          emptyBars: ic.querySelectorAll('.inject-bar.empty').length,
+          emptyBars: ic.querySelectorAll('.inject-bar.is-empty').length,
+          hitBarGeom: [...ic.querySelectorAll('.inject-bar:not(.is-empty)')].map((b) => { const r = b.getBoundingClientRect(); return { w: Math.round(r.width * 10) / 10, h: Math.round(r.height * 10) / 10 } }),
+          emptyBarGeom: [...ic.querySelectorAll('.inject-bar.is-empty')].map((b) => { const r = b.getBoundingClientRect(); return { w: Math.round(r.width * 10) / 10, h: Math.round(r.height * 10) / 10, pad: getComputedStyle(b).padding } }),
           barTitles: [...ic.querySelectorAll('.inject-bar')].map((b) => b.title),
           trendFoot: (ic.querySelector('.inject-trend-foot') || {}).textContent || '',
           foot: (ic.querySelector('.inject-foot') || {}).textContent || '',
@@ -239,16 +245,26 @@ try {
       ok(filled.isEmpty === false && filled.bigs.length === 4, '有样本：渲染 4 个大数字卡')
       ok(filled.bigs[0].num === fmt(api.hits) && filled.bigs[0].sub.includes(`共评估 ${fmt(api.attempts)} 次`), `大数字① 实际自动注入 = ${fmt(api.hits)} 次（实际 ${filled.bigs[0].num}）`)
       const rateTxt = (api.hitRate * 100 >= 100 ? Math.round(api.hitRate * 100) : Math.round(api.hitRate * 1000) / 10) + '%'
-      ok(filled.bigs[1].num === rateTxt, `大数字② 召回命中率 = ${rateTxt}（实际 ${filled.bigs[1].num}）`)
+      ok(filled.bigs[1].lbl === '自动注入率', `大数字② 改名为「自动注入率」（实际 ${filled.bigs[1].lbl}）`)
+      ok(filled.bigs[1].num === rateTxt, `大数字② 自动注入率 = ${rateTxt}（实际 ${filled.bigs[1].num}）`)
+      ok(filled.bigs[1].sub.includes('同会话已注入过的条目不重复注入') && filled.bigs[1].sub.includes('记为未注入'), '大数字② 副行说明同会话去重口径（不是检索成功率）')
       ok(filled.bigs[2].num === fmt(api.avgBlockChars) && filled.bigs[2].unit === '字符', `大数字③ 每次注入块 = ${fmt(api.avgBlockChars)} 字符（实际 ${filled.bigs[2].num} ${filled.bigs[2].unit}）`)
       ok(filled.bigs[3].num === fmt(api.avgTokens) && filled.bigs[3].unit === 'token', `大数字④ 每次估算 token ≈ ${fmt(api.avgTokens)}（实际 ${filled.bigs[3].num} ${filled.bigs[3].unit}）`)
-      ok(filled.bigs[3].sub.includes('最近一次') && filled.bigs[3].sub.includes(fmt(api.lastTokens)), 'token 卡给出最近一次估算值')
-      ok(filled.chips.join(',') === `6,${api.hits},${api.empty}`, `口径行 chips：窗口 6 / 命中 4 / 空召回 2（实际 ${filled.chips.join(',')}）`)
-      ok(filled.metaNote.includes('统计起始') && filled.metaNote.includes('最近'), '口径行给出统计起始时间与最近样本时间')
-      ok(filled.bars === 6 && filled.emptyBars === 2, `趋势 6 根柱（其中空召回 2 根空心，实际 ${filled.bars}/${filled.emptyBars}）`)
-      ok(filled.barTitles.some((t) => t.includes('空召回（未注入）')) && filled.barTitles.some((t) => t.includes('字符') && t.includes('token')), '趋势柱 title 带字符数/估算 token/空召回说明')
+      ok(filled.bigs[3].sub.includes('最近一次注入') && filled.bigs[3].sub.includes(fmt(api.lastTokens)), 'token 卡写明「最近一次注入」（L5）')
+      ok(filled.chips.join(',') === `6,${api.hits},${api.empty}`, `口径行 chips：窗口 6 / 命中注入 4 / 未注入 2（实际 ${filled.chips.join(',')}）`)
+      ok(filled.metaText.includes('窗口起始') && filled.metaText.includes('最近'), '口径行给出窗口起始时间与最近样本时间（L8：不是「统计起始」）')
+      ok(!filled.metaText.includes('统计起始'), '口径行不再写容易误解的「统计起始」')
+      ok(filled.bars === 6 && filled.emptyBars === 2, `趋势 6 根柱（其中未注入 2 根空心，实际 ${filled.bars}/${filled.emptyBars}）`)
+      // M1：真实浏览器几何断言——空召回柱高度 <= 8px 且宽度与命中柱一致（<= 18px），不能比命中柱还高
+      ok(filled.emptyBarGeom.every((g) => g.h <= 8), `M1 空召回柱高度 <= 8px（实际 ${JSON.stringify(filled.emptyBarGeom.map((g) => g.h))}）`)
+      ok(filled.emptyBarGeom.every((g) => g.w <= 18 && g.pad === '0px'), `M1 空召回柱宽度 <= 18px 且无 padding 撑高（实际 ${JSON.stringify(filled.emptyBarGeom.map((g) => [g.w, g.pad]))}）`)
+      ok(filled.hitBarGeom.every((g) => g.h > filled.emptyBarGeom[0].h), `M1 命中柱高度明显高于空召回柱（命中 ${JSON.stringify(filled.hitBarGeom.map((g) => g.h))} vs 空 ${filled.emptyBarGeom[0].h}）`)
+      ok(filled.barTitles.some((t) => t.includes('未注入（空召回）')) && filled.barTitles.some((t) => t.includes('字符') && t.includes('token')), '趋势柱 title 带字符数/估算 token/未注入说明')
       ok(filled.trendFoot.includes('范围') && filled.trendFoot.includes('平均每次命中注入'), '趋势脚注给出范围与平均条数')
+      // L4：均值脚注用小数（不再四舍五入成 3 条 = 2 + 0）
+      ok(filled.trendFoot.includes('条（事实') && !/注入 \d+ 条（事实 \d+ \/ 原话 \d+）/.test(filled.trendFoot.replace(/\d+\.\d+/g, 'X')), 'L4 趋势脚注的条数用小数格式（不自相矛盾）')
       ok(filled.foot.includes('不含用户手调 mem_recall') && filled.foot.includes('不是真实 tokenizer') && filled.foot.includes('不等于计费'), '卡脚写明口径与「估算、非账单」')
+      ok(filled.foot.includes('自动注入率') && filled.foot.includes('同会话已注入过的条目不重复注入'), '卡脚写明自动注入率口径与去重说明')
       ok(!filled.text.includes('发布窗口') && !filled.text.includes('回滚脚本'), '卡片不展示任何注入正文/查询内容')
 
       // 3. 1280 / 360 无溢出 + 对比度
@@ -262,6 +278,23 @@ try {
       ok(o360.docScrollW <= o360.vw + 1 && o360.offenders.length === 0, `360 宽无横向溢出（doc ${o360.docScrollW}/${o360.vw} ${o360.offenders.join(',')}）`)
       const c360 = await evalJs(CONTRAST)
       ok(Array.isArray(c360) && c360.length === 0, `360 宽注入卡对比度 0 违规（${JSON.stringify(c360).slice(0, 300)}）`)
+
+      // 4) 卡上开关：点击 → 写 workbench-config.json、如实提示需重载、旧样本保留（L9 chip）
+      const clicked = await evalJs(`(async () => {
+        const b = document.querySelector('#injectToggleBtn'); if (!b) return { ok: false };
+        b.click();
+        for (let i = 0; i < 60; i++) { await new Promise((r) => setTimeout(r, 100)); const m = document.querySelector('.inject-toggle-msg'); if (m && !m.hidden && m.textContent.includes('已保存')) return { ok: true, msg: m.textContent }; }
+        return { ok: false, msg: (document.querySelector('.inject-toggle-msg') || {}).textContent || '' };
+      })()`)
+      ok(clicked.ok === true && clicked.msg.includes('重载宿主后生效') && clicked.msg.includes('旧样本保留'), `UI 开关：点击后如实提示需重载且旧样本保留（${String(clicked.msg || '').slice(0, 60)}）`)
+      const cfgAfterClick = JSON.parse(readFileSync(join(dir, 'workbench-config.json'), 'utf8'))
+      ok(cfgAfterClick.injectionStats === false, 'UI 开关：真实写入 workbench-config.json 的 injectionStats=false')
+      await load()
+      const afterOff = await evalJs(`(() => {
+        const ic = document.querySelector('.inject-card');
+        return { chips: [...ic.querySelectorAll('.inject-meta .recall-sum-chip')].map((x) => x.textContent), bars: ic.querySelectorAll('.inject-bar').length, btn: (ic.querySelector('#injectToggleBtn') || {}).textContent || '' };
+      })()`)
+      ok(afterOff.bars === 6 && afterOff.chips.some((c) => c.includes('已保存关闭') && c.includes('需重载宿主生效') && c.includes('旧样本保留')), '已保存关闭（未重载）：旧样本仍展示，口径行提示「已保存关闭 · 需重载宿主生效（旧样本保留）」')
 
       await sleep(300)
       ok(consoleErrors.length === 0, `页面无 console error（${consoleErrors.length}）${consoleErrors.length ? '：' + consoleErrors[0].slice(0, 200) : ''}`)
