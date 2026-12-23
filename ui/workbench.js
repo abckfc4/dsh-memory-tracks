@@ -187,6 +187,7 @@
     telescope: [['path', { d: 'M3.5 14.5l11-8 3 4.2-11 8z' }], ['path', { d: 'M14.5 6.5l3.2-2.2 2 2.8-2.6 2.2' }], ['path', { d: 'M9.5 13.5l-1 6.5' }], ['path', { d: 'M9.5 13.5l4.2 5.5' }], ['circle', { cx: 17.6, cy: 5.2, r: 0.9, fill: 'currentColor', stroke: 'none' }]],
     receipt: [['path', { d: 'M6 3.5h12v17l-3-1.8-3 1.8-3-1.8-3 1.8z' }], ['path', { d: 'M9 8.2h6M9 11.6h6M9 15h3.6' }]],
     broom: [['path', { d: 'M14.5 3.5l6 6' }], ['path', { d: 'M13.4 9.2l1.4-1.4 1.4 1.4-6.2 6.2H7l-.8 3.1-2.7.9.9-2.7 3.1-.8z' }]],
+    gauge: [['path', { d: 'M4 16.5a8 8 0 1 1 16 0' }], ['path', { d: 'M12 16.5l4.2-5.2' }], ['circle', { cx: 12, cy: 16.5, r: 1.5, fill: 'currentColor', stroke: 'none' }], ['path', { d: 'M4 16.5h2.4M17.6 16.5H20M12 6.5v2' }]],
   };
   function icon(name, size, cls) {
     const defs = ICON_DEFS[name] || ICON_DEFS.sparkle;
@@ -813,12 +814,111 @@
     return box;
   }
 
+  // ── 自动注入占用 / 召回概览（实验功能，只读）：自动回忆每次塞进上下文的真实体积与命中情况
+  //   数据来自 /api/wb/injection-stats（agent/pre-step 自动回忆的本地数值聚合，无正文/查询/事实 id）。
+  //   口径：只统计自动注入（不含用户手调 mem_recall）；token 为本地确定性估算，不是账单。
+  const injNum = (v) => { const n = Number(v); return Number.isFinite(n) ? Math.round(n).toLocaleString('zh-CN') : '0' }
+  const injPct = (v) => {
+    const n = Number(v)
+    if (!Number.isFinite(n)) return '—'
+    return (n * 100 >= 100 ? Math.round(n * 100) : Math.round(n * 1000) / 10) + '%'
+  }
+  function injectionStatsCard(data) {
+    const d = data && typeof data === 'object' ? data : {}
+    const sampled = d.sampled === true && (Number(d.window) || 0) > 0
+    const box = el('div', { class: 'card inject-card' });
+    const headBtns = el('div', { class: 'inject-head-tag' }, el('span', { class: 'inject-exp-tag' }, '实验功能'));
+    box.appendChild(el('h2', { class: 'card-title' },
+      icon('gauge', 18),
+      '注入占用 · 召回概览',
+      el('span', { class: 'hint' }, '每次自动回忆塞进上下文的真实体积与命中情况 · 仅本地估算，不是账单'),
+      headBtns,
+    ));
+
+    if (!sampled) {
+      box.appendChild(el('div', { class: 'inject-empty' },
+        tuantuan(46, 'empty-art'),
+        el('div', null,
+          el('strong', null, '还没有自动注入样本'),
+          el('div', { class: 'muted' }, d.enabled === false
+            ? '自动注入占用统计当前被关闭（配置 injectionStats:false）；打开后会在本机记下每次自动回忆的数值样本。'
+            : '开启自动回忆后，每在对话里说一句需要回忆的话（自动塞入一段记忆），这里就会记下它的体积与命中情况；还没发生时不显示 0 以免误导。'),
+        ),
+      ));
+      box.appendChild(el('div', { class: 'inject-foot' },
+        icon('shield', 13),
+        '只在本机数据目录记数值（条数 / 字符数 / 字节数 / 估算 token / 时间），不存注入正文、原始查询或事实 id，不联网、不调模型。',
+      ));
+      return box;
+    }
+
+    // 顶部口径行
+    box.appendChild(el('div', { class: 'inject-meta' },
+      el('span', { class: 'recall-sum-chip' }, icon('telescope', 14), '滚动窗口最近 ', el('b', null, String(d.window || 0)), ` / ${String(d.max || 120)} 次自动回忆评估`),
+      el('span', { class: 'recall-sum-chip ok' }, icon('check', 14), '命中 ', el('b', null, String(d.hits || 0)), ' 次'),
+      el('span', { class: 'recall-sum-chip miss' }, icon('x', 14), '空召回 ', el('b', null, String(d.empty || 0)), ' 次'),
+      el('span', { class: 'recall-sum-note' }, d.since ? `统计起始 ${fmtTime(d.since)} · 最近 ${fmtAgo(d.until)}` : ''),
+    ));
+
+    // 四个大数字
+    const big = (label, num, unit, sub) => el('div', { class: 'inject-big' },
+      el('div', { class: 'inject-big-lbl' }, label),
+      el('div', { class: 'inject-big-num' }, el('b', null, num), unit ? el('span', { class: 'inject-big-unit' }, unit) : null),
+      el('div', { class: 'inject-big-sub' }, sub || ''),
+    );
+    box.appendChild(el('div', { class: 'inject-grid', role: 'group', 'aria-label': '自动注入占用概览' },
+      big('实际自动注入', injNum(d.hits), '次', `共评估 ${injNum(d.attempts)} 次 · 空召回 ${injNum(d.empty)} 次`),
+      big('召回命中率', injPct(d.hitRate), '', `有注入的轮次占评估轮次之比（${injNum(d.hits)}/${injNum(d.attempts)}）`),
+      big('每次注入块', injNum(d.avgBlockChars), '字符', `≈ ${injNum(d.avgBlockBytes)} 字节 · 纯正文 ${injNum(d.avgBodyChars)} 字符`),
+      big('每次估算 token', injNum(d.avgTokens), 'token', `约数（本地估算）· 最近一次约 ${injNum(d.lastTokens)} token`),
+    ));
+
+    // 趋势：最近样本的注入块字符数（空心 = 空召回）
+    const trend = Array.isArray(d.trend) ? d.trend.slice(-30) : []
+    if (trend.length) {
+      const maxC = Math.max(1, ...trend.map((t) => Number(t.blockChars) || 0))
+      const bars = el('div', { class: 'inject-trend', role: 'img', 'aria-label': `最近 ${trend.length} 次自动回忆的注入块字符数` });
+      for (const t of trend) {
+        const chars = Number(t.blockChars) || 0
+        const items = Number(t.items) || 0
+        const h = items > 0 ? Math.max(8, Math.round((chars / maxC) * 100)) : 6
+        const tip = `${fmtTime(t.at)} · ${items > 0 ? `${items} 条 · ${injNum(chars)} 字符 · 约 ${injNum(t.tokens)} token` : '空召回（未注入）'}`
+        bars.appendChild(el('span', {
+          class: 'inject-bar' + (items > 0 ? '' : ' empty'),
+          title: tip,
+          style: { height: `${h}%` },
+        }));
+      }
+      box.appendChild(el('div', { class: 'inject-trend-wrap' },
+        el('div', { class: 'inject-trend-head' },
+          el('span', null, '最近样本 · 注入块字符数'),
+          el('span', { class: 'inject-trend-legend' },
+            el('i', { class: 'inject-dot solid', 'aria-hidden': 'true' }), '命中注入 ',
+            el('i', { class: 'inject-dot hollow', 'aria-hidden': 'true' }), '空召回',
+          ),
+        ),
+        bars,
+        el('div', { class: 'inject-trend-foot' },
+          `范围 ${injNum(d.minBlockChars)} – ${injNum(d.maxBlockChars)} 字符 · 平均每次命中注入 ${injNum(d.avgItems)} 条（事实 ${injNum(d.avgFacts)} / 原话 ${injNum(d.avgRaw)}）`,
+        ),
+      ));
+    }
+
+    box.appendChild(el('div', { class: 'inject-foot' },
+      icon('shield', 13),
+      '口径：只统计自动回忆真正注入的那段记忆（含首行提示与「· [事实]/[原话]」轻量标签，不含压缩摘要、用户输入或模型输出），不含用户手调 mem_recall。'
+      + 'token 为本地估算（CJK 每字约 1、其余字符每 4 个约 1），不是真实 tokenizer，也不等于计费。只存数字，不存正文、查询或事实 id，不联网。',
+    ));
+    return box;
+  }
+
   async function renderOverview(seq) {
-    const [ov, graph, dist, receipts] = await Promise.all([
+    const [ov, graph, dist, receipts, injectStats] = await Promise.all([
       apiGet('overview'),
       apiGet('graph?facts=28').catch(() => null),
       apiGet('distill').catch(() => null),
       apiGet('recall/receipts?limit=8').catch(() => null),
+      apiGet('injection-stats').catch(() => null),
     ]);
     if (!alive(seq)) return;
     const nodes = [];
@@ -846,6 +946,8 @@
     nodes.push(echoCard(ov.echo || null, ov.recentFacts || []));
     // 最近回忆记录：接在旧日回声之后、系统体检之前；接口失败也给出安静空态，不打断总览。
     nodes.push(recallReceiptsCard(receipts || { receipts: [], total: 0, stats: { ok: 0, miss: 0 } }, seq));
+    // 自动注入占用 / 召回概览（实验功能）：在最近回忆记录之后、系统体检之前；接口失败时给安静空态，不打断总览。
+    nodes.push(injectionStatsCard(injectStats || {}));
     nodes.push(moreStatusCard(ov));
 
     swap(seq, nodes);

@@ -43,6 +43,10 @@ import {
   sanitizePreview, factClass,
 } from './lib/recall-receipts.mjs'
 import {
+  STATS_MAX as INJECTION_STATS_MAX, buildInjectionSample, normalizeInjectionStats,
+  appendInjectionSample, computeInjectionStats, estimateTokens,
+} from './lib/injection-stats.mjs'
+import {
   chatCompletion, testConnection as testDistillConnection, normalizeProvider, PROVIDERS as DISTILL_PROVIDERS,
   normalizeBaseUrl, isLoopbackHost,
 } from './lib/distill-provider.mjs'
@@ -183,6 +187,8 @@ function resolveConfig(raw) {
     autoRecallModelCache: str(o.autoRecallModelCache, ''),
     // 可选语义运行库（@huggingface/transformers）安装目录；默认 <dir>/semantic-runtime，由 scripts/semantic-setup.mjs 准备
     autoRecallRuntimeDir: str(o.autoRecallRuntimeDir, ''),
+    // 实验功能：自动注入占用/召回概览的本地只读统计（只记数字，不记正文/查询/事实 id；默认开启，仅本地小文件）
+    injectionStats: o.injectionStats !== false,
     // ---- 反思（0.9.11）：本地规则报告 + 游标留档 + 空闲调度
     reflectAuto: o.reflectAuto !== false,
     reflectIdleMinutes: Math.max(0.001, Number(o.reflectIdleMinutes ?? 15)),
@@ -489,6 +495,8 @@ export function apply(ctx, rawConfig) {
   // 「最近回忆记录」回执：只存最近 RECEIPT_MAX 条轻量回执（时间/查询摘要/事实 id + 截断标题快照/票状态）。
   // 不存原话全文、不联网、不发模型；清空回执只清这个文件，不动 facts-usage.json 里已学的排序权重。
   const receiptsFile = join(cfg.dir, 'recall-receipts.json')
+  // 自动注入占用统计：只记最近 INJECTION_STATS_MAX 次自动回忆评估的数值样本（无正文/查询/id），有界小文件。
+  const injectionStatsFile = join(cfg.dir, 'injection-stats.json')
   const alertsFileEarly = join(cfg.dir, 'alerts.jsonl')
   // 自动整理真实日志（工作台「自动整理」页只读展示）：只记录真实发生的合并/取代/补出处/跳过/失败与耗时。
   const organizeLogFile = join(cfg.dir, 'organize-log.jsonl')
@@ -1876,10 +1884,37 @@ function cleanDebtText(raw) {
     return lines.join('\n')
   }
 
+  // ---- 自动注入占用统计（injection-stats.json，实验功能：只读展示，不做三档预算）
+  //   只在 agent/pre-step 自动回忆真正跑完一次本地检索后记一个数值样本（命中或空召回都记一次）；
+  //   被跳过的短句/寒暄（shouldSkipAutoQuery）、step>1、被拒绝/中止的步、以及用户手调 mem_recall 都不算。
+  //   只存数字与时间戳（条数/字符数/字节数/估算 token/时间），不存注入正文、原始查询、事实 id/标题。
+  //   读-改-写放在跨进程写锁里；坏文件当空重来；任何读写失败都静默忽略，绝不影响自动回忆本身。
+  const loadInjectionStats = () => {
+    try {
+      if (!existsSync(injectionStatsFile)) return normalizeInjectionStats(null)
+      let obj = null
+      try { obj = JSON.parse(readFileSync(injectionStatsFile, 'utf8')) } catch { obj = null }
+      return normalizeInjectionStats(obj)
+    } catch { return normalizeInjectionStats(null) }
+  }
+  const recordInjectionSample = (blockText, hits) => {
+    if (!cfg.injectionStats) return
+    try {
+      const sample = buildInjectionSample(blockText, hits)
+      withFileLock(cfg.dir, () => {
+        const next = appendInjectionSample(loadInjectionStats(), sample)
+        atomicWrite(injectionStatsFile, JSON.stringify(next) + '\n')
+      })
+    } catch { /* 统计写不出不影响自动回忆 */ }
+  }
+
   testing.autoRecall = {
     find: findAutoRecall,
     skip: shouldSkipAutoQuery,
     render: renderAutoRecall,
+    loadInjectionStats,
+    injectionStatsView: () => computeInjectionStats(loadInjectionStats()),
+    estimateTokens,
     seenFor: autoSeenFor,
     remember: rememberAutoSeen,
     lastHumanText,
@@ -1907,9 +1942,15 @@ function cleanDebtText(raw) {
           const query = lastHumanText(decision.messages)
           if (shouldSkipAutoQuery(query)) return decision
           const hits = await findAutoRecall(query, sid)
-          if (!hits.length) return decision
+          if (!hits.length) {
+            // 空召回也记一次评估样本（items=0），用于工作台算命中率；不改变返回。
+            recordInjectionSample('', [])
+            return decision
+          }
           const text = renderAutoRecall(hits)
           const msg = makeContextUserMessage(text, name)
+          // 只有真正构造出要注入的那条消息后才记账（每轮第一步只走一次 → 不重复计数）。
+          recordInjectionSample(text, hits)
           rememberAutoSeen(sid, hits.map((h) => h.key))
           return {
             ...decision,
@@ -7495,6 +7536,25 @@ ${rows || '<tr><td colspan="5">还没有有效事实。</td></tr>'}
     return { ok: true, cleared: before, weightsKept: true, note: '只清空了回忆回执；之前点过的「帮上忙 / 没用」已学到的排序权重仍保留在 facts-usage.json，不会被撤销。' }
   }
 
+  // ---- 自动注入占用 / 召回概览（工作台只读 API）
+  //   GET /api/wb/injection-stats : 只返回聚合数字与最近 30 个样本的数值趋势；无样本时 sampled=false。
+  //   不返回任何正文/查询/事实 id；不联网、不发模型。
+  const wbInjectionStats = async () => {
+    let stats
+    try { stats = computeInjectionStats(loadInjectionStats()) } catch { stats = computeInjectionStats(null) }
+    return {
+      enabled: !!cfg.injectionStats,
+      ...stats,
+      // 口径说明随接口返回，前端原样展示（不硬编码数字）
+      method: {
+        chars: 'blockChars 为注入块 UTF-16 字符数，含首行提示与每条「· [事实]/[原话]」标签；bodyChars 为纯记忆正文（不含提示与标签）',
+        bytes: 'blockBytes 为注入块 UTF-8 字节数',
+        tokens: '估算 token：CJK 字每字约 1 token，其余字符每 4 个约 1 token（向上取整）；本地确定性估算，不是真实 tokenizer，也不等于计费',
+        window: `滚动窗口最近 ${INJECTION_STATS_MAX} 次自动回忆评估；含空召回，不含用户手调 mem_recall`,
+      },
+    }
+  }
+
   const wb = createWorkbench({
     uiDir: WB_UI_DIR,
     readFileAsset: wbReadAsset,
@@ -7502,6 +7562,7 @@ ${rows || '<tr><td colspan="5">还没有有效事实。</td></tr>'}
     meta: wbMeta,
     overview: wbOverview,
     echo: wbEcho,
+    injectionStats: wbInjectionStats,
     recallReceipts: wbRecallReceipts,
     recallFeedback: wbRecallFeedback,
     recallClear: wbRecallClear,

@@ -1040,3 +1040,41 @@ table.tbl tr:last-child td { border-bottom: none; }
 @media (prefers-reduced-motion: reduce) {
   .recall-vote:hover { transform: none; }
 }
+
+/* ── 总览：自动注入占用 / 召回概览（实验功能，只读） ───────────── */
+.inject-card { border-left: 4px solid var(--gold); }
+.inject-head-tag { margin-left: auto; display: inline-flex; align-items: center; gap: 6px; }
+.inject-exp-tag { font-size: 11px; font-weight: 600; letter-spacing: .04em; padding: 2px 9px; border-radius: 999px; background-color: var(--warn-soft); border: 1px solid #EBD6A8; color: var(--warn); }
+.inject-empty { display: flex; align-items: center; gap: 12px; padding: 14px 16px; border-radius: var(--radius-sm); border: 1px dashed var(--line-strong); background-color: var(--panel-2); color: var(--text-2); font-size: 13px; }
+.inject-empty .empty-art { flex: none; margin: 0; }
+.inject-empty strong { display: block; color: var(--text); font-size: 14px; margin-bottom: 2px; }
+.inject-meta { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; margin: 0 0 12px; font-size: 12px; color: var(--text-2); }
+.inject-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 10px; }
+.inject-big { padding: 12px 14px; border-radius: var(--radius-sm); background-color: var(--panel-2); border: 1px solid var(--line); min-width: 0; }
+.inject-big-lbl { font-size: 12px; color: var(--text-3); margin-bottom: 4px; }
+.inject-big-num { display: flex; align-items: baseline; gap: 5px; flex-wrap: wrap; }
+.inject-big-num b { font-family: var(--num); font-size: 27px; line-height: 1.1; color: var(--accent-ink); font-variant-numeric: tabular-nums lining-nums; overflow-wrap: anywhere; }
+.inject-big-unit { font-size: 12px; color: var(--text-2); }
+.inject-big-sub { font-size: 11.5px; color: var(--text-3); margin-top: 5px; line-height: 1.5; overflow-wrap: anywhere; }
+.inject-trend-wrap { margin-top: 12px; padding: 12px 14px 10px; border-radius: var(--radius-sm); border: 1px solid var(--line); background-color: var(--panel); }
+.inject-trend-head { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 10px; font-size: 12px; color: var(--text-2); margin-bottom: 8px; }
+.inject-trend-legend { margin-left: auto; display: inline-flex; align-items: center; gap: 5px; font-size: 11.5px; color: var(--text-3); }
+.inject-dot { display: inline-block; width: 9px; height: 9px; border-radius: 2px; margin-left: 4px; }
+.inject-dot.solid { background-color: var(--accent); }
+.inject-dot.hollow { background-color: transparent; border: 1.5px dashed var(--line-strong); }
+.inject-trend { display: flex; align-items: flex-end; gap: 3px; height: 64px; padding: 0 1px; border-bottom: 1px solid var(--line); }
+.inject-bar { flex: 1 1 0; min-width: 2px; max-width: 18px; border-radius: 3px 3px 0 0; background-color: var(--accent-line); transition: background-color .15s; }
+.inject-bar:hover { background-color: var(--accent); }
+.inject-bar.empty { background-color: transparent; border: 1.5px dashed var(--line-strong); border-bottom: none; }
+.inject-trend-foot { font-size: 11.5px; color: var(--text-3); margin-top: 7px; line-height: 1.5; overflow-wrap: anywhere; }
+.inject-foot { display: flex; align-items: flex-start; gap: 6px; margin-top: 12px; padding-top: 10px; border-top: 1px dashed var(--line-strong); font-size: 11.5px; color: var(--text-3); line-height: 1.6; }
+.inject-foot .ico { flex: none; margin-top: 1px; }
+@media (max-width: 920px) {
+  .inject-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+@media (max-width: 560px) {
+  .inject-head-tag { margin-left: 0; }
+  .inject-grid { grid-template-columns: minmax(0, 1fr); }
+  .inject-trend-legend { margin-left: 0; }
+  .inject-big-num b { font-size: 24px; }
+}
