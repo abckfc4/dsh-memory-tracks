@@ -12,18 +12,16 @@
 **English TL;DR** — Local-first durable memory for DeepSeek Harness: raw transcripts stay on disk and can be recalled verbatim, facts carry a `ref` back to the source quote, and `mem_reflect` produces evidence-backed review reports. Two editions: `edition: core` is the public core (14 tools) and `edition: full` keeps 35 tools (advanced + companion + experimental); the transitional default is `full`, so set `edition: core` explicitly for the smallest surface. No external model is required · MIT. 详见 [English detail](docs/DETAIL.md) 与 [Advanced & experimental](docs/ADVANCED.md)。
 
 <p align="center">
-  <a href="https://github.com/abckfc4/dsh-memory-tracks/releases/tag/v1.2.0"><img alt="GitHub release" src="https://img.shields.io/github/v/release/abckfc4/dsh-memory-tracks"></a>
+  <a href="https://github.com/abckfc4/dsh-memory-tracks/releases/tag/v1.3.0"><img alt="GitHub release" src="https://img.shields.io/github/v/release/abckfc4/dsh-memory-tracks"></a>
   <a href="https://www.npmjs.com/package/dsh-memory-tracks"><img alt="npm" src="https://img.shields.io/npm/v/dsh-memory-tracks"></a>
   <a href="LICENSE"><img alt="License: MIT" src="https://img.shields.io/badge/license-MIT-blue.svg"></a>
   <img alt="Node >= 22" src="https://img.shields.io/badge/node-%3E%3D22-3c873a">
   <img alt="DSH plugin" src="https://img.shields.io/badge/DSH-plugin-8b5cf6">
 </p>
 
-> **发行状态**：当前已发布版本 **v1.2.0**——新增工作台视觉主题「纸上天文台」、模型归纳不默认绑定任何厂商（用户自选）、工作台 API Key 系统保护存储（Windows DPAPI CurrentUser）、工作台真实闭环修复、使用反馈参与事实召回、meow-memory 单向导入与主线切换工具。发行说明见 [CHANGELOG](CHANGELOG.md)，发布检查见 [发行检查清单](docs/RELEASE-CHECKLIST.md)。
+> **发行状态：v1.3.0 已正式发布**（npm 与 GitHub Releases，2026-12-24）。相对 1.2.0：工作台「纸上天文台」第三轮视觉精修；工作台真实闭环、OS 保护 API Key 存储、无默认厂商的模型归纳设置、使用反馈参与召回、meow-memory 单向导入与主线切换、可选语义召回准备、「最近回忆记录」一键反馈与只读「注入占用 · 召回概览」实验卡。数据格式与 1.2.0 相同，工具数不变（core 14 / full 35）。发行说明见 [CHANGELOG](CHANGELOG.md)，发布检查见 [发行检查清单](docs/RELEASE-CHECKLIST.md)。
 >
-> **预发布候选 1.3.0-rc.8（未发布 · 开发预览）**：当前 npm 已发布仍是 **1.2.0**。rc.8 在 rc.7 基础上只做工作台记忆面板的视觉精修（仅改 `ui/workbench.css`，保留「纸上天文台」气质与全部功能/文案/路由/API/默认值）。rc.7 保留 rc.5 起的正式压缩主能力与 rc.6 的快照红队修复，并放宽 DSH 0.4 兼容声明、纠正费用/默认开启口径。`full` 下单 owner 压缩引擎未显式写 `owner` 时**默认开启**（会把被压缩区间的会话消息发给当前配置模型、产生真实调用/费用；显式 `owner: false` 或工作台「对话压缩」停用始终被尊重；`core` 强制关；宿主模块缺失/座位被占/不兼容时 fail-soft 让位）。工作台另有「自动整理」开关、「最近回忆记录」一键反馈、只读「注入占用 · 召回概览」实验卡与可选语义召回准备。完整变更与验证见 [CHANGELOG](CHANGELOG.md)。
->
-> **另一条预发布线路 1.2.1-rc.3（未发布，待选型）**：相对 1.2.0 只做安全加固、大规模性能修复与文档/体验打磨，不新增功能、不改数据格式（详见 [CHANGELOG 的 1.2.1-rc.3 小节](CHANGELOG.md)）；与 1.3.0-rc.4 是两条独立候选，尚未决定取舍。
+> **费用与默认行为**：`full` 下单 owner 压缩引擎未显式写 `owner` 时**默认开启**——它会把被压缩区间的会话消息发给当前配置模型，产生真实调用与费用；显式 `owner: false` 或工作台「对话压缩」停用始终被尊重，`core` 强制关；宿主模块缺失、不兼容或座位被占时 fail-soft 让位。工作台显示的「节省」是本地 token 估算，不是账单。完整变更、兼容范围与验证记录见 [CHANGELOG](CHANGELOG.md)。
 
 <p align="center">
   <img src="docs/demo.gif" alt="dsh-memory-tracks: raw quotes, facts with refs, and reflection reports" width="100%">
@@ -36,7 +34,7 @@
 推荐 **Node 24**（`engines.node` 要求 `>=22`）。三种装法任选其一，装完重启一次宿主：
 
 ```bash
-# A. 从 npm 装（最新发布 1.2.0；也可使用本地打包的 tgz 或克隆目录安装）
+# A. 从 npm 装（最新发布 1.3.0；也可使用本地打包的 tgz 或克隆目录安装）
 dsh plugin --profile desktop add dsh-memory-tracks
 
 # B. 从 GitHub 作为 bundle 装

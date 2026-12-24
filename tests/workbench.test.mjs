@@ -164,7 +164,7 @@ try {
   const meta = (await env.getJson('/api/wb/meta')).body
   ok(meta.ok && meta.plugin && meta.plugin.name === 'dsh-memory-tracks', 'meta 返回插件名')
   const pkgVer = JSON.parse(readFileSync(join(import.meta.dirname, '..', 'package.json'), 'utf8')).version
-  const PUBLISHED = ['1.1.0', '1.2.0']
+  const PUBLISHED = ['1.1.0', '1.2.0', '1.3.0']
   const verOk = PUBLISHED.includes(pkgVer)
     ? (meta.plugin.version === pkgVer && meta.plugin.releaseStatus === pkgVer + ' 已发布')
     : (meta.plugin.version === pkgVer && meta.plugin.releaseStatus === pkgVer + ' 未发布')

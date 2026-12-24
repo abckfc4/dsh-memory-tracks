@@ -89,9 +89,9 @@ test('A. 首次安装默认：35 工具、版本/发布状态如实、空库 ove
   assert.equal(meta.plugin && meta.plugin.version, PKG.version, 'meta 版本应等于 package.json version')
   const isPublished = meta.plugin.releaseStatus.startsWith(PKG.version + ' 已发布')
   assert.ok(meta.plugin.releaseStatus === `${PKG.version} 已发布` || meta.plugin.releaseStatus === `${PKG.version} 未发布`, `releaseStatus 应如实：${meta.plugin.releaseStatus}`)
-  // 已发布版本集合以 npm 实际发布为准（1.1.0 / 1.2.0）。1.3.0 是未发布候选（无 - 后缀），
-  // 不能再按「无后缀=已发布」判定；不在集合内的版本一律应显示「未发布」。
-  const KNOWN_PUBLISHED = ['1.1.0', '1.2.0']
+  // 已发布版本集合以 npm 实际发布为准（1.1.0 / 1.2.0 / 1.3.0）；
+  // 不按「无后缀=已发布」判定，不在集合内的版本一律应显示「未发布」。
+  const KNOWN_PUBLISHED = ['1.1.0', '1.2.0', '1.3.0']
   assert.equal(isPublished, KNOWN_PUBLISHED.includes(PKG.version), '只有真实已发布版本才应显示「已发布」')
   const st = await env.T('mem_status').execute({})
   assert.ok(!st.error, 'mem_status 不应报错')

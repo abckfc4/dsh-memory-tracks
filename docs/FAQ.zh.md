@@ -9,7 +9,7 @@
   ```bash
   dsh plugin --profile desktop add dsh-memory-tracks
   ```
-  当前已发布版本是 **1.2.0**；如果 npm 安装不方便，也可用本地打包的 `.tgz` 或目录安装：`dsh plugin --profile desktop add <路径或 tgz>`。
+  当前已发布版本是 **1.3.0**；如果 npm 安装不方便，也可用本地打包的 `.tgz` 或目录安装：`dsh plugin --profile desktop add <路径或 tgz>`。
 - **不配任何 Key、不开任何开关，核心 14 个工具全部可用，全程离线、0 费用。** 记忆文件就在你自己电脑的 `~/.dsh/memory-tracks/` 里。
 - 需要 Node 22 或更高（推荐 Node 24）。不需要装数据库，不需要编译。
 
