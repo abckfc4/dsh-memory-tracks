@@ -60,7 +60,7 @@
 - [ ] 模型归纳只发送公开、有效、未被取代、未过期、`audit` 通过的事实；`ns=private` / `ns=isolated` 不外发；原话不外发。
 - [ ] API Key 不在数据目录、备份、导出、日志、异常或接口回显中出现；`distill.json` 使用系统保护存储（Windows DPAPI / Electron `safeStorage`）或 fail-closed。
 - [ ] 工作台页面全部本地资源、无外链、无内联事件、无 `innerHTML`；CSP 为 `default-src 'self'`。
-- [ ] README / SECURITY / FAQ 如实写：默认本地不联网；例外仅显式开启的自动归纳与 owner 引擎；不夸「绝对安全」；明文 JSONL、无静态加密；写清威胁模型能防/不能防。
+- [ ] README / SECURITY / FAQ 如实写：记忆读写本地；自动归纳默认关；owner 压缩在 `full` 未显式关闭时默认开启并把被压缩区间的会话消息发给所配置模型，`core` 强制关；不夸「绝对安全」；明文 JSONL、无静态加密；写清威胁模型能防/不能防。
 
 ## 8. 发布执行（由维护者在获得批准后完成）
 

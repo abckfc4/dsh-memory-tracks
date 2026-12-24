@@ -1,3 +1,16 @@
+## 1.3.0-rc.7（预发布候选，未发布）
+
+> **1.3.0-rc.7 尚未发布**；正式发布以 npm 为准（当前 npm 已发布仍是 1.2.0）。本候选保留 rc.6 的快照红队修复，不改压缩引擎、工作台或数据格式。
+
+### DSH 0.4 兼容性
+
+- 兼容声明上界从 `<0.4.0-0` 放宽到 `<0.5.0-0`（`engines.dsh` 与 `@deepseek-ai/dsh-llm` / `@deepseek-ai/dsh-compaction` 两个 peer）；此前 rc.6 的声明会直接拒绝 0.4 系列。
+- 对照 0.4.0-alpha.1 的升级说明检查插件实际调用面：未使用被移除的 `agentCarrier` / `parentAgentOptionsForDelegation`，未用 `ctx.on/once` 布尔第三参，不读取被迁移的标题/时间线/翻译配置，不消费本次变更的 workspace / detached-job 接口。实际隔离验证见发布记录。
+
+### 文档口径（与 rc.5 起的默认行为对齐）
+
+- 改正 SECURITY / FAQ / DETAIL / ADVANCED / RUNBOOK / RELEASE-CHECKLIST 中残留的「owner 默认关」「默认不联网不花钱」旧说法：`full` 未显式写 `owner` 时默认开启，会把被压缩区间的会话消息发给所配置模型并可能计费；显式 `owner: false` 或工作台停用才关闭，`core` 强制关。自动归纳与语义模型准备仍是显式 opt-in。
+
 ## 1.3.0-rc.6（预发布候选，未发布）
 
 > **1.3.0-rc.6 尚未发布**（rc.5 红队对抗复核的修补候选；正式发布以 npm 为准；当前 npm 已发布仍是 1.2.0）。只修确认可复现的产品缺陷，不新增功能、不改压缩引擎。

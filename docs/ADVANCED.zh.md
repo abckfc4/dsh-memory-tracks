@@ -213,7 +213,7 @@ node bench/m4-baseline.mjs --label before --dir "%TEMP%/m4corpus" --runs 5 --mod
     reflectBatchSize: 200           # 每次最多处理的原文条数（1–500）
     py: python                      # 可选年轮生成器用的 Python
     genScript: ''                   # 可选年轮生成脚本
-    # ---- 实验（仅 full 生效，core 强制关闭；默认都关）----
+    # ---- 仅 full 生效，core 强制关闭；除 owner 压缩外以下默认都关 ----
     autoDistill: false              # 自动归纳候选（需配置 API Key；默认关；工作台可改，保存即生效）
     # 模型归纳不预设厂商：留空 = 未选择（手动归纳与后台自动归纳均不可用；本地规则反思不受影响）
     # distillProvider: dashscope    # 可选：dashscope（阿里云百炼）| openai（OpenAI 兼容服务）
@@ -229,7 +229,7 @@ node bench/m4-baseline.mjs --label before --dir "%TEMP%/m4corpus" --runs 5 --mod
     shadow: false                   # shadow-run 观察器（默认关；true 才注册 llm/stream 旁听）
     shadowDir: ~/.dsh/memory-tracks/trace   # 默认 <dir>/trace；须与 mem_source_link apply 的 trace 目录一致
     biliDbPath: ''                  # billion-context 源库（默认 ~/.local/share/billion-context/sessions/index.db）
-    owner: false                    # 单 owner 压缩引擎（默认关；只有 true 才接管宿主 ctx.compaction）
+    owner: false                    # 示例为显式关闭；full 下未写 owner 时默认开启，显式 false / 工作台停用始终被尊重；core 强制关（1.3.0-rc.5 起）
     ownerMode: engine
     ownerThresholdRatio: 0.75       # 估算 token 达到窗口的比例时触发压缩（0.05–0.99）
     ownerRetainRatio: 0.16          # 压缩后保留的尾部比例（0–0.95）

@@ -212,7 +212,7 @@ Every option has a default; omitted options use the default. The grouped view (b
     reflectBatchSize: 200           # 1–500
     py: python                      # optional vault generator python
     genScript: ''                   # optional vault generator script
-    # ---- experimental (full only; force-disabled in core; all off by default) ----
+    # ---- full only; force-disabled in core; all off by default below except owner compaction ----
     autoDistill: false              # needs an API key; also toggleable in the workbench (effective immediately)
     # no default vendor: leaving these empty = not selected (manual and background distillation unavailable; local rule-based reflection unaffected)
     # distillProvider: dashscope    # optional: dashscope (Alibaba Cloud Bailian) | openai (OpenAI-compatible)
@@ -228,7 +228,7 @@ Every option has a default; omitted options use the default. The grouped view (b
     shadow: false                   # shadow-run observer; true registers the llm/stream listener
     shadowDir: ~/.dsh/memory-tracks/trace   # default <dir>/trace; must match the mem_source_link apply trace dir
     biliDbPath: ''                  # billion-context source DB (default ~/.local/share/billion-context/sessions/index.db)
-    owner: false                    # single-owner compaction engine (GA optional, off by default; workbench toggle, restart required; core force-off)
+    owner: false                    # example sets explicit off; under full, omitted owner defaults to on since 1.3.0-rc.5; explicit false and workbench disable are respected; core force-off
     ownerMode: engine
     ownerThresholdRatio: 0.75       # 0.05–0.99
     ownerRetainRatio: 0.16          # 0–0.95
