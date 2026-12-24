@@ -2424,12 +2424,34 @@
     const route = comp.route || {};
     const badgeCls = comp.mounted ? 'ok' : (comp.status === 'blocked' || comp.status === 'failed' ? 'warn' : 'muted');
     const statusText = comp.mounted
-      ? '已启用 · 生效中'
+      ? '已启用 · 正在由本插件负责压缩'
       : comp.status === 'blocked' ? '已请求启用 · 未能启用（已回退宿主压缩）'
         : comp.status === 'failed' ? '启用失败（已回退宿主压缩）'
-          : (comp.coreLocked ? 'core 档强制关闭' : '未启用');
+          : (comp.coreLocked ? 'core 档强制关闭' : (comp.configured && comp.configured.effectiveOwner === false ? '已停用（回退宿主压缩）' : '未启用'));
     const block = (title, hint, ...kids) => el('div', { class: 'org-block' },
       el('h3', { class: 'sub-title' }, title, hint ? el('span', { class: 'hint' }, hint) : null), ...kids);
+
+    // 开关来源：full 档默认开启（rc.5 起）与用户显式设置分开说清楚，别让用户猜是谁开的。
+    const srcLabel = (() => {
+      const c = comp.configured || {}
+      if (comp.coreLocked) return 'core 档强制关闭'
+      if (c.source === 'workbench') return `工作台设置（覆盖 YAML，当前保存为 ${c.workbenchOwner === true ? '启用' : '停用'}）`
+      if (c.source === 'default') return 'full 档默认开启（配置未显式写 owner；1.3.0-rc.5 起为正式主能力）'
+      if (c.source === 'config') return c.yamlOwner ? 'YAML 显式 owner: true' : 'YAML 显式 owner: false（停用）'
+      return '未知'
+    })()
+    // 被挡时的最短恢复路径：能一键处理的给动作，宿主侧前提改不了的给准确步骤，不造假按钮。
+    const blockedHelp = (() => {
+      if (comp.coreLocked) return ''
+      if (comp.status !== 'blocked' && comp.status !== 'failed') return ''
+      const code = comp.code || ''
+      if (code === 'bili_active' || code === 'bili_gate') return '处理办法：这个 profile 里还装着 billion-context（旧压缩栈），两者不能同时接管压缩。请从该 profile 的 bundle/依赖里移除 billion-context 后重启 DSH，本插件会自动接管。'
+      if (code === 'seat_occupied') return `处理办法：压缩座位当前被 ${comp.seat && comp.seat.occupiedBy || '其它实现'} 占用。请先停用/卸载其它压缩实现（如宿主的 compaction-basic），重启 DSH 后本插件接管。`
+      if (code === 'host_missing') return '处理办法：没找到宿主压缩接口模块。请确认 DSH 完整安装且版本在插件兼容范围内；也可设置环境变量 DSH_HOST_NODE_MODULES 指向 DSH 安装目录下的 node_modules。'
+      if (code === 'host_incompatible') return '处理办法：宿主版本与插件要求的压缩接口不兼容（上方「宿主版本」一行列出缺少的接口）。请升级 DSH 到受支持版本后再试。'
+      if (comp.status === 'failed') return '安装期异常（fail-soft）：本插件没有占座，宿主压缩照常工作。可查看「最近错误」或重启 DSH 重试。'
+      return '当前由宿主自己的压缩实现负责压缩，不影响正常聊天。'
+    })()
 
     // 1) 当前状态
     const statusKids = [
@@ -2437,6 +2459,7 @@
         el('span', { class: 'badge ' + badgeCls, id: 'compressionBadge' }, statusText),
         el('span', { class: 'muted' }, `当前压缩后端：${backend.label || '未知'}`)),
       comp.reason ? el('div', { class: 'distill-msg bad', id: 'compressionReason', role: 'status' }, comp.reason) : null,
+      blockedHelp ? el('div', { class: 'distill-msg', id: 'compressionHelp', role: 'note' }, blockedHelp) : null,
       comp.mounted && comp.engine && comp.engine.circuitOpen
         ? el('div', { class: 'distill-msg bad', id: 'compressionCircuit', role: 'status' },
           `熔断中：连续失败 ${comp.engine.consecutiveFailures} 次，自动压缩已暂停（手动 /compact 仍可尝试）；最近错误：${comp.engine.lastFailure || '—'}`)
@@ -2446,7 +2469,7 @@
         el('dt', null, 'ctx.compaction 座位'), el('dd', null, comp.seat && comp.seat.occupiedBy ? comp.seat.occupiedBy : '空'),
         el('dt', null, 'billion-context'), el('dd', null, comp.bili && (comp.bili.active || comp.bili.gate) ? '在位（与 owner 冲突，需先移除 billion-context bundle）' : '未检测到'),
         el('dt', null, '模型路由'), el('dd', null, route.summary || '跟随宿主当前会话模型路由'),
-        el('dt', null, '开关来源'), el('dd', null, comp.coreLocked ? 'core 档强制关闭' : (comp.configured && comp.configured.source === 'workbench' ? '工作台设置（覆盖 YAML）' : (comp.configured && comp.configured.yamlOwner ? 'YAML owner: true' : 'YAML 默认（关闭）'))),
+        el('dt', null, '开关来源'), el('dd', null, srcLabel),
       ),
     ];
     card.appendChild(block('当前状态', '真实状态：来自插件启动时的探测与挂载结果', ...statusKids));

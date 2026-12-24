@@ -39,6 +39,8 @@ const freePort = async () => {
 const makeCtx = () => {
   const tools = new Map()
   const handlers = new Map()
+  // rc.5 起 full 默认开 owner：owner 自动压缩也挂 session/event（多播，与真实 Cordis 同构）。
+  // fire 只把事件发给记忆主 handler（与真实宿主「owner 事件走 ctx.compaction、记忆走 session/event」一致按需选目标）。
   let sessionEventHandler = null
   const ctx = {
     logger: { info() {}, warn() {} },
@@ -72,7 +74,8 @@ const makeCtx = () => {
 const startEnv = async (dir, opts = {}) => {
   const port = await freePort()
   const env = makeCtx()
-  apply(env.ctx, { dir, reflectAuto: false, autoRecall: false, inject: false, webPort: port, ...opts })
+  // 本套不测 owner 引擎行为：显式关掉，避免默认开带来的宿主模块解析/监听干扰（owner 语义由 owner*.test 覆盖）。
+  apply(env.ctx, { dir, reflectAuto: false, autoRecall: false, inject: false, webPort: port, owner: false, ...opts })
   const base = `http://127.0.0.1:${port}`
   // 等端口就绪
   let up = false

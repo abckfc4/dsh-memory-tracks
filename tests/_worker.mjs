@@ -14,7 +14,9 @@ const ctx = {
   effect() {},
   tools: { register(d) { tools.set(d.name, d) } },
 }
-apply(ctx, { dir, reflectAuto: false, autoRecall: false, inject: false, webPort: Number(portS) || 21500, edition: edition || 'full' })
+// rc.5 起 full 默认开 owner：worker 的极简假 ctx 无 reflect/宿主模块，默认开只会 fail-soft warn，
+// 该 warn 会进主套「无写入 warn」断言。owner 语义由 owner*.test.mjs 覆盖，worker 显式关掉。
+apply(ctx, { dir, reflectAuto: false, autoRecall: false, inject: false, webPort: Number(portS) || 21500, edition: edition || 'full', owner: false })
 const note = tools.get('mem_note')
 const on = handlers.get('session/event')[0]
 

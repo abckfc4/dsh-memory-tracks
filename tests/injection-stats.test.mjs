@@ -55,7 +55,10 @@ function startEnv(name, factsRows, extra = {}) {
     effect(fn) { try { const d = fn && fn(); if (typeof d === 'function') disposers.push(d) } catch { /* ignore */ } },
     tools: { register(def) { tools.set(def.name, def); return () => tools.delete(def.name) } },
   }
-  apply(ctx, { dir, reflectAuto: false, autoRecall: true, autoRecallSemantic: false, inject: false, webPort: 0, injectionStats: true, ...extra })
+  // owner:false 说明：rc.5 起 full 默认开 owner；默认开后 owner 的自动压缩监听也会挂 agent/pre-step
+  // （真实 Cordis 按事件多播，但本套假 ctx 用数组直接断言 preSteps.length===1）。
+  // owner 语义由 owner*.test.mjs 覆盖，这里显式关掉保持对注入统计的聚焦。
+  apply(ctx, { dir, reflectAuto: false, autoRecall: true, autoRecallSemantic: false, inject: false, webPort: 0, injectionStats: true, owner: false, ...extra })
   const fire = async (text, { step = 1, sid = 's-inj-1', decision } = {}) => {
     const h = preSteps[0]
     if (!h) throw new Error('agent/pre-step 未挂载')
@@ -341,7 +344,7 @@ try {
       effect(fn) { try { const d = fn && fn(); if (typeof d === 'function') disposers.push(d) } catch { /* ignore */ } },
       tools: { register() { return () => {} } },
     }
-    apply(ctx, { dir, reflectAuto: false, autoRecall: true, autoRecallSemantic: false, inject: false, webPort: port, distillSecretsDir: join(tmpRoot, 'secrets-p7'), injectionStats: true })
+    apply(ctx, { dir, reflectAuto: false, autoRecall: true, autoRecallSemantic: false, inject: false, webPort: port, distillSecretsDir: join(tmpRoot, 'secrets-p7'), injectionStats: true, owner: false })
     const base = `http://127.0.0.1:${port}`
     for (let i = 0; i < 200; i++) { try { if ((await fetch(base + '/api/wb/meta')).ok) break } catch { /* retry */ } await sleep(25) }
     try {

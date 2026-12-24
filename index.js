@@ -203,10 +203,13 @@ function resolveConfig(raw) {
     // core 下实验行为强制安全关闭（即使配置写了 shadow:true 也不挂 llm/stream 旁听）。
     shadow: !isCore && o.shadow === true,
     shadowDir: str(o.shadowDir, join(dir, 'trace')),
-    // ---- 单 owner 压缩引擎（路线 A，默认关闭；见 OWNER-SWITCH-20261219.md）
-    // 只有 owner===true 才挂载 ctx.compaction；false 时行为与之前完全一致。
-    // core 下强制安全关闭：即使配置写了 owner:true 也不接管 ctx.compaction。
-    owner: !isCore && o.owner === true,
+    // ---- 单 owner 压缩引擎（路线 A；1.3.0-rc.5 起改为 full 下默认开启，见 RC5-COMPRESSION-BRIEF）
+    // 1.3.0-rc.4 及之前：owner 只有显式 true 才挂载。rc.5 起：full 下默认走 owner 路径（o.owner !== false），
+    // 显式 owner:false / 工作台关闭必须被尊重；core 仍强制安全关闭（即使配置写了 owner:true 也不接管 ctx.compaction）。
+    // ownerDefaulted：用户/配置没有显式写 owner（既非 true 也非 false）时为 true，
+    // 用于状态/文档区分「显式开启」与「full 档默认开启」。
+    owner: !isCore && o.owner !== false,
+    ownerDefaulted: o.owner === undefined,
     ownerMode: str(o.ownerMode, 'engine'),
     ownerThresholdRatio: Math.min(0.99, Math.max(0.05, Number(o.ownerThresholdRatio ?? 0.75))),
     ownerRetainRatio: Math.min(0.95, Math.max(0, Number(o.ownerRetainRatio ?? 0.16))),
@@ -5977,13 +5980,16 @@ function cleanDebtText(raw) {
   // 启用条件：edition=full 且（工作台覆盖 owner=true 或 YAML owner:true）。
   // fail-soft：显式启用但缺宿主模块 / 接口不兼容 / 座位被占 / billion-context 在位 / 安装期异常
   //   → 不抛错拖垮整个记忆插件，不占座，记录真实原因，其它记忆工具照常加载；宿主自己的压缩实现继续工作。
-  // 默认（未启用）不碰 ctx.compaction，行为与旧版一致。
+  // rc.5 默认策略（full 正式主能力）：YAML 未显式写 owner（ownerDefaulted）时 full 默认开启（source='default'）；
+  //   显式 owner:true → source='config'；显式 owner:false → 不启用（source='config'）；
+  //   工作台覆盖（compression.owner true/false）优先于 YAML（source='workbench'）；
+  //   core 档恒 'core-locked' 强制关。用户显式关闭（YAML 或工作台）永远优先于默认值，不会偷偷重新开启。
   const ownerEnabled = cfg.edition === 'core'
     ? false
     : (compressionOverride === null ? cfg.owner === true : compressionOverride === true)
   const ownerEnabledSource = cfg.edition === 'core'
     ? 'core-locked'
-    : (compressionOverride === null ? 'config' : 'workbench')
+    : (compressionOverride !== null ? 'workbench' : (cfg.owner === true ? (cfg.ownerDefaulted === true ? 'default' : 'config') : 'config'))
   const ownerStatsFile = join(cfg.dir, 'owner-stats.json')
   const readOwnerStats = () => {
     const base = {
@@ -7322,6 +7328,7 @@ ${rows || '<tr><td colspan="5">还没有有效事实。</td></tr>'}
       coreLocked: cfg.edition === 'core',
       configured: {
         yamlOwner: cfg.owner === true,
+        yamlOwnerDefaulted: cfg.ownerDefaulted === true,
         workbenchOwner: compressionOverride,
         effectiveOwner: effOwner,
         source: ownerEnabledSource,

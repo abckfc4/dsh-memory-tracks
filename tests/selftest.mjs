@@ -31,7 +31,10 @@ const ctx = {
   tools: { register(def) { tools.set(def.name, def) } },
 }
 
-apply(ctx, { dir: tmp, reflectAuto: false })
+apply(ctx, { dir: tmp, reflectAuto: false, owner: false })
+// owner:false 说明：rc.5 起 full 默认开 owner；自测的极简假 ctx 无 reflect/宿主模块，
+// 默认开只会走 fail-soft（blocked/failed）不占座，但会多打一条 warn、多挂一个 no-op 监听。
+// 本套测的是记忆主线，owner 行为由 owner*.test.mjs 覆盖，这里显式关掉保持聚焦。
 
 // 归档用的旧目录要在第一次 assistant 事件之前就位（归档有每小时守卫，只在这轮里跑一次）
 const oldDir = join(tmp, 'raw', '2026-01-05')

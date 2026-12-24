@@ -393,6 +393,98 @@ const readStats = (dir) => JSON.parse(readFileSync(join(dir, 'owner-stats.json')
   ok(env.tools.has('mem_note'), '5b 停用后其它工具照常')
 }
 
+// 5y. rc.5 默认策略最小兼容矩阵（真实 apply 真跑）：
+//   YAML 未写 owner（full 默认开，source=default，真挂载 active）
+//   YAML 显式 owner:true（source=config，active）
+//   YAML 显式 owner:false（不启用，off）
+//   工作台 compression.owner=false 覆盖「默认开」（off，source=workbench）
+//   工作台 compression.owner=true 覆盖「YAML 显式 false」（active，source=workbench）
+//   core + 未写 owner（core-locked，off）
+//   座位被占时的默认开 → blocked/seat_occupied（安全让位，不抢）
+{
+  const mk = (name) => { const d = join(tmp, name); mkdirSync(d, { recursive: true }); return d }
+  // (1) YAML 未写 owner：默认开 + 真挂载
+  {
+    const dir = mk('mx-default')
+    const port = await freePort()
+    const env = makeCtx()
+    apply(env.ctx, { dir, reflectAuto: false, autoRecall: false, inject: false, webPort: port, ownerAuto: false, ownerHostRoot: HOST_ROOT })
+    ok(testing.ownerState.enabled === true && testing.ownerState.enabledSource === 'default', `矩阵1 默认开：enabled=true source=default（实际 ${testing.ownerState.enabled}/${testing.ownerState.enabledSource}）`)
+    ok(env.ctx.compaction instanceof CompactionEngine && testing.ownerState.status === 'active', `矩阵1 默认开：真挂载 active（实际 ${testing.ownerState.status}）`)
+  }
+  // (2) YAML 显式 owner:true
+  {
+    const dir = mk('mx-true')
+    const port = await freePort()
+    const env = makeCtx()
+    apply(env.ctx, { dir, reflectAuto: false, autoRecall: false, inject: false, webPort: port, owner: true, ownerAuto: false, ownerHostRoot: HOST_ROOT })
+    ok(testing.ownerState.enabled === true && testing.ownerState.enabledSource === 'config', `矩阵2 显式 true：source=config（实际 ${testing.ownerState.enabledSource}）`)
+    ok(testing.ownerState.status === 'active' && env.ctx.compaction instanceof CompactionEngine, `矩阵2 显式 true：active（实际 ${testing.ownerState.status}）`)
+  }
+  // (3) YAML 显式 owner:false：被尊重，不偷偷重开
+  {
+    const dir = mk('mx-false')
+    const port = await freePort()
+    const env = makeCtx()
+    apply(env.ctx, { dir, reflectAuto: false, autoRecall: false, inject: false, webPort: port, owner: false, ownerAuto: false, ownerHostRoot: HOST_ROOT })
+    ok(testing.ownerState.enabled === false && testing.ownerState.status === 'off' && env.ctx.compaction === undefined, `矩阵3 显式 false：off 不挂载（实际 ${testing.ownerState.status}）`)
+    ok(testing.ownerState.enabledSource === 'config', `矩阵3 显式 false：source=config（实际 ${testing.ownerState.enabledSource}）`)
+  }
+  // (4) 工作台停用覆盖「默认开」：写入 workbench-config.json 后重启（重新 apply）
+  {
+    const dir = mk('mx-wb-off')
+    const port = await freePort()
+    let env = makeCtx()
+    apply(env.ctx, { dir, reflectAuto: false, autoRecall: false, inject: false, webPort: port, ownerAuto: false, ownerHostRoot: HOST_ROOT })
+    const base = `http://127.0.0.1:${port}`
+    for (let i = 0; i < 100; i++) { try { const r = await fetch(base + '/api/wb/meta'); if (r.ok) break } catch { /* retry */ } await sleep(30) }
+    const off = await (await fetch(base + '/api/wb/compression/toggle', { method: 'POST', headers: { 'content-type': 'application/json', 'x-wb-request': '1' }, body: JSON.stringify({ enabled: false }) })).json()
+    ok(off.ok === true, '矩阵4 工作台停用保存成功')
+    // 模拟重启：新 ctx + 同一数据目录（workbench-config.json 已写 compression.owner=false）
+    const port2 = await freePort()
+    env = makeCtx()
+    apply(env.ctx, { dir, reflectAuto: false, autoRecall: false, inject: false, webPort: port2, ownerAuto: false, ownerHostRoot: HOST_ROOT })
+    ok(testing.ownerState.enabled === false && testing.ownerState.status === 'off' && testing.ownerState.enabledSource === 'workbench', `矩阵4 工作台停用覆盖默认开：off/source=workbench（实际 ${testing.ownerState.status}/${testing.ownerState.enabledSource}）`)
+    ok(env.ctx.compaction === undefined, '矩阵4 工作台停用后重启：不挂载')
+  }
+  // (5) 工作台启用覆盖「YAML 显式 false」：显式开优先于显式关（用户最后一次工作台操作为准）
+  {
+    const dir = mk('mx-wb-on')
+    const port = await freePort()
+    let env = makeCtx()
+    apply(env.ctx, { dir, reflectAuto: false, autoRecall: false, inject: false, webPort: port, owner: false, ownerAuto: false, ownerHostRoot: HOST_ROOT })
+    const base = `http://127.0.0.1:${port}`
+    for (let i = 0; i < 100; i++) { try { const r = await fetch(base + '/api/wb/meta'); if (r.ok) break } catch { /* retry */ } await sleep(30) }
+    const on = await (await fetch(base + '/api/wb/compression/toggle', { method: 'POST', headers: { 'content-type': 'application/json', 'x-wb-request': '1' }, body: JSON.stringify({ enabled: true }) })).json()
+    ok(on.ok === true, '矩阵5 工作台启用保存成功')
+    const port2 = await freePort()
+    env = makeCtx()
+    apply(env.ctx, { dir, reflectAuto: false, autoRecall: false, inject: false, webPort: port2, ownerAuto: false, ownerHostRoot: HOST_ROOT })
+    ok(testing.ownerState.enabled === true && testing.ownerState.enabledSource === 'workbench' && testing.ownerState.status === 'active', `矩阵5 工作台启用覆盖 YAML false：active/source=workbench（实际 ${testing.ownerState.status}/${testing.ownerState.enabledSource}）`)
+    ok(env.ctx.compaction instanceof CompactionEngine, '矩阵5 工作台启用后重启：真挂载')
+  }
+  // (6) core + 未写 owner：core 强制关
+  {
+    const dir = mk('mx-core')
+    const port = await freePort()
+    const env = makeCtx()
+    apply(env.ctx, { dir, reflectAuto: false, autoRecall: false, inject: false, webPort: port, edition: 'core', ownerAuto: false, ownerHostRoot: HOST_ROOT })
+    ok(testing.ownerState.enabled === false && testing.ownerState.enabledSource === 'core-locked' && env.ctx.compaction === undefined, `矩阵6 core 默认：core-locked off（实际 ${testing.ownerState.enabledSource}/${testing.ownerState.status}）`)
+  }
+  // (7) 座位被占时的默认开 → 安全让位 blocked/seat_occupied，不抢已有实现
+  {
+    const dir = mk('mx-seat')
+    const port = await freePort()
+    const env = makeCtx()
+    const existing = { constructor: { name: 'BasicCompactionEngine' } }
+    env.ctx.reflect.provide('compaction', existing)
+    apply(env.ctx, { dir, reflectAuto: false, autoRecall: false, inject: false, webPort: port, ownerAuto: false, ownerHostRoot: HOST_ROOT })
+    ok(testing.ownerState.enabled === true && testing.ownerState.status === 'blocked' && testing.ownerState.code === 'seat_occupied', `矩阵7 座位被占：blocked/seat_occupied（实际 ${testing.ownerState.status}/${testing.ownerState.code}）`)
+    ok(env.ctx.compaction === existing, '矩阵7 座位被占：原实现仍在位（没抢）')
+    ok(env.tools.has('mem_note') && env.tools.size >= 35, '矩阵7 让位后其它记忆工具照常注册')
+  }
+}
+
 // 5c. core 强制关：POST toggle 拒绝
 {
   const dir = join(tmp, 'wb-core')

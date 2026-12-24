@@ -50,7 +50,10 @@ const makeEnv = (dir, opts = {}) => {
     effect() {},
     tools: { register(d) { tools.set(d.name, d) } },
   }
-  apply(ctx, { dir, reflectAuto: false, autoRecall: false, inject: false, webPort: nextPort(), ...opts })
+  // owner:false 说明：rc.5 起 full 默认开 owner；本套的假 ctx 无 reflect/宿主模块，
+  // 默认开会 fail-soft（warn 进 warns 断言）且 apply 时预写 owner-stats.json，干扰「备份→清空→恢复」计数。
+  // owner 语义由 owner*.test.mjs 覆盖，这里显式关掉保持对备份/恢复/并发的聚焦。
+  apply(ctx, { dir, reflectAuto: false, autoRecall: false, inject: false, webPort: nextPort(), owner: false, ...opts })
   const dispose = () => { for (const f of handlers.get('dispose') || []) { try { f() } catch { /* ignore */ } } }
   return { tools, handlers, warns, dispose, T: (n) => tools.get(n) }
 }

@@ -187,14 +187,38 @@ const surfaceTypes = (s) => s.surface.nodes.map((seq) => {
   return `${e.type}${e.type === 'user/message' && e.data?.source?.kind === 'compact-checkpoint' ? '(checkpoint)' : ''}`
 })
 
-// ================================================================== 1. owner:false 不注册
+// ================================================================== 1. 显式 owner:false 不注册；full 未写 owner → 默认走 owner 路径（rc.5）
 {
   const dir = join(tmp, 'off')
   const { ctx } = makeCtx()
-  apply(ctx, { dir, reflectAuto: false, webPort: portSeq++ })
+  apply(ctx, { dir, reflectAuto: false, webPort: portSeq++, owner: false })
   ok(ctx.compaction === undefined, 'owner:false：不挂 ctx.compaction')
   ok(ctx._provided.length === 0, 'owner:false：不调用 reflect.provide("compaction")')
   ok(!existsSync(join(dir, 'owner-engine')), 'owner:false：不产生 owner 产物')
+  ok(testing.ownerState.enabledSource === 'config', `owner:false：enabledSource=config（实际 ${testing.ownerState.enabledSource}）`)
+}
+
+// 1z. rc.5 默认策略：full 未显式写 owner → 默认启用（source=default），缺宿主模块时 fail-soft 不抛不占座
+{
+  const dir = join(tmp, 'default-on')
+  const { ctx } = makeCtx()
+  withServices(ctx, { tokenMeter: makeMeter(null), llm: makeFakeLlm('summary') })
+  // 临时去掉 env（env 优先于 hostRoot hint），模拟“宿主包不可解析”的机器（与 owner-ga 1a 同法）
+  const prevEnv = process.env.DSH_HOST_NODE_MODULES
+  delete process.env.DSH_HOST_NODE_MODULES
+  let threw = null
+  try {
+    apply(ctx, { dir, reflectAuto: false, webPort: portSeq++, ownerHostRoot: join(tmp, 'no-such-host-root') })
+  } catch (e) { threw = e } finally {
+    if (prevEnv !== undefined) process.env.DSH_HOST_NODE_MODULES = prevEnv
+  }
+  ok(threw === null, `full 默认开：缺宿主模块时 apply 不抛（${threw && threw.message}）`)
+  ok(testing.ownerState.enabled === true, 'full 未写 owner：ownerEnabled=true（默认走 owner 路径）')
+  ok(testing.ownerState.enabledSource === 'default', `full 未写 owner：enabledSource=default（实际 ${testing.ownerState.enabledSource}）`)
+  ok(testing.ownerState.status === 'blocked' && testing.ownerState.code === 'host_missing', `full 默认开：缺宿主模块 fail-soft（status=${testing.ownerState.status}/${testing.ownerState.code}）`)
+  ok(ctx.compaction === undefined, 'full 默认开：fail-soft 时不占座')
+  ok(testing.ownerState.mounted === false, 'full 默认开：未挂载时 mounted=false')
+  ok(ctx._provided.length === 0, 'full 默认开：fail-soft 时不动 reflect.provide')
 }
 
 // ================================================================== 2. owner:true 注册占座 + 拒绝条件

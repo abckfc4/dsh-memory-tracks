@@ -56,7 +56,10 @@ async function startEnv(dir = dataDir) {
     effect(fn) { try { const d = fn && fn(); if (typeof d === 'function') disposers.push(d) } catch { /* ignore */ } },
     tools: { register(d) { tools.set(d.name, d); return () => { tools.delete(d.name) } } },
   }
-  apply(ctx, { dir, webPort: port, distillSecretsDir: secretsDir })
+  // owner:false 说明：startEnv 的假 ctx 是单槽 session/event，且无 reflect/宿主模块；
+  // rc.5 起 full 默认开 owner 会在该假 ctx 上 fail-soft 并顶掉记忆主监听。本套测新用户首程记忆主线，
+  // owner 默认开的真实语义由 owner.test / owner-ga.test 覆盖（含 host_missing fail-soft）。
+  apply(ctx, { dir, webPort: port, distillSecretsDir: secretsDir, owner: false })
   const base = `http://127.0.0.1:${port}`
   let up = false
   for (let i = 0; i < 120; i++) { try { const r = await fetch(base + '/api/wb/meta'); if (r.ok) { up = true; break } } catch { /* retry */ } await sleep(30) }
