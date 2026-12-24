@@ -11,4 +11,6 @@
 *.tgz binary
 *.gz binary
 *.zst binary
+*.gif binary
+*.webp binary
 icon.svg text eol=lf
