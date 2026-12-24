@@ -1,0 +1,14 @@
+# 统一行尾为 LF（仓库内与打包产物一致）：
+# rc.4 相对 rc.3 出现 16 文件纯 LF→CRLF 行尾抖动（红队 L2），靠本文件让 diff 只反映真实内容改动。
+* text=auto eol=lf
+
+# Windows 原生脚本保持 CRLF
+*.bat text eol=crlf
+*.cmd text eol=crlf
+
+# 二进制不转换
+*.png binary
+*.tgz binary
+*.gz binary
+*.zst binary
+icon.svg -text
