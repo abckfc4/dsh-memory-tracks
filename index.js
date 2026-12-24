@@ -1517,31 +1517,68 @@ function cleanDebtText(raw) {
   // ---- 压缩快照：宿主把老对话折掉的那一刻，把「折不掉的骨头」写下来，挂在卡尾。
   // 只在压缩时变一次文本 —— 反正压缩本身已经重写了整个前缀，这次抖动不额外收税。
   // 这是我给自己留的「不会被折掉的抽屉把手」：折完抬头就能看见在追什么、最近记了什么。
+  // rc.5（B 段）把快照补成会话相关的闭环：
+  //   1) 会话相关优先：这个会话最近一条用户要求、上一条助手结论、这个会话里落笔的事实
+  //      （按 ref 指向该会话 rid 或记录的 sid 匹配）、在追线索里 cue 命中该会话文本的排前。
+  //   2) 有界：SNAP_MAX_CHARS 上限，超出截断；每段本身先各自截断。无内容就只写「本会话暂无可带走的线索」，不编。
+  //   3) 隐私与正确性：事实走 factsOk()（排除 supersedes/audit=no/expired/private/isolated），
+  //      原话只取该会话、排除 isolated；心情仍只在非 core 档。
+  //   4) 稳定：内容没变不重写（前缀缓存）；坏/缺快照 fail-soft 不贴。
+  const SNAP_MAX_CHARS = 900
   const snapDir = join(cfg.dir, 'snap')
   const snapFile = (sid) => join(snapDir, `${String(sid).replace(/[^\w.-]/g, '_')}.json`)
   const writeSnap = (sid, why) => {
     let text = ''
     try {
-      const th = openThreads().slice(0, 3)
-      loadFacts()
-      const dead = supersededIds()
-      const live = facts.filter((f) => !dead.has(f.id)).slice(-3)
       const parts = []
-      if (th.length) parts.push(`在追：${th.map((t) => String(t.text).slice(0, 30)).join('；')}`)
+      const s = sessions.get(sid)
+      if (s) hydrateDebt(sid, s)
+      // 1) 会话相关：最近一条真实用户要求（截短），保留「压缩后仍知道刚在做什么」的把手
+      if (s && s.lastUser) parts.push(`他刚说：${String(s.lastUser).replace(/\s+/g, ' ').slice(0, 90)}`)
+      // 2) 会话相关：助手上一条结论（截短）
+      if (s && s.lastAsst) parts.push(`我说：${String(s.lastAsst).replace(/\s+/g, ' ').slice(0, 70)}`)
+      // 3) 会话相关事实：ref 指向该会话的 rid（前缀同 sidTag），或记录本身带该 sid；公开口径过滤
+      try {
+        const tag = sidTag(sid)
+        const sessRe = new RegExp(`^${tag}#\\d+$`)
+        const rel = factsOk().filter((f) => {
+          const r = String(f.ref || '')
+          if (r && sessRe.test(r)) return true
+          return String(f.sid || '') === String(sid)
+        }).slice(-3)
+        if (rel.length) parts.push(`这会话记的：${rel.map((f) => `${String(f.text).slice(0, 40)}（${f.id}${f.ref ? ' ref:' + f.ref : ''}）`).join('；')}`)
+      } catch { /* 会话事实筛不出就算了 */ }
+      // 4) 在追（线索轨）：cue 命中该会话近期文本的优先，其余按全局开着的前几条降级补足
+      try {
+        const th = openThreads()
+        const sessText = `${s && s.lastUser ? String(s.lastUser) : ''} ${s && s.lastAsst ? String(s.lastAsst) : ''}`
+        const hit = th.filter((t) => t.cue && String(t.cue).split(/[，,]/).some((w) => w && sessText.includes(w.trim())))
+        const rest = th.filter((t) => !hit.includes(t))
+        const picked = [...hit.slice(0, 2), ...rest.slice(0, hit.length >= 2 ? 1 : 3 - hit.length)].filter(Boolean)
+        if (picked.length) parts.push(`在追：${picked.map((t) => `${String(t.text).slice(0, 30)}（${t.tid}）`).join('；')}`)
+      } catch { /* 线索读不出就算了 */ }
       try {
         const dues = dueSoonThreads().slice(0, 2)
-        if (dues.length) parts.push(`到期：${dues.map((t) => `${t.due} ${String(t.text).slice(0, 20)}`).join('；')}`)
+        if (dues.length) parts.push(`到期：${dues.map((t) => `${t.due} ${String(t.text).slice(0, 20)}（${t.tid}）`).join('；')}`)
       } catch { /* 线索读不出就算了 */ }
-      if (live.length) parts.push(`最近记的：${live.map((f) => String(f.text).slice(0, 34)).join('；')}`)
+      // 5) 全局降级：该会话没有相关事实时，才带最近几条公开事实，并给 ref 线索
+      try {
+        if (!parts.some((p) => p.startsWith('这会话记的'))) {
+          const live = factsOk().slice(-2)
+          if (live.length) parts.push(`最近记的：${live.map((f) => `${String(f.text).slice(0, 34)}（${f.id}）`).join('；')}`)
+        }
+      } catch { /* 事实读不出就算了 */ }
       // 心情（陪伴轨道）不进 core 的压缩快照
       if (cfg.edition !== 'core') {
         try { parts.push(`心情：${moodAdvice(loadMood().dims)[0]}`) } catch { /* 情绪没起就不写 */ }
       }
-      const s = sessions.get(sid)
-      if (s) hydrateDebt(sid, s)
       if (s && s.debt) parts.push(`欠账：${s.debt.word}`)
-      const d = new Date()
+      // 6) 无「会话相关线索」（用户要求/助手结论/会话事实/在追/到期/欠账）就诚实一句，不许编
+      //    心情（陪伴轨）不算可带走的线索，不能因为有心情行就说「有线索」。
+      const hasHandle = parts.some((p) => !p.startsWith('心情：'))
+      if (!hasHandle) parts.push('本会话暂无可带走的线索；查旧事用 mem_recall。')
       text = `【${why || '压缩'}快照】${parts.join('｜')}`
+      if (text.length > SNAP_MAX_CHARS) text = text.slice(0, SNAP_MAX_CHARS - 1) + '…'
     } catch { text = '' }
     try {
       ensureDir(snapDir)
@@ -1557,7 +1594,8 @@ function cleanDebtText(raw) {
   const readSnap = (sid) => {
     try {
       const o = JSON.parse(readFileSync(snapFile(sid), 'utf8'))
-      if (o && o.text && Date.now() - o.at < 24 * 3600e3) return o.text
+      // fail-soft：坏快照（非对象/text 非字符串/超长异常）不贴，不影响聊天或压缩
+      if (o && typeof o.text === 'string' && o.text && o.text.length <= SNAP_MAX_CHARS * 2 && Date.now() - o.at < 24 * 3600e3) return o.text
     } catch { /* 没有就不贴 */ }
     return ''
   }
