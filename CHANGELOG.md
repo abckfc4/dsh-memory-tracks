@@ -1,3 +1,34 @@
+## 1.3.0-rc.5（预发布候选，未发布）
+
+> **1.3.0-rc.5 尚未发布**（rc.4 的压缩主能力候选；正式发布以 npm 为准；当前 npm 已发布仍是 1.2.0）。本轮把对话压缩从「能用的可选块」补成完整主能力，并顺手清掉 rc.4 红队复核的 3 条 low（文档套数笔误、行尾抖动、英文 DETAIL 信息一致）。工具数不变（full 35 / core 14，不新增对外工具）、数据格式与 1.2.0 相同。rc.4 的全部已验收行为（注入占用实验卡、最近回忆记录 + 一键反馈、隐私边界、反馈重排、rc.1–rc.4 各修复）原样保留。
+
+### 对话压缩成为正式主能力（`full` 默认开启）
+
+- **默认策略变更**：`edition: full` 下未显式写 `owner` 的新安装与已有安装，默认走到可用的 owner 路径（`enabledSource=default`），不再要求先知道底层模块名再手动点开；`core` 仍强制关闭；**显式 `owner: false` 与工作台「对话压缩」保存的停用始终被尊重，不会偷偷重新开启**；旧 `workbench-config.json`（无 `compression` 字段）跟随新默认。
+- **不抢座、不拖垮宿主**：占座前先探测真实宿主拓扑；宿主内建/其他压缩器在位、billion-context 活跃、宿主模块缺失或不兼容时安全让位（fail-soft，宿主继续自己的压缩，状态如实写 `active/blocked/failed/off` 与原因）。
+- **工作台是最短恢复路径**：正常态显示「已启用 · 正在由本插件负责压缩」、最近成功时间与估算节省；被挡时用人话说明挡在哪、怎么处理（`#compressionHelp`）；「开关来源」区分 core 强制 / 工作台覆盖 / full 默认 / YAML 显式；启停仍 `reloadRequired` 如实提示。
+- **最小兼容矩阵真跑**（`tests/owner-ga.test.mjs` 矩阵 1–7）：未写 owner 默认开真挂载、显式 true、显式 false 不挂载、工作台停用覆盖默认开（重启生效）、工作台启用覆盖 YAML false、core 锁定、座位被占不抢。
+- **回归**：`tests/owner.test.mjs` 1z（默认开 fail-soft 不抛）、`tests/owner-ga.test.mjs` 5y（矩阵）、受默认开影响的假 ctx 套件显式 `owner: false`（selftest/workbench/quickstart-uat/safety/injection-stats/_worker）。
+
+### 压缩快照补成会话相关的真正闭环
+
+- **`snap/<会话>.json` 会话相关优先**：该会话最近用户要求与助手结论（截短）、该会话落笔的事实（`ref` 指向该会话或 `sid` 匹配，带 id/ref 可回查）、cue 命中会话文本的在追线索排前、到期线索保留 tid；无会话相关线索时诚实短句，不硬凑全局无关事实。
+- **隐私与口径一致**：快照内事实走 `factsOk()`（排除 `supersedes` 旧条、`audit: "no"`、`expired`、`ns=private/isolated`），与召回口径一致。
+- **有界稳定**：快照 ≤900 字符、各段截短；内容没变不重写（mtime 不动，前缀缓存友好）；只在压缩生命周期刷新。
+- **fail-soft**：坏 JSON / text 非字符串 / 超长异常快照不贴、不抛，不影响聊天；坏快照可被正常压缩覆盖恢复。
+- **回归**：新增 `tests/snapshot.test.mjs`（35 断言：会话相关、隔离不串、隐私五类不漏、cue 排序、有界、不重写、三类坏快照 fail-soft、空会话诚实）。
+
+### 稳定性补口
+
+- `tests/owner-ga.test.mjs` 3d：空字符串与纯空白摘要 → 明确返回 null、不写半截 surface、如实计失败、`end.error` 说明摘要无文本；其余边界（坏输出/限流重试/超窗滚动/不更小拒绝/熔断-恢复/重启回放/工具配对）由既有 owner 198、owner-ga 95、owner-dispose 26、owner-cross-instance 37 覆盖。
+
+### 打包与文档
+
+- **第三方声明随包**：`THIRD_PARTY_NOTICES.md` 原样带入（上游 billion-context MIT + Additional Term 完整原文未删改），`package.json` `files` 包含它；README 新增「第三方与致谢」段并保留上游链接；不声称捆绑其软件。
+- **行尾规范化**：新增 `.gitattributes`（`* text=auto eol=lf`、bat/cmd 保持 CRLF、二进制标记），全仓重新规范化，消除 rc.4 起 LF→CRLF 行尾抖动（rc.4 红队 L2）；`icon.svg` 保持 rc.4 原始图标（786 B）。
+- **英文文档对齐**：`docs/DETAIL.md` 补「Injection footprint · recall overview」实验小节与压缩默认口径；`docs/ADVANCED.md` 补注入统计 300 ms 锁与写入顺序细节、owner 段改写为默认开与快照闭环（rc.4 红队 L3）。
+- **文档口径**：README/DETAIL/ADVANCED 中英双语改为「压缩为 `full` 正式主能力、默认开启、显式关尊重、core 强制关、冲突让位、真实费用、怎么关/回退」；未验证边界如实列出，不夸零费用或跨平台全面实测。
+
 ## 1.3.0-rc.4（预发布候选，未发布）
 
 > **1.3.0-rc.4 尚未发布**（rc.3 的整合候选；正式发布以 npm 为准；当前 npm 已发布仍是 1.2.0）。相对 1.3.0-rc.3 只做一件事：把已在隔离分支返修并复核通过的工作台只读「注入占用 · 召回概览」纳入候选，作为 `full` 下显式 opt-in 的实验功能（默认关、`core` 强制关、工具数不变 35/14、数据格式与 1.2.0 相同）。rc.3 的全部已验收行为（单 owner 压缩引擎、语义召回准备、工作台「最近回忆记录 + 一键反馈」、隐私边界、反馈重排、语义模型校验、rc.1–rc.3 各修复）原样保留。
