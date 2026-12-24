@@ -345,6 +345,29 @@ const readStats = (dir) => JSON.parse(readFileSync(join(dir, 'owner-stats.json')
   ok(st3.consecutiveFailures === 0 && st3.circuitOpenUntil === 0 && st3.ok === 1 && st3.failed === 1, '3c 成功后连续失败清零、熔断关闭、ok/failed 如实累计')
 }
 
+// ================================================================== 3d. 空摘要 / 纯空白摘要（C 段补口：明确结果，不写半截、如实计失败）
+{
+  for (const [label, blankText] of [['空字符串', ''], ['纯空白', '   \n  ']]) {
+    const dir = join(tmp, `blank-${label === '空字符串' ? 'e' : 'w'}`)
+    const s = buildSession({ id: `session-ga-blank-${label === '空字符串' ? 'e' : 'w'}`, turns: 5, toolPair: true })
+    const { ctx } = makeCtx()
+    const blankLlm = makeFakeLlm(blankText)
+    withServices(ctx, { tokenMeter: makeMeter(s, { perNode: 2000 }), llm: blankLlm })
+    apply(ctx, { dir, reflectAuto: false, autoRecall: false, inject: false, webPort: portSeq++, owner: true, ownerAuto: false, ownerHostRoot: HOST_ROOT, ownerThresholdRatio: 0.01, ownerRetainRatio: 0 })
+    const eng = testing.ownerEngine
+    const beforeNodes = JSON.stringify(s.surface.nodes)
+    const r = await eng.compactIfNeeded(makeAgent(s), 'pressure', new AbortController().signal)
+    const st = readStats(dir)
+    ok(r === null, `3d ${label}摘要：compactIfNeeded 返回 null（明确结果）`)
+    ok(JSON.stringify(s.surface.nodes) === beforeNodes && s.surface.replaceGeneration === 0, `3d ${label}摘要：失败不写半截 surface`)
+    ok(st.failed === 1 && st.ok === 0 && st.consecutiveFailures === 1, `3d ${label}摘要：如实计入失败统计（failed=${st.failed}, ok=${st.ok}）`)
+    const evs = s.snapshotEvents().filter((e) => e.type.startsWith('compaction/'))
+    const end = evs.find((e) => e.type === 'compaction/end')
+    ok(end && /no text summary content/.test(String(end.data.error || '')), `3d ${label}摘要：end.error 明确说明摘要无文本`)
+    ok(!evs.some((e) => e.type === 'compaction/summary'), `3d ${label}摘要：不写 compaction/summary`)
+  }
+}
+
 // ================================================================== 5. 工作台 API
 {
   const dir = join(tmp, 'wb')
