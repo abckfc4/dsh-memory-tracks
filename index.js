@@ -1525,6 +1525,21 @@ function cleanDebtText(raw) {
   //      原话只取该会话、排除 isolated；心情仍只在非 core 档。
   //   4) 稳定：内容没变不重写（前缀缓存）；坏/缺快照 fail-soft 不贴。
   const SNAP_MAX_CHARS = 900
+  // 红队 B 段修复（rc.6）：按码点截断，避免 slice(0,N) 切在 UTF-16 代理对中间留下孤立代理（损坏文本）。
+  const clipSafe = (str, n) => {
+    const chars = Array.from(String(str))
+    let out = ''
+    let len = 0
+    for (const ch of chars) {
+      if (len + ch.length > n) break
+      out += ch
+      len += ch.length
+    }
+    return out
+  }
+  // 红队 B 段修复（rc.6）：动态文本里的全角竖线「｜」会伪造快照字段分隔（如「｜欠账：…」），
+  // 统一换成「¦」；用户/助手文本里伪造的「【压缩快照】」头也改成「〔压缩快照〕」。
+  const snapSafe = (str) => String(str).replace(/\s+/g, ' ').replace(/｜/g, '¦').replace(/【压缩快照】/g, '〔压缩快照〕')
   const snapDir = join(cfg.dir, 'snap')
   const snapFile = (sid) => join(snapDir, `${String(sid).replace(/[^\w.-]/g, '_')}.json`)
   const writeSnap = (sid, why) => {
@@ -1534,9 +1549,9 @@ function cleanDebtText(raw) {
       const s = sessions.get(sid)
       if (s) hydrateDebt(sid, s)
       // 1) 会话相关：最近一条真实用户要求（截短），保留「压缩后仍知道刚在做什么」的把手
-      if (s && s.lastUser) parts.push(`他刚说：${String(s.lastUser).replace(/\s+/g, ' ').slice(0, 90)}`)
+      if (s && s.lastUser) parts.push(`他刚说：${clipSafe(snapSafe(s.lastUser), 90)}`)
       // 2) 会话相关：助手上一条结论（截短）
-      if (s && s.lastAsst) parts.push(`我说：${String(s.lastAsst).replace(/\s+/g, ' ').slice(0, 70)}`)
+      if (s && s.lastAsst) parts.push(`我说：${clipSafe(snapSafe(s.lastAsst), 70)}`)
       // 3) 会话相关事实：ref 指向该会话的 rid（前缀同 sidTag），或记录本身带该 sid；公开口径过滤
       try {
         const tag = sidTag(sid)
@@ -1546,7 +1561,7 @@ function cleanDebtText(raw) {
           if (r && sessRe.test(r)) return true
           return String(f.sid || '') === String(sid)
         }).slice(-3)
-        if (rel.length) parts.push(`这会话记的：${rel.map((f) => `${String(f.text).slice(0, 40)}（${f.id}${f.ref ? ' ref:' + f.ref : ''}）`).join('；')}`)
+        if (rel.length) parts.push(`这会话记的：${rel.map((f) => `${clipSafe(snapSafe(f.text), 40)}（${f.id}${f.ref ? ' ref:' + f.ref : ''}）`).join('；')}`)
       } catch { /* 会话事实筛不出就算了 */ }
       // 4) 在追（线索轨）：cue 命中该会话近期文本的优先，其余按全局开着的前几条降级补足
       try {
@@ -1555,17 +1570,17 @@ function cleanDebtText(raw) {
         const hit = th.filter((t) => t.cue && String(t.cue).split(/[，,]/).some((w) => w && sessText.includes(w.trim())))
         const rest = th.filter((t) => !hit.includes(t))
         const picked = [...hit.slice(0, 2), ...rest.slice(0, hit.length >= 2 ? 1 : 3 - hit.length)].filter(Boolean)
-        if (picked.length) parts.push(`在追：${picked.map((t) => `${String(t.text).slice(0, 30)}（${t.tid}）`).join('；')}`)
+        if (picked.length) parts.push(`在追：${picked.map((t) => `${clipSafe(snapSafe(t.text), 30)}（${t.tid}）`).join('；')}`)
       } catch { /* 线索读不出就算了 */ }
       try {
         const dues = dueSoonThreads().slice(0, 2)
-        if (dues.length) parts.push(`到期：${dues.map((t) => `${t.due} ${String(t.text).slice(0, 20)}（${t.tid}）`).join('；')}`)
+        if (dues.length) parts.push(`到期：${dues.map((t) => `${t.due} ${clipSafe(snapSafe(t.text), 20)}（${t.tid}）`).join('；')}`)
       } catch { /* 线索读不出就算了 */ }
       // 5) 全局降级：该会话没有相关事实时，才带最近几条公开事实，并给 ref 线索
       try {
         if (!parts.some((p) => p.startsWith('这会话记的'))) {
           const live = factsOk().slice(-2)
-          if (live.length) parts.push(`最近记的：${live.map((f) => `${String(f.text).slice(0, 34)}（${f.id}）`).join('；')}`)
+          if (live.length) parts.push(`最近记的：${live.map((f) => `${clipSafe(snapSafe(f.text), 34)}（${f.id}）`).join('；')}`)
         }
       } catch { /* 事实读不出就算了 */ }
       // 心情（陪伴轨道）不进 core 的压缩快照
@@ -1577,15 +1592,21 @@ function cleanDebtText(raw) {
       //    心情（陪伴轨）不算可带走的线索，不能因为有心情行就说「有线索」。
       const hasHandle = parts.some((p) => !p.startsWith('心情：'))
       if (!hasHandle) parts.push('本会话暂无可带走的线索；查旧事用 mem_recall。')
-      text = `【${why || '压缩'}快照】${parts.join('｜')}`
-      if (text.length > SNAP_MAX_CHARS) text = text.slice(0, SNAP_MAX_CHARS - 1) + '…'
+      text = `【${snapSafe(why || '压缩')}快照】${parts.join('｜')}`
+      // 红队 B 段修复（rc.6）：按码点截断（不切坏代理对），且预算按 UTF-16 长度仍 ≤ SNAP_MAX_CHARS
+      if (text.length > SNAP_MAX_CHARS) text = clipSafe(text, SNAP_MAX_CHARS - 1) + '…'
     } catch { text = '' }
     try {
       ensureDir(snapDir)
       // 内容没变就不重写：卡在系统提示里，变一个字整个前缀按未缓存重计费（实测一次 39 万 token）。
       try {
         const old = JSON.parse(readFileSync(snapFile(sid), 'utf8'))
-        if (old && old.text === text) return text
+        if (old && old.text === text) {
+          // 红队 B 段修复（rc.6）：同内容不重写文本（前缀缓存稳定），但快照已过期（≥24h）时只刷新 at，
+          // 否则 readSnap 的 24h 窗口会让旧快照永久不可见、同内容又永远不重写。
+          if (!(Date.now() - Number(old.at || 0) < 24 * 3600e3)) writeFileSync(snapFile(sid), JSON.stringify({ at: Date.now(), text }), 'utf8')
+          return text
+        }
       } catch { /* 没有旧的就写 */ }
       writeFileSync(snapFile(sid), JSON.stringify({ at: Date.now(), text }), 'utf8')
     } catch { /* 写不进就当没有 */ }
