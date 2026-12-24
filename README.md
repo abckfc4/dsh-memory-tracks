@@ -216,10 +216,13 @@ allowBuilds:
     order: 955                      # 注入卡排序
 ```
 
-### 实验（仅 `full` 生效，`core` 强制关闭；默认都关）
+### 压缩与实验（`core` 强制关闭）
 
 ```yaml
-    owner: false                    # 单 owner 压缩引擎（正式可选能力，默认关；full 下可在工作台「对话压缩」启停，需重启生效；core 强制关）
+    # 单 owner 压缩引擎：1.3.0-rc.5 起 full 下默认开启（正式主能力，不再要求先知道底层模块名再去手动点开）。
+    # 未显式写 owner 的已有安装升级后同样默认走到可用 owner 路径；显式 owner: false 与工作台「对话压缩」关闭始终被尊重、不会偷偷重开。
+    # core 档强制关闭；宿主内建/其他压缩器在位、模块缺失或不兼容时安全让位（fail-soft，不抢座、不影响聊天），状态与原因在工作台「对话压缩」卡可见。
+    # owner: false                  # 显式关闭：写明即尊重
     shadow: false                   # shadow-run 观察器（实验性，默认关；true 才注册 llm/stream 旁听）
     autoDistill: false              # 自动归纳候选（需配置 API Key；默认关；也可在工作台「自动整理 → 模型归纳设置」里开关）
     distillDaily: false             # 每日自动归纳（默认关；同上）
@@ -233,7 +236,7 @@ allowBuilds:
     # 其余 owner* / shadowDir / distill* / biliDbPath 等见进阶文档
 ```
 
-> 实验/陪伴能力的完整说明、35 工具表、shadow-run、billion-context 只读导入、owner 引擎、性能与索引、M3 安全细节，全部在 [docs/ADVANCED.zh.md](docs/ADVANCED.zh.md)（英文：[docs/ADVANCED.md](docs/ADVANCED.md)）。
+> 压缩主能力的完整说明（默认策略、让位规则、费用与隐私、怎么关/回退）、35 工具表、shadow-run、billion-context 只读导入、owner 引擎、性能与索引、M3 安全细节，全部在 [docs/ADVANCED.zh.md](docs/ADVANCED.zh.md)（英文：[docs/ADVANCED.md](docs/ADVANCED.md)）。
 
 ## 工具（`edition: core` 14 个）
 
@@ -304,7 +307,7 @@ node --test tests/visual.test.mjs
 
 ## 边界
 
-1. 默认不接管宿主的压缩引擎；只有 `edition: full` 且显式 `owner: true`（或工作台「对话压缩」启用）才启用单 owner 压缩引擎，且先要把宿主自带的压缩实现（`compaction-basic` / billion-context）关掉；座位被占、宿主模块缺失或不兼容时 fail-soft（不抢座、不拖垮插件，状态与原因在工作台可见），可停用并重启切回宿主压缩。`edition: core` 下 `owner` / `shadow` 强制关闭。
+1. 压缩引擎（1.3.0-rc.5 起 full 档默认启用）：插件先从真实宿主拓扑判定能否成为唯一 owner——宿主内建/其他压缩器在位（`compaction-basic` / billion-context 等）、宿主模块缺失或不兼容时安全让位（fail-soft：不抢座、不影响聊天，状态与原因在工作台「对话压缩」卡可见）。显式 `owner: false` 与工作台关闭始终被尊重；停用并重启即回退宿主压缩。`edition: core` 下 `owner` / `shadow` 强制关闭。owner 摘要走你配置的模型服务，会产生真实费用，统计在 `owner-stats.json` 只记数字不含摘要原文。
 2. 本地优先：默认只读写本地文件；语义检索在用户自备运行库与本地权重后本机跑，插件不自动联网下载；只有开启自动归纳或 owner 摘要（你配置的模型服务）时才会联网。
 3. **原文轨永不删**：超过 `maxRawDays` 的日子按月压缩进 `archive/`；压缩并校验成功才移走原目录，失败就原地留着。
 4. 删掉数据目录即可归零；不写宿主 profile。
@@ -312,6 +315,10 @@ node --test tests/visual.test.mjs
 ## License
 
 MIT · Copyright (c) 2026 dsh-memory-tracks contributors
+
+## 第三方与致谢
+
+可选实验性的 billion-context 兼容/互操作模块读取其产生的数据、观察共存状态；不包含其软件包或二进制。感谢 [billion-context](https://github.com/ranxianglei/billion-context) 及其作者 ranxianglei 的工作；上游许可证包含额外的产品出处标注条款，完整文本与适用范围见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。
 
 ## 姊妹项目
 
