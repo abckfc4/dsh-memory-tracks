@@ -11,4 +11,4 @@
 *.tgz binary
 *.gz binary
 *.zst binary
-icon.svg -text
+icon.svg text eol=lf
