@@ -3,7 +3,8 @@ name: CI
 # 公开仓库质量门：零新增依赖、离线、不联网。
 # 分组原则：
 #   - core：自包含套件（临时目录 + mock，Node 22/24 × Ubuntu/Windows 全矩阵）
-#   - browser：需要本机 Edge/Chrome 的 UI 套件（可选 job，装 chromium 后跑；测试自身在无浏览器时如实 skip）
+#   - browser-ui：需要真实 Chrome/Edge 的 UI 套件，在自带浏览器的 Windows runner 上跑
+#     （密钥保存成功路径依赖 Windows DPAPI；无保护后端的 Linux 按设计拒绝落盘，不能拿它验保存成功）
 #   - owner：需要 DSH 宿主模块（@deepseek-ai/dsh-compaction）的套件，无法在公开 runner 上获得，
 #     不进 CI——按设计它会显式失败而不是假绿，所以干脆不排程；本地/维护者环境另行运行。
 # Linux 无 DPAPI：distill-dpapi/distill-key 里 Windows 专属项按测试自身条件 skip（仅 Windows 有 DPAPI），
@@ -29,6 +30,9 @@ jobs:
         node: [22, 24]
     steps:
       - uses: actions/checkout@v4
+        with:
+          # upgrade.test.mjs 要对照已发布的 v1.0.2 标签；默认浅克隆只取当前提交，会退到 HEAD 误报。
+          fetch-depth: 0
       - uses: actions/setup-node@v4
         with:
           node-version: ${{ matrix.node }}
@@ -68,29 +72,32 @@ jobs:
         shell: bash
 
   browser-ui:
-    name: browser-ui (ubuntu, node 22)
-    runs-on: ubuntu-latest
-    # 可选质量门：UI 套件在无浏览器时会如实 skip；这里装 chromium 让它们真跑。
+    name: browser-ui (windows, node 22)
+    runs-on: windows-latest
+    # UI 套件在无浏览器时会如实 skip；Windows runner 自带浏览器，这里先定位，找不到直接报错。
     continue-on-error: false
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
           node-version: 22
-      - name: 安装 Chrome/Chromium
+      - name: 定位 Chrome / Edge
+        shell: pwsh
         run: |
-          set -e
-          while ! sudo apt-get update -y; do sleep 5; done
-          sudo apt-get install -y chromium-browser || sudo apt-get install -y chromium || true
-          CHROME=$(command -v chromium-browser || command -v chromium || command -v google-chrome || true)
-          echo "CHROME_PATH=$CHROME" >> "$GITHUB_ENV"
-          echo "resolved CHROME_PATH=$CHROME"
+          $cands = @(
+            "$env:ProgramFiles\Google\Chrome\Application\chrome.exe",
+            "${env:ProgramFiles(x86)}\Google\Chrome\Application\chrome.exe",
+            "$env:ProgramFiles\Microsoft\Edge\Application\msedge.exe",
+            "${env:ProgramFiles(x86)}\Microsoft\Edge\Application\msedge.exe"
+          )
+          $chrome = $cands | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
+          if (-not $chrome) { throw "没有找到 Chrome 或 Edge，UI 套件不能静默 skip" }
+          "CHROME_PATH=$chrome" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          Write-Output "resolved CHROME_PATH=$chrome"
       - name: UI 套件
         run: |
           set -e
-          if [ -z "$CHROME_PATH" ]; then
-            echo "未解析到 chromium，UI 套件将按测试自身逻辑 skip（不假绿）"
-          fi
+          if [ -z "$CHROME_PATH" ]; then echo "CHROME_PATH 未设置"; exit 1; fi
           for t in visual a11y-ui distill-ui product-readiness-ui; do
             echo "== tests/$t.test.mjs"
             node --test "tests/$t.test.mjs"
