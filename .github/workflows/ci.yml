@@ -115,7 +115,11 @@ jobs:
         with:
           node-version: 22
       - name: 打包干跑（不落盘，只校验清单）
-        run: npm pack --ignore-scripts --dry-run --json > pack-dry.json && node -e "const j=require('./pack-dry.json')[0];const n=j.entryCount;console.log('files:',n);if(n<80||n>120)throw new Error('包文件数异常: '+n);console.log('size:',j.size,'unpacked:',j.unpackedSize)"
+        run: |
+          npm pack --ignore-scripts --dry-run --json > pack-dry.json
+          # 1.3.0 发布包实测 130 个文件（npm registry fileCount 同为 130）；旧门槛 80–120 是 rc 前的基线。
+          # 保留上下界是为了抓掉整块漏包或误带 node_modules，不是把文件总数钉死。
+          node -e "const j=require('./pack-dry.json')[0];const n=j.entryCount;console.log('files:',n);if(n<120||n>160)throw new Error('包文件数异常: '+n);console.log('size:',j.size,'unpacked:',j.unpackedSize)"
         shell: bash
       - name: 包内不含私有产物
         run: |
