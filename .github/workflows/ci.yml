@@ -8,8 +8,8 @@ name: CI
 #   - owner：需要 DSH 宿主模块（@deepseek-ai/dsh-compaction）的套件，无法在公开 runner 上获得，
 #     不进 CI——按设计它会显式失败而不是假绿，所以干脆不排程；本地/维护者环境另行运行。
 # Linux 无 DPAPI：distill-dpapi 的 Windows 专属项按条件 skip，注入式 unsupported / POSIX chmod
-# 仍照常验收。distill-key / distill-privacy / product-readiness 的持久化用例要求真实系统保护，
-# 由 Windows 的两个 Node 矩阵跑；其余离线套件照常在 Linux 上跑。
+# 仍照常验收。distill-key / distill-neutral / distill-privacy / product-readiness 的用例要求
+# 真实系统保护来持久化 API Key，由 Windows 的两个 Node 矩阵跑；其余离线套件照常在 Linux 上跑。
 on:
   push:
     branches: [main, master]
@@ -58,17 +58,17 @@ jobs:
       - name: node:test 套件（离线 mock，无浏览器依赖的项）
         run: |
           set -e
-          for t in distill-neutral http-defense legacy-csrf provider-live-smoke quickstart-uat; do
+          for t in http-defense legacy-csrf provider-live-smoke quickstart-uat; do
             echo "== tests/$t.test.mjs"
             node --test "tests/$t.test.mjs"
           done
           if [ "$RUNNER_OS" = "Windows" ]; then
-            for t in distill-key distill-privacy product-readiness; do
+            for t in distill-key distill-neutral distill-privacy product-readiness; do
               echo "== tests/$t.test.mjs"
               node --test "tests/$t.test.mjs"
             done
           else
-            echo "Windows 专属持久化套件（distill-key / distill-privacy / product-readiness）在 $RUNNER_OS 跳过，由 Windows 矩阵覆盖"
+            echo "Windows 专属持久化套件（distill-key / distill-neutral / distill-privacy / product-readiness）在 $RUNNER_OS 跳过，由 Windows 矩阵覆盖"
           fi
         shell: bash
         env:
