@@ -7,8 +7,9 @@ name: CI
 #     （密钥保存成功路径依赖 Windows DPAPI；无保护后端的 Linux 按设计拒绝落盘，不能拿它验保存成功）
 #   - owner：需要 DSH 宿主模块（@deepseek-ai/dsh-compaction）的套件，无法在公开 runner 上获得，
 #     不进 CI——按设计它会显式失败而不是假绿，所以干脆不排程；本地/维护者环境另行运行。
-# Linux 无 DPAPI：distill-dpapi/distill-key 里 Windows 专属项按测试自身条件 skip（仅 Windows 有 DPAPI），
-# 其余 fail-closed / POSIX chmod 语义照常断言——这正是要在 Linux 上验证的行为。
+# Linux 无 DPAPI：distill-dpapi 的 Windows 专属项按条件 skip，注入式 unsupported / POSIX chmod
+# 仍照常验收。distill-key / distill-privacy / product-readiness 的持久化用例要求真实系统保护，
+# 由 Windows 的两个 Node 矩阵跑；其余离线套件照常在 Linux 上跑。
 on:
   push:
     branches: [main, master]
@@ -57,10 +58,18 @@ jobs:
       - name: node:test 套件（离线 mock，无浏览器依赖的项）
         run: |
           set -e
-          for t in distill-key distill-neutral distill-privacy http-defense legacy-csrf product-readiness provider-live-smoke quickstart-uat; do
+          for t in distill-neutral http-defense legacy-csrf provider-live-smoke quickstart-uat; do
             echo "== tests/$t.test.mjs"
             node --test "tests/$t.test.mjs"
           done
+          if [ "$RUNNER_OS" = "Windows" ]; then
+            for t in distill-key distill-privacy product-readiness; do
+              echo "== tests/$t.test.mjs"
+              node --test "tests/$t.test.mjs"
+            done
+          else
+            echo "Windows 专属持久化套件（distill-key / distill-privacy / product-readiness）在 $RUNNER_OS 跳过，由 Windows 矩阵覆盖"
+          fi
         shell: bash
         env:
           WB_SCREENS_DIR: ${{ runner.temp }}/wb-screens

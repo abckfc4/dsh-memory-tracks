@@ -253,6 +253,9 @@ ok(typeof llmHandler === 'function', 'shadow 打开：注册了 llm/stream 监�
   // 改成不含 m1 的块（内容字节数不变 → size 相同，只有 mtime 变 → 仍会重读）
   const sameSizeLine = JSON.stringify({ session_id: SID, block_id: 'k1', tier: 1, active: true, effective_msg_ids: ['zz'] }) + '\n'
   ok(Buffer.byteLength(sameSizeLine) === statSync(mf).size, 'manifest 缓存 fixture：改写后 size 相同（只靠 mtime 判定重读）')
+  // Windows 的文件时间戳可能按系统时钟刻度更新：两次写入若落在同一刻度，mtime 不会变。
+  // 等超过一个刻度再改写，确保这里验证的是新 mtime，而不是碰运气跨了刻度（Node 22 上已复现）。
+  { const t0 = Date.now(); while (Date.now() - t0 < 40) { /* spin */ } }
   writeFileSync(mf, sameSizeLine, 'utf8')
   const c2 = ob3.observe({ sessionId: SID, messages: [{ role: 'user', id: 'm1', content: 'hello' }] })
   ok(c2 && c2.would_rewrite === false, 'manifest 变更（size 相同、mtime 变化）后重读生效')
