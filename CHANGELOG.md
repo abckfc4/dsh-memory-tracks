@@ -1,6 +1,6 @@
-## 1.3.1-rc.1（兼容性修复候选，未发布）
+## 1.3.1-rc.1（预发布，2026-12-28）
 
-> 针对 DeepSeek Harness **0.4.0-rc.1** 的真实迁移修复；当前 npm 已发布仍是 **1.3.0**，本候选不声称已发布。数据格式、工具集（full 35 / core 14）不变。
+> **1.3.1-rc.1 已发布到 npm（`next` 预发布通道）与 GitHub Releases（Pre-release，2026-12-28）**。npm 的 `latest` 仍指向正式版 **1.3.0**；安装此候选请用 `npm install dsh-memory-tracks@1.3.1-rc.1` 或 `@next`。它是针对 DeepSeek Harness **0.4.0-rc.1** 的兼容性修复预发布，数据格式、工具集（full 35 / core 14）不变。
 
 ### DSH 0.4.0-rc.1 适配
 
@@ -16,6 +16,7 @@
 ### Linux 可移植性（Debian 13 / Node 24.24.0 实测）
 
 - **发布校验不再写死 Windows 解包器**：`scripts/verify-published-release.mjs` 在 Windows 仍默认用 `C:/Windows/System32/tar.exe`，其它平台用 PATH 上的 `tar`；CLI smoke 的假宿主现在会执行插件注册的 `effect` / `dispose` 清理回调，避免临时数据目录的可选本地服务让冒烟进程挂住。此前 Windows 上能过，部分是因为现役实例占着 18800；Linux 上空着端口反而暴露了泄漏。`verify-published-release.test.mjs` 在 Windows 与 Debian 均 9/9、退出 0。
+- **发行验收器不再把自己的检测规则误报成泄漏**：npm 包实际包含校验器脚本与它的测试文件，二者源码里的内部路径标记字面量曾被校验器自己的隐私扫描命中（真实 tgz 验收 13/14、退出 1）。内部标记改为运行时拼接，文件名和正文扫描强度不降；新增 V10「真实校验器与测试随包不自命中」、V11「普通文本夹带内部标记仍被拦下」回归。离线 11/11，最终 tgz 实际验收 14/14、退出 0。
 - **蒸馏回归在 Linux 用明确的测试替身验逻辑**：新增 `tests/test-safe-storage.mjs`（只供测试的可逆替身，**不是加密**，生产代码不引用）；`distill-key`、`distill-neutral`、`distill-privacy`、`product-readiness` 通过已有的 `distillStoreOpts` 注入它，并把 POSIX `0600/0700` 权限用例补成合法的带 provider/model 保存。Linux 四套分别 25/25、10/10、5/5、8/8，全部退出 0；此前 14/0/1/7 的非失败计数之外原有 20 个失败，以及 `distill-neutral` 跑完不退出，均不再复现。生产实现在 Linux 无可用保护时仍 fail-closed，真实 DPAPI 用例仍只在 Windows 跑；替身不改变这一点。
 - **CI 与边界**：`.github/workflows/ci.yml` 的四个套件从“仅 Windows”改为两平台都跑；`distill-dpapi`、浏览器依赖套件分工不变。修改后 Linux 原始矩阵 45 套、2017 项通过、0 失败、非零退出 0；其中 `a11y-ui` / `visual` 各 1 项仅静态规则，另外五个需要浏览器或宿主拓扑的 UI 套件仍是 0 断言退出 0，不能算功能验收；真实浏览器 UI 与 Windows DPAPI 按各自专门套件验收。
 

@@ -6,7 +6,7 @@
  *   V2 registry 元数据模式：mock registry（versions/dist-tags/dist.integrity/shasum）→ 下载 → 哈希一致 → 全过
  *   V3 integrity 不匹配（篡改 tarball）→ 对应 check 失败、退出码 1
  *   V4 registry 404 / 版本不存在 → 退出码 3
- *   V5 包内含禁止文件（mock tarball 加 final-acceptance）→ check 失败
+ *   V5 包内含禁止文件（mock tarball 加内部验收文件）→ check 失败
  *   V6 用法错误：缺参数 / 未知选项 → 退出码 2
  *   V7 --skip-smoke 跳过 CLI smoke 仍全过
  *   V8 name@version 解析（scoped name）
@@ -41,7 +41,7 @@ function cpFiltered(from, to) {
     else cpSync(f, join(to, n))
   }
 }
-// 本测试文件与 _worker 等含字面量 'final-acceptance'/'v102-index' 断言文案，拷进 mock 包会误触
+// 本测试文件与 _worker 等含断言文案，拷进 mock 包会误触
 // 私密标记扫描；只拷公开产品测试（不含本套件与新增 scripts 套件）。
 // fixtures 目录含中文文件名（部分 Windows 代码页下 tar.exe 解包会失败），跳过；
 // 为补足文件数到真实发布包量级（90 文件），用中性合成小文件填充 tests/fixtures-shape/。
@@ -149,7 +149,8 @@ test('V4 registry 404 / 版本不存在 → 退出码 3', async () => {
 
 test('V5 包内含禁止文件 → check 失败', async () => {
   const src = mkdtempSync(join(work, 'v5-src-'))
-  makePkgDir(src, { files: { 'tests/final-acceptance.test.mjs': '// 内部\n' } })
+  const internalName = ['final', 'acceptance'].join('-') + '.test.mjs'
+  makePkgDir(src, { files: { ['tests/' + internalName]: '// 内部\n' } })
   const tgz = await packTarGz(join(src, 'package'), join(work, 'v5.tgz'))
   const r = await run(parseArgs(['dsh-memory-tracks@1.2.0', '--local-tgz', tgz, '--skip-smoke', '--keep', join(work, 'v5-keep')]))
   assert.equal(r.code, 1)
@@ -186,4 +187,28 @@ test('V9 CLI 入口：--help 退出 0、无参数退出 2', () => {
   assert.equal(h.status, 0); assert.match(h.stdout, /verify-published-release/)
   const u = spawnSync(NODE, [join(REPO, 'scripts', 'verify-published-release.mjs')], { encoding: 'utf8' })
   assert.equal(u.status, 2)
+})
+
+test('V10 真实校验器与测试随包时，不把自己的检测标记误报成泄漏', async () => {
+  const src = mkdtempSync(join(work, 'v10-src-'))
+  const pkgDir = makePkgDir(src)
+  mkdirSync(join(pkgDir, 'scripts'), { recursive: true })
+  cpSync(join(REPO, 'scripts', 'verify-published-release.mjs'), join(pkgDir, 'scripts', 'verify-published-release.mjs'))
+  cpSync(join(REPO, 'tests', 'verify-published-release.test.mjs'), join(pkgDir, 'tests', 'verify-published-release.test.mjs'))
+  const tgz = await packTarGz(pkgDir, join(work, 'v10.tgz'))
+  const r = await run(parseArgs(['dsh-memory-tracks@1.2.0', '--local-tgz', tgz, '--skip-smoke', '--keep', join(work, 'v10-keep')]))
+  assert.equal(r.code, 0, JSON.stringify(r.report.checks.filter((c) => !c.pass)))
+  assert.equal(r.report.privateHits, 0)
+  assert.ok(r.report.checks.some((c) => c.name.includes('隐私标记') && c.pass))
+})
+
+test('V11 普通文本夹带内部标记时，隐私扫描仍能拦下（不靠放水消除误报）', async () => {
+  const src = mkdtempSync(join(work, 'v11-src-'))
+  const marker = ['_', 'promo'].join('')
+  makePkgDir(src, { files: { 'docs/probe.txt': 'leaked ' + marker + ' marker\n' } })
+  const tgz = await packTarGz(join(src, 'package'), join(work, 'v11.tgz'))
+  const r = await run(parseArgs(['dsh-memory-tracks@1.2.0', '--local-tgz', tgz, '--skip-smoke', '--keep', join(work, 'v11-keep')]))
+  assert.equal(r.code, 1)
+  assert.ok(r.report.privateHits >= 1)
+  assert.ok(r.report.checks.some((c) => !c.pass && c.name.includes('隐私标记')))
 })
