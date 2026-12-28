@@ -14,6 +14,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { apply } from '../index.js'
+import { TEST_WORKBENCH_STORE_OPTS } from './test-safe-storage.mjs'
 import { readTgzBuffer, writeTgz } from '../lib/archive.mjs'
 import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, existsSync, readdirSync, statSync, rmSync, renameSync } from 'node:fs'
 import { createServer as createHttp } from 'node:http'
@@ -69,7 +70,7 @@ async function startEnv(dir, cfg = {}) {
     tools: { register(d) { tools.set(d.name, d); return () => { tools.delete(d.name) } } },
   }
   const secretsDir = cfg.distillSecretsDir || join(tmpRoot, 'secrets-' + Math.random().toString(36).slice(2, 8))
-  apply(ctx, { dir, reflectAuto: false, autoRecall: false, inject: false, webPort: port, distillSecretsDir: secretsDir, ...cfg })
+  apply(ctx, { dir, reflectAuto: false, autoRecall: false, inject: false, webPort: port, distillSecretsDir: secretsDir, distillStoreOpts: TEST_WORKBENCH_STORE_OPTS, ...cfg })
   const base = `http://127.0.0.1:${port}`
   for (let i = 0; i < 120; i++) { try { const r = await fetch(base + '/api/wb/meta'); if (r.ok) break } catch { /* retry */ } await sleep(25) }
   const getJson = async (p) => { const r = await fetch(base + p); return { status: r.status, body: await r.json() } }

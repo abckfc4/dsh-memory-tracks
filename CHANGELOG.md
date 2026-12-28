@@ -1,3 +1,33 @@
+## 1.3.1-rc.1（兼容性修复候选，未发布）
+
+> 针对 DeepSeek Harness **0.4.0-rc.1** 的真实迁移修复；当前 npm 已发布仍是 **1.3.0**，本候选不声称已发布。数据格式、工具集（full 35 / core 14）不变。
+
+### DSH 0.4.0-rc.1 适配
+
+- **请求失败恢复迁移到 `agent/request-finish`**：rc.1 已移除 `agent/request-error`。owner 的自动压缩按宿主版本选线：0.4+ 只挂新事件，从 `reason.kind`（`error` / `aborted`）与 `reason.failure.code` 判断 `CONTEXT_WINDOW_EXCEEDED`；0.3 及更早宿主保留旧事件，旧版不丢恢复能力。只有失败且未取消的尝试才重试，成功/普通限流错误只调用一次 `next()`。
+- **补齐 rc.1 的 `max-tokens` 输出上限截断恢复**：`reason.kind === 'max-tokens'` 且带 `reason.maxTokens` 时，如有可压缩区间返回 `{ kind: 'retry', beforeResend }`；真正压缩发生在 `beforeResend`，失败不抛、不留半截 surface，没有可压缩区间不空重发，同一 agent 的重试受 `maxOverflowRetries` 上限约束。
+- **移植 rc.1 的 `answered-history` / `keepUnread` 区间选择**：初始 system 仍永久保护，但已有回答的首条 user 可以压入 checkpoint。压力触发与手动 `/compact` 用 `keepUnread=true`，保留末尾未读的 assistant（含工具调用）和 tool/result；溢出与 `max-tokens` cut 用 `keepUnread=false`，允许把未读尾部一并压入，避免旧的「保护首条 user / 保留尾部」算法在 `[S,U1,A1(call),T1]` 这类尾部返回空区间。`compactRegion` 在 0.4+ 也按同一规则只拒绝初始 system。
+- **摘要输出上限按 rc.1 运行期预扣**：`LlmRuntime` 会按输入占用窗口下调 `maxTokens`；摘要先按同一保守公式估算可请求上限。截断时若 `finish.maxTokens` 明确小于本次请求，说明运行期已经压低 cap，不再把请求翻倍，而是改走更小分段的滚动摘要；成功事件记录最终一次请求的 cap。现代压力判断也不再因默认输出上限大于窗口而提前放弃（消息预算只用于显式保留原始尾部的换算，负数按 0）。
+- **对齐 rc.1 压力触发口径与默认保留量**：0.4+ 的阈值改为 `floor(min(contextWindow × thresholdRatio, contextWindow − headroomTokens))`，不再扣请求输出预留。rc.1 默认 `retainTail=false`，本插件在 0.4+ 未显式配置 `ownerRetainRatio` 时压力压缩也使用 `retainTokens=0`，只保留 `keepUnread` 要求留下的未读步骤；显式配置 `ownerRetainRatio` 仍按 `contextWindow − reservedCompletionTokens` 的消息预算保留整节点。0.3 继续旧默认 0.16 与旧公式。真实宿主探针暴露过问题：最初把旧默认 0.16 带进 rc.1 后，每次压完仍保留过大的尾部，三次「已提交替换但重测仍超阈值」被记为连续失败并熔断；按 rc.1 默认改为 0 后才闭环。
+- **低阈值配置不再被旧默认值误拒（独立审阅修复）**：OpenCode 免费模型只读审阅最终 diff 时抓到，0.4+ 省略 `ownerRetainRatio` 虽按 0 保留，探针与安装校验却仍拿旧默认 0.16 比较，导致 `ownerThresholdRatio ≤ 0.16` 时 `invalid_config`、owner 不安装。现在入口把 `retainExplicit` 传到探针/引擎，两者统一按有效保留量校验；省略 retention 时 `0.05 / 0.1 / 0.16` 均可安装，显式 `retainRatio=0.16` 配 `threshold=0.1` 仍在占座前拒绝，0.3 旧策略仍要求 `0.16 < threshold`。新增探针/安装/真实 `apply` 回归共 10 项。
+- **中断的助手消息不冒充完整结论**：rc.1 取消生成时会把已产出的片段标成 `assistant/message` + `interrupted:true`，正文在 `message.content`。原文轨继续保留这段真实片段并标 `interrupted:true`，但不再用它覆盖「上一条助手结论」或写进压缩快照；正常完整的助手消息行为不变。
+- **回归**：新增 `tests/owner-request-finish.test.mjs`（真实 rc.1 模块下 39/39，覆盖新事件、cut 回调、压力边界、rc1 默认保留量/显式保留、低阈值探针/安装校验、输出上限预扣与 lowered 降级）和 `tests/owner-rc1-selection.test.mjs`（14/14，覆盖 answered-history、keepUnread、真实区间替换、`compactRegion` 首条 user 放行与 system 拒绝）。既有 `owner.test.mjs` 中锁定旧选择策略的回归在 0.4 模块下显式跑旧分支（198/198）；真实 rc.1 模块上 `owner-ga` 98/98（含低阈值真实入口 3 项）、`owner-dispose` 26/26、`owner-cross-instance` 37/37，六套合计 412/412。现装 0.3.0-rc.4 模块上六套合计 409/409，旧宿主全套 `selftest` 76/76；快照/注入/召回回执在 rc.1 为 46/112/136 全过。`1.3.0` 原先只有兼容声明上界放宽，不能证明新事件恢复链真的工作；本候选以真实派发、实际替换、压后测量与重启回放为准。完整矩阵与冷装探针结果在各次最终打包后复验并记入证据目录。
+
+### Linux 可移植性（Debian 13 / Node 24.24.0 实测）
+
+- **发布校验不再写死 Windows 解包器**：`scripts/verify-published-release.mjs` 在 Windows 仍默认用 `C:/Windows/System32/tar.exe`，其它平台用 PATH 上的 `tar`；CLI smoke 的假宿主现在会执行插件注册的 `effect` / `dispose` 清理回调，避免临时数据目录的可选本地服务让冒烟进程挂住。此前 Windows 上能过，部分是因为现役实例占着 18800；Linux 上空着端口反而暴露了泄漏。`verify-published-release.test.mjs` 在 Windows 与 Debian 均 9/9、退出 0。
+- **蒸馏回归在 Linux 用明确的测试替身验逻辑**：新增 `tests/test-safe-storage.mjs`（只供测试的可逆替身，**不是加密**，生产代码不引用）；`distill-key`、`distill-neutral`、`distill-privacy`、`product-readiness` 通过已有的 `distillStoreOpts` 注入它，并把 POSIX `0600/0700` 权限用例补成合法的带 provider/model 保存。Linux 四套分别 25/25、10/10、5/5、8/8，全部退出 0；此前 14/0/1/7 的非失败计数之外原有 20 个失败，以及 `distill-neutral` 跑完不退出，均不再复现。生产实现在 Linux 无可用保护时仍 fail-closed，真实 DPAPI 用例仍只在 Windows 跑；替身不改变这一点。
+- **CI 与边界**：`.github/workflows/ci.yml` 的四个套件从“仅 Windows”改为两平台都跑；`distill-dpapi`、浏览器依赖套件分工不变。修改后 Linux 原始矩阵 45 套、2017 项通过、0 失败、非零退出 0；其中 `a11y-ui` / `visual` 各 1 项仅静态规则，另外五个需要浏览器或宿主拓扑的 UI 套件仍是 0 断言退出 0，不能算功能验收；真实浏览器 UI 与 Windows DPAPI 按各自专门套件验收。
+
+### 工作台 · 记忆库日签、潮汐直达与年轮操作
+
+- **原话时间线改成一张张独立的「日签」**：每个本地日历日一张独立卡片，左栏是醒目的年月/大号日号/星期/今天·昨天章，右栏只放这一天的公开原话，栏头写清完整日期、条数和用户/助手分布；相邻日期的卡片用纸张色调区分，窄屏自动折成顶部日期条。每条原话仍可展开读全文和关联事实，时分交给 `<time>`，完整日期留在 datetime 与悬停提示里。没记录的天展示自己的空态，不再让用户从连续流水里猜日期分界。
+- **记忆潮汐真正落到指定日**：七枚邮戳携带自己的 `YYYY-MM-DD`，点击后进入记忆库→原话时间线，只筛并展示那一天；页面滚到目标日签、高亮到达、键盘焦点落在日期标题，顶部「正在翻阅…」可一键回全部日期。空邮戳也进对应日期的空态。服务端 `GET /api/wb/raw?date=YYYY-MM-DD` **先按本地日筛选再取 limit**，所以目标日可落在默认最新 80 条之外；私密/隔离始终不返回，非法日期返回空和 `invalidDate:true` 而不退化为全部。顺手修正 `truncated`：多取一条只用于确认真有下一条，恰好满 limit 不再误报还有更多。
+- **长历史真的能从头翻到尾**：`GET /api/wb/raw` 增加 `offset`（在日期/角色/关键字筛选之后计数）。记忆库首屏仍是最近 80 条，有更早内容时底部出现「继续往前翻」并如实写「已显示最近 80 条，更早的原话还没翻完」；点击按同一筛选续页、按 uid/rid 去重，翻完显示「时间线的书页到底了」。翻页边界切开同一天时，新页会续接并合并回原来那张日签，不会出现两张同名日期；测试库 83 条公开原话首批 80 条里最老那天只显示 72 条，翻完合成完整 75 条且总 ID 83 个不重不漏。指定日/筛选无命中时也不再误报「这一天没有公开原话」，而是「没有符合当前筛选的公开原话」并提示清关键字或恢复全部角色，日期筛选保持不动。
+- **记忆年轮操作补齐并写明**：观星台底部操作条直接列出左键拖旋转、右键拖平移、Shift+拖平移、滚轮缩放、双击复位、点星珠读全文；工具栏新增缩小/放大按钮。右键/中键/Shift+左键拖动进入明确的平移态和 move 光标，只有真正左键单击才选中；拖动期间暂停自转，旋转拖完停止自转；Shift+方向键平移，R/复位清零并恢复自转。顺手修正原话阅读卡的时间显示：内部点以前只存 `t` 却被当 `at` 读，明明有记录却显示「时间 · —」，现在显示真实日期时分。
+- **验证**：新增 `tests/memory-library-ui.test.mjs`（静态约束 + 临时库 API + 真 Edge 无头输入）：本机 Node 24.23.0 下 3/3；API 覆盖 offset 三页拼接、筛选后游标、准确 truncated，真浏览器覆盖 83 条翻页并合并同日、指定日无命中筛选空态；真实鼠标事件验证右键按下 `gesture=pan/button=right/cursor=move`、位移累计 `(64,38)`、阅读卡不变，左键旋转不改平移，空邮戳直达空态。既有 `a11y-ui` 2/2（1280/360 对比度、焦点、溢出）、`visual` 2/2、`product-readiness-ui` 1/1、`workbench-ui` 12/12、`product-readiness` 8/8、`selftest` 76/76。`workbench.test` 直接跑时因本机真实用户配置里有 Key，既有环境假设失败一项（131 过/1 失败）；把 `APPDATA` 指向空临时目录隔离后 132/132，不是本轮改动引入。
+- **CI 补漏**：手工吸收外部补丁的 CI 部分——`core` 补排 `injection-stats`、`modelid-guard`、`npm-arg-guard`、`recall-receipts`、`redirect-guard`、`semantic`、`snapshot` 七套离线旧式自计，`node:test` 补排 `verify-published-release`；`browser-ui` 补排旧式 `injection-ui`、`recall-ui`，并加入新的 `memory-library-ui`。`owner*`（含未跟踪的 rc1 两套）继续只在有宿主模块的维护环境跑。
+
 ## 1.3.0（正式发行，2026-12-24）
 
 > **1.3.0 已正式发布到 npm 与 GitHub Releases**。它是 1.3.0-rc.8 的转正版：功能行为与 rc.8 相同，另外同步正式版本号/发行状态元数据与面向用户的发行文档，并更新发行状态相关测试；历史 rc 小节保留为开发记录。数据格式与 1.2.0 相同，工具集不变（full 35 / core 14）。

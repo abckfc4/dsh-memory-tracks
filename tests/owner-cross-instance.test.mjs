@@ -18,7 +18,7 @@
  * 全部临时目录 + 本地 fake 宿主；不联网、不碰真实数据目录。
  */
 import { apply, testing } from '../index.js'
-import { loadHostModules } from '../lib/owner-engine.mjs'
+import { loadHostModules, usesRequestFinish } from '../lib/owner-engine.mjs'
 import { mkdtempSync, mkdirSync, rmSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import { join, dirname } from 'node:path'
@@ -50,7 +50,7 @@ const { Context } = Cordis
 const tmp = mkdtempSync(join(tmpdir(), 'owner-cross-instance-'))
 let portSeq = 19550
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
-const HOOKS = ['agent/pre-step', 'agent/status', 'session/event', 'agent/request-error']
+const HOOKS = ['agent/pre-step', 'agent/status', 'session/event', usesRequestFinish(host) ? 'agent/request-finish' : 'agent/request-error']
 const hookCount = (root, name) => (root.events._hooks[name] || []).length
 const mkAgent = (sid) => ({
   session: { id: sid, surface: { nodes: [], replaceGenerator: 0, replaceGeneration: 0 }, requestHeader: () => undefined },

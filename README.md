@@ -19,7 +19,7 @@
   <img alt="DSH plugin" src="https://img.shields.io/badge/DSH-plugin-8b5cf6">
 </p>
 
-> **发行状态：v1.3.0 已正式发布**（npm 与 GitHub Releases，2026-12-24）。相对 1.2.0：工作台「纸上天文台」第三轮视觉精修；工作台真实闭环、OS 保护 API Key 存储、无默认厂商的模型归纳设置、使用反馈参与召回、meow-memory 单向导入与主线切换、可选语义召回准备、「最近回忆记录」一键反馈与只读「注入占用 · 召回概览」实验卡。数据格式与 1.2.0 相同，工具数不变（core 14 / full 35）。发行说明见 [CHANGELOG](CHANGELOG.md)，发布检查见 [发行检查清单](docs/RELEASE-CHECKLIST.md)。
+> **发行状态：v1.3.0 已正式发布**（npm 与 GitHub Releases，2026-12-24）；**v1.3.1-rc.1 是未发布的兼容性修复候选**，针对 DSH 0.4.0-rc.1 补齐 `agent/request-finish` 的溢出/截断恢复、压力阈值、`answered-history` / `keepUnread` 区间选择和摘要输出上限适配，见 [CHANGELOG](CHANGELOG.md)。v1.3.0 相对 1.2.0：工作台「纸上天文台」第三轮视觉精修等，数据格式与 1.2.0 相同，工具数不变（core 14 / full 35）。发行说明见 [CHANGELOG](CHANGELOG.md)，发布检查见 [发行检查清单](docs/RELEASE-CHECKLIST.md)。
 >
 > **费用与默认行为**：`full` 下单 owner 压缩引擎未显式写 `owner` 时**默认开启**——它会把被压缩区间的会话消息发给当前配置模型，产生真实调用与费用；显式 `owner: false` 或工作台「对话压缩」停用始终被尊重，`core` 强制关；宿主模块缺失、不兼容或座位被占时 fail-soft 让位。工作台显示的「节省」是本地 token 估算，不是账单。完整变更、兼容范围与验证记录见 [CHANGELOG](CHANGELOG.md)。
 
@@ -299,9 +299,12 @@ node tests/distill-privacy.test.mjs
 node --test tests/http-defense.test.mjs
 node --test tests/distill-neutral.test.mjs
 node --test tests/visual.test.mjs
+node --test tests/memory-library-ui.test.mjs
 ```
 
-全部用临时目录与假 ctx（owner 测试需宿主模块，见 `tests/owner.test.mjs` 顶部说明），不联网、不下载模型、不碰真实 `~/.dsh/memory-tracks`。`meow-import` / `mainline-switch` 默认 dry-run，只对临时副本或显式 `--target` / `--config` 生效；`workbench-ui` / `a11y-ui` / `distill-ui` / `product-readiness-ui` / `visual` 需要本机 Edge/Chrome，找不到时如实 skip（`a11y-ui` 的静态对比度/焦点/aria 用例与 `visual` 的静态规则无浏览器也会跑）。各套件覆盖范围见 [进阶与实验文档](docs/ADVANCED.zh.md#自测与回归)。
+全部用临时目录与假 ctx（owner 测试需宿主模块，见 `tests/owner.test.mjs` 顶部说明），不联网、不下载模型、不碰真实 `~/.dsh/memory-tracks`。`meow-import` / `mainline-switch` 默认 dry-run，只对临时副本或显式 `--target` / `--config` 生效；`workbench-ui` / `a11y-ui` / `distill-ui` / `product-readiness-ui` / `visual` / `memory-library-ui` 需要本机 Edge/Chrome，找不到时如实 skip（`a11y-ui` 的静态对比度/焦点/aria 用例、`visual` 的静态规则和 `memory-library-ui` 的静态约束/API 用例无浏览器也会跑）。各套件覆盖范围见 [进阶与实验文档](docs/ADVANCED.zh.md#自测与回归)。
+
+Linux / macOS 上，`distill-key` / `distill-neutral` / `distill-privacy` / `product-readiness` 的成功路径使用 `tests/test-safe-storage.mjs` 的测试专用可逆替身（不是加密，生产代码不引用），用来验状态、密钥绑定、迁移和隐私逻辑；这不代表这些系统有可用的系统密钥保护。真实系统保护与无保护时拒绝落盘的边界仍由平台专用套件验证。
 
 ## 边界
 

@@ -15,7 +15,7 @@
  */
 import { apply, testing } from '../index.js'
 import {
-  installOwnerEngine, loadHostModules, loadFromPkgJson, selectCompactableRange, selectNonOverlappingBlocks, traceSummaryFor,
+  installOwnerEngine, loadHostModules, loadFromPkgJson, selectCompactableRange, selectNonOverlappingBlocks, traceSummaryFor, usesRequestFinish,
 } from '../lib/owner-engine.mjs'
 import { messageText, sha256Text } from '../lib/source-shadow.mjs'
 import { mkdtempSync, mkdirSync, writeFileSync, existsSync, rmSync } from 'node:fs'
@@ -28,6 +28,11 @@ const ok = (cond, name) => { if (cond) { pass++; console.log(`  ok   ${name}`) }
 // 不写死某台 Windows 机器的 DSH 安装路径：显式 env 优先；否则用 loadHostModules 的宿主自动发现（正常解析、可执行文件与测试目录逐级回溯）。
 const HOST_ROOT = process.env.DSH_HOST_NODE_MODULES || ''
 const host = loadHostModules(HOST_ROOT ? { hostRoot: HOST_ROOT } : {})
+// 本套断言的是 1.3.0 旧策略（首条 user 原文永不折叠、旧事件恢复）。
+// rc.1 模块仍可加载这套行为做回归；0.4 的 answered-history/keepUnread、新事件与压缩恢复由
+// owner-request-finish.test.mjs 与 owner-rc1-selection.test.mjs 覆盖。
+if (usesRequestFinish(host)) host.hostVersion = '0.3.0-rc.4'
+const REQUEST_EVENT = usesRequestFinish(host) ? 'agent/request-finish' : 'agent/request-error'
 if (!host) {
   console.log('  FAIL 无法解析宿主 @deepseek-ai/dsh-compaction（设置 DSH_HOST_NODE_MODULES 指向 DSH 安装 node_modules）')
   process.exit(1)
@@ -1050,16 +1055,16 @@ function isCheckpointSeq(session, seq) {
   const { ctx, handlers } = makeCtx()
   const origOn = ctx.on
   ctx.on = (evt, fn) => {
-    if (evt === 'agent/request-error') throw new Error('listener boom')
+    if (evt === REQUEST_EVENT) throw new Error('listener boom')
     return origOn(evt, fn)
   }
   let err = null
   try { installOwnerEngine(ctx, { host, auto: true }) } catch (e) { err = e }
-  ok(err && /监听注册不完整/.test(err.message) && /agent\/request-error/.test(err.message), 'm-10：任一监听注册失败 → 汇总后抛错拒绝半启用')
+  ok(err && /监听注册不完整/.test(err.message) && new RegExp(REQUEST_EVENT.replace('/', '\\/')).test(err.message), 'm-10：任一监听注册失败 → 汇总后抛错拒绝半启用')
 
   const { ctx: ctx2, handlers: handlers2 } = makeCtx()
   const engine = installOwnerEngine(ctx2, { host, auto: true })
-  ok(engine && ['agent/pre-step', 'agent/status', 'session/event', 'agent/request-error'].every((k) => handlers2.has(k)), 'm-10：注册全部成功时 4 个监听都在位')
+  ok(engine && ['agent/pre-step', 'agent/status', 'session/event', REQUEST_EVENT].every((k) => handlers2.has(k)), 'm-10：注册全部成功时 4 个监听都在位')
 }
 
 // ------------------------------------------------------------------ m-9 模型切换压力压缩（agent/pre-step + modelSelection）

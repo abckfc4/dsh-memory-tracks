@@ -232,7 +232,7 @@ node bench/m4-baseline.mjs --label before --dir "%TEMP%/m4corpus" --runs 5 --mod
     owner: false                    # 示例为显式关闭；full 下未写 owner 时默认开启，显式 false / 工作台停用始终被尊重；core 强制关（1.3.0-rc.5 起）
     ownerMode: engine
     ownerThresholdRatio: 0.75       # 估算 token 达到窗口的比例时触发压缩（0.05–0.99）
-    ownerRetainRatio: 0.16          # 压缩后保留的尾部比例（0–0.95）
+    ownerRetainRatio: 0.16          # 可选：强制保留原始尾部的比例（0–0.95）；0.4+ 不写时默认 0（同 rc1 retainTail=false），0.3 旧默认 0.16
     ownerHeadroomTokens: 0
     ownerSummaryMaxTokens: 32768    # 摘要请求的输出 token 上限
     ownerMaxOverflowRetries: 1      # 上下文溢出时最多重试压缩次数

@@ -12,7 +12,7 @@
  * 全部临时目录 + 假 ctx + 本地回环端口，不联网、不碰真实数据目录。
  */
 import { apply, testing } from '../index.js'
-import { installOwnerEngine, loadHostModules, probeOwnerAvailability, probeHostCapabilities } from '../lib/owner-engine.mjs'
+import { installOwnerEngine, loadHostModules, probeOwnerAvailability, probeHostCapabilities, usesRequestFinish } from '../lib/owner-engine.mjs'
 import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, existsSync, rmSync } from 'node:fs'
 import { createServer } from 'node:net'
 import { join } from 'node:path'
@@ -23,6 +23,7 @@ const ok = (cond, name) => { if (cond) { pass++; console.log(`  ok   ${name}`) }
 
 const HOST_ROOT = process.env.DSH_HOST_NODE_MODULES || ''
 const host = loadHostModules(HOST_ROOT ? { hostRoot: HOST_ROOT } : {})
+const REQUEST_EVENT = usesRequestFinish(host) ? 'agent/request-finish' : 'agent/request-error'
 if (!host) {
   console.log('  FAIL 无法解析宿主 @deepseek-ai/dsh-compaction（设置 DSH_HOST_NODE_MODULES 指向 DSH 安装 node_modules）')
   process.exit(1)
@@ -256,7 +257,7 @@ const readStats = (dir) => JSON.parse(readFileSync(join(dir, 'owner-stats.json')
 {
   const { ctx, handlers } = makeCtx()
   const origOn = ctx.on
-  ctx.on = (evt, fn) => { if (evt === 'agent/request-error') throw new Error('listener boom'); return origOn(evt, fn) }
+  ctx.on = (evt, fn) => { if (evt === REQUEST_EVENT) throw new Error('listener boom'); return origOn(evt, fn) }
   let err = null
   try { installOwnerEngine(ctx, { host, auto: true }) } catch (e) { err = e }
   ok(err && /监听注册不完整/.test(err.message), '1f 监听注册失败 → 抛错拒绝半启用')
@@ -278,6 +279,25 @@ const readStats = (dir) => JSON.parse(readFileSync(join(dir, 'owner-stats.json')
 }
 
 // ================================================================== 3. 统计 + 熔断
+// OpenCode 独立审阅抓到的 P1：真实入口 apply → probe → install 必须把“未显式配置 retention”传到底。
+if (usesRequestFinish(host)) {
+  const dir = join(tmp, 'low-threshold-default-retention')
+  const { ctx, tools } = makeCtx()
+  withServices(ctx, { tokenMeter: makeMeter(null), llm: makeFakeLlm('summary') })
+  let threw = null
+  try {
+    apply(ctx, {
+      dir, reflectAuto: false, autoRecall: false, inject: false, webPort: portSeq++,
+      owner: true, ownerAuto: false, ownerHostRoot: HOST_ROOT, ownerThresholdRatio: 0.1,
+    })
+  } catch (e) { threw = e }
+  ok(threw === null && testing.ownerState.status === 'active' && ctx.compaction === testing.ownerEngine,
+    `P1 低阈值入口：0.4+ ownerThresholdRatio=0.1 且省略 ownerRetainRatio 时正常 active（${testing.ownerState.status}/${testing.ownerState.code} ${testing.ownerState.reason || ''}）`)
+  ok(testing.ownerEngine && testing.ownerEngine.ownerConfig.retainExplicit === false && testing.ownerEngine.ownerConfig.retainRatio === 0.16,
+    'P1 低阈值入口：入口如实传下 retainExplicit=false（旧默认值仅留作 0.3 兼容，不再误拒 0.4+）')
+  ok(tools.has('mem_note') && tools.size > 30, 'P1 低阈值入口：其它记忆工具照常注册')
+}
+
 {
   const dir = join(tmp, 'stats')
   const s = buildSession({ id: 'session-ga-stats', turns: 5, toolPair: true })

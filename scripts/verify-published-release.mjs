@@ -32,7 +32,7 @@ import { argv, stdout, exit } from 'node:process'
 import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync, existsSync } from 'node:fs'
 import { createHash } from 'node:crypto'
 import { join } from 'node:path'
-import { tmpdir } from 'node:os'
+import { tmpdir, platform } from 'node:os'
 import { spawnSync } from 'node:child_process'
 import { pathToFileURL } from 'node:url'
 
@@ -89,7 +89,11 @@ const HELP = `verify-published-release — 已发布包独立验收（维护者�
 // ---------------------------------------------------------------------------
 // 主流程
 // ---------------------------------------------------------------------------
-export async function run(opts, { fetchImpl, tarBin = 'C:/Windows/System32/tar.exe', nodeBin = process.execPath } = {}) {
+// Windows keeps the bundled bsdtar; POSIX runners provide tar on PATH.
+// Tests may still inject an explicit tarBin for isolated tooling checks.
+const DEFAULT_TAR_BIN = platform() === 'win32' ? 'C:/Windows/System32/tar.exe' : 'tar'
+
+export async function run(opts, { fetchImpl, tarBin = DEFAULT_TAR_BIN, nodeBin = process.execPath } = {}) {
   const fetch_ = typeof fetchImpl === 'function' ? fetchImpl : fetch
   const report = { spec: opts._[0], name: opts.name, version: opts.version, checks: [], ok: 0, fail: 0 }
   const check = (pass, name, detail = '') => {
@@ -230,8 +234,13 @@ const assert = require('node:assert')
   assert.equal(typeof mod.apply, 'function', 'exports.apply')
   assert.equal(mod.name, 'memory-tracks', 'plugin export name')
   assert.equal(Array.isArray(mod.CORE_TOOLS) && mod.CORE_TOOLS.length, 14, 'CORE_TOOLS 14')
-  const tools = new Map(); const handlers = new Map()
-  const ctx = { logger: { info() {}, warn() {} }, on(e, f) { if (!handlers.has(e)) handlers.set(e, []); handlers.get(e).push(f) }, effect() {}, tools: { register(d) { tools.set(d.name, d); return () => tools.delete(d.name) } } }
+  const tools = new Map(); const handlers = new Map(); const cleanups = []
+  const ctx = {
+    logger: { info() {}, warn() {} },
+    on(e, f) { if (!handlers.has(e)) handlers.set(e, []); handlers.get(e).push(f); if (e === 'dispose') cleanups.push(f) },
+    effect(fn) { const off = fn(); if (typeof off === 'function') cleanups.push(off) },
+    tools: { register(d) { tools.set(d.name, d); return () => tools.delete(d.name) } },
+  }
   const tmp = await import('node:fs/promises').then((f) => f.mkdtemp(require('node:path').join(require('node:os').tmpdir(), 'smoke-')))
   const dispose = mod.apply(ctx, { dir: tmp, edition: 'core', reflectAuto: false, autoRecall: false, inject: false })
   assert.equal(tools.size, 14, 'core 14 tools registered')
@@ -241,6 +250,10 @@ const assert = require('node:assert')
   const st = await tools.get('mem_status').execute({})
   assert.equal(st.edition, 'core')
   console.log(JSON.stringify({ ok: true, tools: tools.size, noteId: note.id }))
+  // A real host runs effect/dispose cleanups on unload. Without them the optional
+  // loopback workbench server keeps this smoke process alive on a free port.
+  for (const off of cleanups.reverse()) { try { await off() } catch {} }
+  await import('node:fs/promises').then((f) => f.rm(tmp, { recursive: true, force: true }))
 })().catch((e) => { console.error('SMOKE_FAIL: ' + e.message); process.exit(1) })
 `
     const smokePath = join(work, 'smoke.cjs')

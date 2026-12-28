@@ -51,6 +51,7 @@
     seq: 0,
     meta: null,
     candCount: null, // 待审候选数量（由 organize 接口真实返回后更新，显示在页内标签上）
+    rawTarget: null, // 潮汐/别处交给原话时间线的一次性目标；{ day: 'YYYY-MM-DD' }，渲染时消费
   };
   let stopActiveRings = null; // 记忆年轮 canvas 的动画/监听清理钩子
   for (const k of Object.keys(PAGES)) state.sub[k] = PAGES[k].tabs[0].id;
@@ -105,6 +106,33 @@
     if (isNaN(d.getTime())) return String(ms);
     const p = (n) => String(n).padStart(2, '0');
     return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`;
+  }
+  const dayKeyOf = (ms) => {
+    const d = new Date(Number(ms));
+    if (!Number.isFinite(Number(ms)) || isNaN(d.getTime())) return '';
+    const p = (n) => String(n).padStart(2, '0');
+    return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}`;
+  };
+  // 记忆库的日签：用本地日历日分组，与右上角「今天」及服务端 dayOf 的本地日口径一致。
+  function rawDayMeta(value) {
+    let d = null;
+    if (typeof value === 'string') {
+      const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(value);
+      if (m) d = new Date(Number(m[1]), Number(m[2]) - 1, Number(m[3]), 12);
+    } else if (value !== null && value !== undefined && value !== '') {
+      d = new Date(Number(value));
+    }
+    if (!d || isNaN(d.getTime())) return { key: 'unknown', year: '—', month: '—', day: '—', full: '日期未知', weekday: '', relative: '', tone: 0 };
+    const y = d.getFullYear(), mo = d.getMonth() + 1, da = d.getDate();
+    const key = `${y}-${String(mo).padStart(2, '0')}-${String(da).padStart(2, '0')}`;
+    const now = new Date();
+    const yesterday = new Date(now.getFullYear(), now.getMonth(), now.getDate() - 1, 12);
+    const relative = key === dayKeyOf(now.getTime()) ? '今天' : key === dayKeyOf(yesterday.getTime()) ? '昨天' : '';
+    return {
+      key, year: String(y), month: String(mo).padStart(2, '0'), day: String(da).padStart(2, '0'),
+      full: `${y}年${mo}月${da}日`, weekday: `星期${['日', '一', '二', '三', '四', '五', '六'][d.getDay()]}`,
+      relative, tone: d.getDay() % 4,
+    };
   }
   // 相对时间：刚刚 / N 分钟前 / N 小时前 / 昨天 HH:MM / MM-DD HH:MM；超过 7 天给绝对日期。
   function fmtAgo(ms) {
@@ -479,7 +507,8 @@
       ),
     );
   }
-  // 记忆潮汐：近 7 天每日原话数，做成七枚邮戳 —— 有原话盖墨印、今天套金环、空日留灰淡空戳；点击跳到原话时间线
+  // 记忆潮汐：近 7 天每日原话数，做成七枚邮戳 —— 有原话盖墨印、今天套金环、空日留灰淡空戳；
+  // 每枚戳带着自己的日期，点击直接翻到记忆库里对应那一天的日签，而不是只打开整条时间线。
   function tideCard(today) {
     const week = (today && Array.isArray(today.week)) ? today.week : [];
     if (!week.length) return null;
@@ -493,9 +522,10 @@
       const isToday = d.date === todayKey;
       return el('button', {
         class: 'tide-day' + (isToday ? ' today' : '') + (n > 0 ? ' inked' : ' blank'), type: 'button',
-        'aria-label': `${label}：${n} 条原话，点击查看原话时间线`,
-        title: `${label} · ${n} 条原话 · 点击跳到原话时间线`,
-        on: { click: () => { state.sub.memory = 'raw'; setPage('memory', true); } },
+        dataset: { day: d.date },
+        'aria-label': `${label}：${n} 条原话，点击翻开这一天的记忆库`,
+        title: `${label} · ${n} 条原话 · 翻开这一天`,
+        on: { click: () => { state.sub.memory = 'raw'; state.rawTarget = { day: d.date }; setPage('memory', true); } },
       },
         el('span', { class: 'tide-seal', 'aria-hidden': 'true' },
           el('span', { class: 'tide-seal-dow' }, isToday ? '今' : dow[isNaN(dt.getTime()) ? 0 : dt.getDay()]),
@@ -506,7 +536,7 @@
       );
     });
     return el('div', { class: 'card tide-card' },
-      el('h2', { class: 'card-title' }, '记忆潮汐', el('span', { class: 'hint' }, `近 7 天共 ${total} 条原话 · 有原话的日期盖了戳 · 点一枚跳到原话时间线`)),
+      el('h2', { class: 'card-title' }, '记忆潮汐', el('span', { class: 'hint' }, `近 7 天共 ${total} 条原话 · 有原话的日期盖了戳 · 点一枚直接翻到那一天`)),
       el('div', { class: 'tide', role: 'group', 'aria-label': '近 7 天每日原话数（邮戳）' }, ...seals),
     );
   }
@@ -1405,41 +1435,142 @@
   // 原话时间线（搜索/角色筛选下推到服务端全库检索，不再只过滤已加载的 80 条）
   const RAW_PAGE_LIMIT = 80;
   async function renderRaw(seq) {
+    // 一次性目标：从潮汐点进来时，把它换成服务端日期筛选；其它入口进来仍是全部日期。
+    const pendingDay = state.rawTarget && state.rawTarget.day ? String(state.rawTarget.day) : '';
+    state.rawTarget = null;
+    let activeDay = pendingDay;
+    let revealPending = !!pendingDay;
     const roleSel = el('select', { class: 'select', style: { width: 'auto' }, 'aria-label': '按角色筛选' },
       el('option', { value: '' }, '全部角色'),
       el('option', { value: '用户' }, '用户'),
       el('option', { value: '助手' }, '助手'),
     );
     const search = el('input', { class: 'input', type: 'search', placeholder: '搜原话关键字（全库检索）…', style: { maxWidth: '280px' }, 'aria-label': '搜索原话' });
-    const info = el('span', { class: 'muted', id: 'rawSearchInfo' }, '');
-    const listWrap = el('div', { class: 'list' });
+    const info = el('span', { class: 'muted', id: 'rawSearchInfo', 'aria-live': 'polite' }, '');
+    const scopeText = el('span', { class: 'raw-scope-text' });
+    const clearDayBtn = el('button', { class: 'raw-scope-clear', type: 'button', title: '取消日期筛选，回到最近的原话' }, '查看全部日期');
+    const scope = el('div', { class: 'raw-scope', hidden: true },
+      el('span', { class: 'raw-scope-pin', 'aria-hidden': 'true' }), scopeText, clearDayBtn);
+    const listWrap = el('div', { class: 'raw-days' });
     const bar = el('div', { class: 'row', style: { marginBottom: '12px' } }, roleSel, search, el('span', { class: 'spacer' }), info);
-    swap(seq, el('div', { class: 'card' }, bar, listWrap));
+    swap(seq, el('div', { class: 'card raw-card' }, bar, scope, listWrap));
 
-    let reqSeq = 0;
-    async function load() {
+    let reqSeq = 0, loaded = [], hasMore = false;
+    clearDayBtn.addEventListener('click', () => { activeDay = ''; scope.hidden = true; load(); search.focus(); });
+    // 每一天是一张独立日笺：左栏撕历牌只写这一天，右栏只放这一天的原话；
+    // 下一天重新开一张，不靠一条细线猜自己滚进哪天了。
+    function rawDayBlock(meta, records, { target = false, filteredOut = false } = {}) {
+      const headId = `rawDay-${meta.key}-${target ? 'target' : 'list'}`;
+      const roleBits = [];
+      const nUser = records.filter((r) => r.who === '用户').length;
+      const nAssistant = records.filter((r) => r.who === '助手').length;
+      if (nUser) roleBits.push(`用户 ${nUser}`);
+      if (nAssistant) roleBits.push(`助手 ${nAssistant}`);
+      const rail = el('div', { class: 'raw-day-rail', 'aria-hidden': 'true' },
+        el('span', { class: 'raw-day-year' }, meta.year === '—' ? '未记日期' : `${meta.year}年${meta.month}月`),
+        el('strong', { class: 'raw-day-num' }, meta.day),
+        el('span', { class: 'raw-day-week' }, meta.weekday || '—'),
+        meta.relative ? el('span', { class: 'raw-day-rel' }, meta.relative) : null,
+      );
+      const main = el('div', { class: 'raw-day-main' },
+        el('header', { class: 'raw-day-head' },
+          el('h3', { class: 'raw-day-title', id: headId, tabindex: '-1' }, meta.full,
+            meta.relative ? el('span', { class: 'raw-day-badge' }, meta.relative) : null),
+          el('span', { class: 'raw-day-stats' }, `${records.length} 条原话${roleBits.length ? ` · ${roleBits.join(' · ')}` : ''}`),
+        ),
+        records.length
+          ? el('div', { class: 'list raw-day-list' }, ...records.map((r) => rawItem(r)))
+          : el('div', { class: 'raw-day-empty', role: 'status' },
+              el('strong', null, filteredOut ? '这一天没有符合当前筛选的公开原话' : '这一天没有公开原话'),
+              el('span', null, filteredOut ? '日期没有被清掉；试着清空关键字，或把角色切回「全部角色」。' : '空戳也是日子的一部分；私密与隔离记录不会在这里显示。')),
+      );
+      return el('section', { class: 'raw-day' + (target ? ' is-target' : ''), dataset: { day: meta.key, tone: String(meta.tone) }, 'aria-labelledby': headId }, rail, main);
+    }
+    const recordKey = (r) => String(r.uid || r.rid || `${r.at}:${r.who}:${r.text}`);
+    function moreFooter(dayMeta) {
+      const note = hasMore
+        ? (dayMeta ? `已显示当天最近 ${loaded.length} 条，更早的原话还没翻完` : `已显示最近 ${loaded.length} 条，更早的原话还没翻完`)
+        : (dayMeta ? '这一天的公开原话已经全部翻到' : '公开原话已经翻到最早一条');
+      const foot = el('div', { class: 'raw-more' }, el('span', { class: 'raw-more-note' }, note));
+      if (hasMore) {
+        const btn = el('button', { class: 'raw-more-btn', type: 'button', title: '保持当前日期、角色与关键字筛选，继续加载更早的原话' }, '继续往前翻');
+        btn.addEventListener('click', () => load({ append: true }));
+        foot.appendChild(btn);
+      } else foot.appendChild(el('span', { class: 'raw-more-end', role: 'status' }, dayMeta ? '这一天的书页到底了' : '时间线的书页到底了'));
+      return foot;
+    }
+    async function load({ append = false } = {}) {
       const my = ++reqSeq;
-      clear(listWrap); listWrap.appendChild(loadingBox('检索原话…'));
-      const qs = new URLSearchParams({ limit: String(RAW_PAGE_LIMIT) });
+      const dayMeta = activeDay ? rawDayMeta(activeDay) : null;
+      scope.hidden = !dayMeta;
+      if (dayMeta) scopeText.textContent = `正在翻阅 ${dayMeta.full} · ${dayMeta.weekday}${dayMeta.relative ? ` · ${dayMeta.relative}` : ''}`;
+      const oldMoreBtn = append ? listWrap.querySelector('.raw-more-btn') : null;
+      if (append && oldMoreBtn) { oldMoreBtn.disabled = true; oldMoreBtn.textContent = '正在翻到更早的原话…'; }
+      else { clear(listWrap); listWrap.appendChild(loadingBox('检索原话…')); }
+      const offset = append ? loaded.length : 0;
+      const qs = new URLSearchParams({ limit: String(RAW_PAGE_LIMIT), offset: String(offset) });
       const kw = search.value.trim(); const role = roleSel.value;
       if (kw) qs.set('q', kw);
       if (role) qs.set('role', role);
+      if (activeDay) qs.set('date', activeDay);
       let data;
       try { data = await apiGet('raw?' + qs.toString()); }
-      catch (e) { if (my !== reqSeq || !alive(seq)) return; clear(listWrap); listWrap.appendChild(errorBox(String((e && e.message) || e))); return; }
+      catch (e) {
+        if (my !== reqSeq || !alive(seq)) return;
+        if (append && oldMoreBtn) { oldMoreBtn.disabled = false; oldMoreBtn.textContent = '继续往前翻'; toast(String((e && e.message) || e), true); }
+        else { clear(listWrap); listWrap.appendChild(errorBox(String((e && e.message) || e))); }
+        return;
+      }
       if (my !== reqSeq || !alive(seq)) return;
-      const items = data.records || [];
-      info.textContent = `服务端全库检索 · 已加载 ${items.length} 条${data.truncated ? `（上限 ${RAW_PAGE_LIMIT}，还有更多，请加关键字或按角色缩小）` : '（已到末尾）'} · 私密/隔离原话不展示`;
+      const page = Array.isArray(data.records) ? data.records : [];
+      if (!append) loaded = [];
+      const seen = new Set(loaded.map(recordKey));
+      let fresh = 0;
+      for (const r of page) { const k = recordKey(r); if (seen.has(k)) continue; seen.add(k); loaded.push(r); fresh++; }
+      hasMore = !!data.truncated && fresh > 0;
       clear(listWrap);
-      if (!items.length) { listWrap.appendChild(emptyBox('没有符合条件的原话', '原话由对话自动落盘；原文轨永不改写。')); return; }
-      for (const r of items) listWrap.appendChild(rawItem(r));
+      if (dayMeta) {
+        const filterBits = [];
+        if (kw) filterBits.push(`关键字「${kw}」`);
+        if (role) filterBits.push(`角色「${role}」`);
+        info.textContent = `服务端全库检索 · 已加载 ${loaded.length} 条${hasMore ? `（已显示最近 ${loaded.length} 条，还有更早的）` : ''} · 只看 ${dayMeta.full}${filterBits.length ? ` · 筛选 ${filterBits.join(' + ')}` : ''} · 私密/隔离原话不展示`;
+        const section = rawDayBlock(dayMeta, loaded, { target: true, filteredOut: filterBits.length > 0 });
+        listWrap.appendChild(section);
+        if (loaded.length) listWrap.appendChild(moreFooter(dayMeta));
+        if (revealPending) {
+          revealPending = false;
+          // 潮汐卡片常在页面下方；换页后把目标日笺滚到视野中，并把焦点交给日期标题。
+          requestAnimationFrame(() => {
+            if (!alive(seq)) return;
+            try { section.scrollIntoView({ block: 'center', behavior: reducedMotion() ? 'auto' : 'smooth' }); } catch { /* older engines */ }
+            const title = section.querySelector('.raw-day-title');
+            if (title) { try { title.focus({ preventScroll: true }); } catch { /* ignore */ } }
+          });
+        }
+        return;
+      }
+      if (!loaded.length) { info.textContent = '服务端全库检索 · 已加载 0 条 · 没有符合条件的公开原话'; listWrap.appendChild(emptyBox('没有符合条件的原话', '原话由对话自动落盘；原文轨永不改写。')); return; }
+      // 接口按新→旧返回；这里只在客户端按本地日历日切栏，不改原话、不重新排序。
+      const groups = [];
+      for (const r of loaded) {
+        const meta = rawDayMeta(r.at);
+        let group = groups[groups.length - 1];
+        if (!group || group.meta.key !== meta.key) { group = { meta, records: [] }; groups.push(group); }
+        group.records.push(r);
+      }
+      for (const group of groups) listWrap.appendChild(rawDayBlock(group.meta, group.records));
+      listWrap.appendChild(moreFooter(null));
+      info.textContent = `服务端全库检索 · 已加载 ${loaded.length} 条${hasMore ? `（已显示最近 ${loaded.length} 条，还有更早的）` : '（已到末尾）'} · 按天分成 ${groups.length} 栏 · 私密/隔离原话不展示`;
     }
     function rawItem(r) {
       const isUser = r.who === '用户';
-      const item = el('div', { class: 'item' });
+      const stamp = fmtTime(r.at);
+      const clock = stamp.includes(' ') ? stamp.split(' ')[1] : stamp;
+      const iso = dayKeyOf(r.at) ? new Date(Number(r.at)).toISOString() : '';
+      const item = el('div', { class: 'item raw-item', dataset: { rid: r.rid || r.uid || '' } });
       const head = el('div', { class: 'item-head', tabindex: '0', role: 'button', 'aria-expanded': 'false' },
         el('span', { class: `who ${isUser ? 'user' : 'assistant'}` }, r.who || '未知'),
-        el('span', { class: 'when' }, fmtTime(r.at)),
+        el('time', { class: 'when', datetime: iso, title: Number(r.at) ? stamp : '时间未知' }, clock),
         el('span', { class: 'preview' }, r.text),
       );
       const body = el('div', { class: 'item-body' });
@@ -1654,7 +1785,7 @@
         const a = di * TURNS * RING_TAU + frac * TURNS * RING_TAU * 0.98;
         const rr = R * (1 + 0.06 * Math.sin(j * 0.7));
         maxR = Math.max(maxR, rr);
-        rawPts.push({ x: Math.cos(a) * rr, z: Math.sin(a) * rr, y: (di - (D - 1) / 2) * DAYRISE + (j / arr.length) * DAYRISE * 0.9 - DAYRISE * 0.45, a, di, t: r[0], w: r[1], text: r[2], rid: r[3], uid: r[4] || '' });
+        rawPts.push({ x: Math.cos(a) * rr, z: Math.sin(a) * rr, y: (di - (D - 1) / 2) * DAYRISE + (j / arr.length) * DAYRISE * 0.9 - DAYRISE * 0.45, a, di, t: r[0], at: r[0], w: r[1], text: r[2], rid: r[3], uid: r[4] || '' });
       }
     }
     const rawByRef = new Map();
@@ -1689,11 +1820,20 @@
 
     // ── DOM：安静的墨绿阅读卡（沿用总览） + 一块属于记忆自己的深蓝夜空。
     const stage = el('div', { class: 'ring-stage' });
-    const canvas = el('canvas', { class: 'ring-canvas', tabindex: '0', role: 'img', 'aria-label': `记忆年轮关系图：${rawData.length} 句原话、${facts.length} 条有效事实、${marks.length} 个里程碑` });
+    const canvas = el('canvas', { class: 'ring-canvas', tabindex: '0', role: 'img', 'aria-describedby': 'ringKeyHint', 'aria-label': `记忆年轮关系图：${rawData.length} 句原话、${facts.length} 条有效事实、${marks.length} 个里程碑` });
     const tip = el('div', { class: 'ring-tip', hidden: true, role: 'status' });
     stage.appendChild(canvas); stage.appendChild(tip);
     stage.appendChild(el('div', { class: 'ring-hud' }, el('strong', null, '记忆年轮'), el('span', null, `${rawData.length} 句原话 · ${facts.length} 条事实 · ${marks.length} 枚里程碑`), el('small', null, `${D} 天，一天一圈 · 圈鼓的地方那天话多`)));
-    stage.appendChild(el('div', { class: 'ring-key-hint' }, '拖 = 转 · 滚轮 = 近 · 双击复位 · 点星珠读全文'));
+    // 操作提示直接贴在观星台上：右键拖动早就负责平移，但以前没写出来，用户只看见「拖 = 转」。
+    const ringHint = (keys, label) => el('span', { class: 'ring-hint-item' }, ...keys.map((k) => el('kbd', { class: 'ring-kbd' }, k)), el('span', null, label));
+    stage.appendChild(el('div', { class: 'ring-key-hint', id: 'ringKeyHint', role: 'note', 'aria-label': '年轮操作提示' },
+      ringHint(['左键拖'], '旋转'),
+      ringHint(['右键拖'], '平移'),
+      ringHint(['Shift', '拖'], '平移'),
+      ringHint(['滚轮'], '缩放'),
+      ringHint(['双击'], '复位'),
+      ringHint(['点星珠'], '读全文'),
+    ));
     // 角部细刻度罗盘：纯装饰（aria-hidden），只做纸上观测台的方位感，不参与命中
     (() => {
       const comp = svgEl('svg', { class: 'ring-compass', viewBox: '0 0 48 48', 'aria-hidden': 'true' });
@@ -1714,10 +1854,12 @@
     let selected = null, selectedDay = D - 1;
     const spinBtn = el('button', { class: 'ring-tool', type: 'button', 'aria-pressed': 'true', title: '空格键也可以暂停或继续自转' }, '自转 · 开');
     const oldBtn = el('button', { class: 'ring-tool', type: 'button', 'aria-pressed': 'false', title: '把被取代或归档的旧事实显示成空心珠' }, `旧记录 · ${oldFacts.length}`);
+    const zoomOutBtn = el('button', { class: 'ring-tool', type: 'button', title: '缩小视野（也可滚轮或按 -）', 'aria-label': '缩小年轮视野' }, '缩小');
+    const zoomInBtn = el('button', { class: 'ring-tool', type: 'button', title: '放大视野（也可滚轮或按 +）', 'aria-label': '放多年轮视野' }, '放大');
     const resetBtn = el('button', { class: 'ring-tool ring-reset', type: 'button', title: '回到初始视角并恢复自动旋转' }, '复位');
     const head = el('div', { class: 'ring-head' },
       el('h2', { class: 'card-title', style: { margin: '0' } }, '记忆年轮', el('span', { class: 'hint' }, '原话成星，事实成珠；点一颗星，右边读它和它的来处')),
-      el('div', { class: 'ring-tools' }, spinBtn, oldBtn, resetBtn),
+      el('div', { class: 'ring-tools' }, spinBtn, oldBtn, zoomOutBtn, zoomInBtn, resetBtn),
     );
     const legend = el('div', { class: 'ring-legend' },
       el('span', { class: 'ring-key' }, el('i', { style: { background: '#7fb2ff' } }), '他说的'),
@@ -1811,6 +1953,7 @@
     const g = canvas.getContext('2d');
     let W = 0, H = 0, dpr = 1, sky = null, zoom = 0.6;
     let yaw = 0.72, pitch = -0.16, panX = 0, panY = 0;
+    canvas.dataset.pan = '0,0';
     const fitZoom = (w, h) => Math.max(0.12, Math.min(1.25, Math.min((h * 0.44) / Math.max(60, ((D - 1) * DAYRISE + DAYRISE * 1.6) / 2), (w * 0.44) / Math.max(220, maxR + 26))));
     function paintSky() {
       sky = document.createElement('canvas'); sky.width = Math.max(1, Math.round(W * dpr)); sky.height = Math.max(1, Math.round(H * dpr));
@@ -1871,7 +2014,9 @@
       for (let i = 0; i < markPts.length; i++) { const dx = view.m[i].x - px, dy = view.m[i].y - py, d = dx * dx + dy * dy; if (d < 15 * 15) { const sc = d / 225 * 0.75; if (sc < score) { score = sc; best = { kind: 'mark', idx: i, x: view.m[i].x, y: view.m[i].y }; } } }
       return best;
     }
-    const pointer = { x: -999, y: -999, inside: false, down: false, pan: false, lastX: 0, lastY: 0, moved: false };
+    // 一次只认一根主动指针：button 记住是哪颗键按下，决定松手时能不能当成「点星珠」；
+    // pan 表示这次拖动是平移（右键 / 中键 / Shift+左键），否则是旋转。
+    const pointer = { x: -999, y: -999, inside: false, down: false, pan: false, button: -1, lastX: 0, lastY: 0, moved: false };
     let hover = null, hoverKey = '', last = performance.now();
     function setTip(hit, x, y) {
       if (!hit) { if (hoverKey !== '') { tip.hidden = true; hoverKey = ''; } return; }
@@ -1979,28 +2124,50 @@
         g.save(); g.globalAlpha = .38; ringAt(best.x, best.y, best.kind === 'raw' ? 9.4 : 11.6, 'rgba(255,224,150,.9)', .9); g.restore();
       }
       setTip(best, best ? best.x : 0, best ? best.y : 0);
-      canvas.style.cursor = pointer.down ? (pointer.pan ? 'grabbing' : 'grabbing') : best ? 'pointer' : 'grab';
+      canvas.style.cursor = pointer.down ? (pointer.pan ? 'move' : 'grabbing') : best ? 'pointer' : 'grab';
     }
     let raf = 0, running = true;
     function loop(now) { if (!running || !alive(seq)) return; draw(now); raf = requestAnimationFrame(loop); }
     raf = requestAnimationFrame(loop);
     stopActiveRings = () => { running = false; cancelAnimationFrame(raf); observer.disconnect(); };
 
-    // ── 鼠标 / 触控：拖拽旋转，滚轮缩放，双击复位；键盘也能玩。
+    // ── 鼠标 / 触控：左键（或单指）拖动 = 绕年轮观察旋转；右键 / 中键 / Shift+左键拖动 = 平移画面；
+    // 滚轮与工具条按钮 = 缩放；双击或 R = 复位；只有真正的左键单击才选中星珠，右键平移不会误选。
+    // 拖动期间用 pointer capture，把鼠标移出画布也继续收到事件；右键菜单与中键自动滚动都拦掉。
     const local = (e) => { const r = canvas.getBoundingClientRect(); return { x: (e.clientX - r.left) * (W / r.width), y: (e.clientY - r.top) * (H / r.height) }; };
-    canvas.addEventListener('pointerdown', (e) => { canvas.focus({ preventScroll: true }); const p = local(e); pointer.x = p.x; pointer.y = p.y; pointer.inside = true; pointer.down = true; pointer.moved = false; pointer.pan = e.button === 2 || e.shiftKey; pointer.lastX = e.clientX; pointer.lastY = e.clientY; try { canvas.setPointerCapture(e.pointerId); } catch {} if (e.button === 2) e.preventDefault(); });
+    canvas.addEventListener('pointerdown', (e) => {
+      if (![0, 1, 2].includes(e.button)) return;
+      canvas.focus({ preventScroll: true });
+      const p = local(e); pointer.x = p.x; pointer.y = p.y; pointer.inside = true; pointer.down = true; pointer.moved = false;
+      pointer.button = e.button;
+      pointer.pan = e.button === 1 || e.button === 2 || e.shiftKey;
+      pointer.lastX = e.clientX; pointer.lastY = e.clientY;
+      canvas.dataset.gesture = pointer.pan ? 'pan' : 'rotate';
+      canvas.dataset.gestureButton = ['left', 'middle', 'right'][e.button];
+      canvas.style.cursor = pointer.pan ? 'move' : 'grabbing';
+      try { canvas.setPointerCapture(e.pointerId); } catch { /* 合成事件/旧浏览器没有捕获也能拖 */ }
+      if (e.button === 1 || e.button === 2) e.preventDefault();
+    });
     canvas.addEventListener('pointermove', (e) => {
       const p = local(e); pointer.x = p.x; pointer.y = p.y; pointer.inside = true;
       if (!pointer.down) return;
       const dx = e.clientX - pointer.lastX, dy = e.clientY - pointer.lastY; pointer.lastX = e.clientX; pointer.lastY = e.clientY;
       if (Math.abs(dx) + Math.abs(dy) > 0) pointer.moved = true;
-      if (pointer.pan) { panX += dx; panY += dy; }
+      // 平移直接改投影中心；旋转改 yaw/pitch，并在用户真正转动时停掉自转，避免松手后画面飘走。
+      if (pointer.pan) { panX += dx; panY += dy; canvas.dataset.pan = `${Math.round(panX)},${Math.round(panY)}`; }
       else { yaw += dx * 0.006; pitch = Math.max(-1.2, Math.min(1.2, pitch + dy * 0.004)); if (spin && Math.abs(dx) + Math.abs(dy) > 0) { spin = false; spinBtn.setAttribute('aria-pressed', 'false'); spinBtn.textContent = '已暂停'; } }
     });
-    const endPointer = (e) => { if (!pointer.down) return; pointer.down = false; pointer.moved = false; try { canvas.releasePointerCapture(e.pointerId); } catch {} };
+    const endPointer = (e) => {
+      if (!pointer.down) return;
+      pointer.down = false; pointer.moved = false; pointer.pan = false; pointer.button = -1;
+      if (canvas.dataset.gesture) canvas.dataset.lastGesture = canvas.dataset.gesture;
+      delete canvas.dataset.gesture; delete canvas.dataset.gestureButton;
+      try { canvas.releasePointerCapture(e.pointerId); } catch { /* 已释放则忽略 */ }
+    };
     canvas.addEventListener('pointerup', (e) => {
-      const wasMoved = pointer.moved; endPointer(e);
-      if (!wasMoved) {
+      const wasMoved = pointer.moved, button = pointer.button;
+      endPointer(e);
+      if (!wasMoved && button === 0) {
         const p = local(e); pointer.x = p.x; pointer.y = p.y; pointer.inside = true;
         const hit = hitAt(p.x, p.y, screenPositions());
         if (hit) select({ kind: hit.kind, idx: hit.idx });
@@ -2009,19 +2176,24 @@
     canvas.addEventListener('pointercancel', endPointer);
     canvas.addEventListener('pointerleave', () => { pointer.inside = false; pointer.x = pointer.y = -999; });
     canvas.addEventListener('contextmenu', (e) => e.preventDefault());
+    canvas.addEventListener('auxclick', (e) => e.preventDefault());
     canvas.addEventListener('dblclick', () => { resetView(); });
-    canvas.addEventListener('wheel', (e) => { e.preventDefault(); zoom = Math.max(fitZoom(W, H) * 0.48, Math.min(3.4, zoom * (e.deltaY > 0 ? 0.92 : 1.08))); }, { passive: false });
-    function resetView() { yaw = 0.72; pitch = -0.16; zoom = fitZoom(W, H); panX = 0; panY = 0; spin = true; spinBtn.setAttribute('aria-pressed', 'true'); spinBtn.textContent = '自转 · 开'; }
+    const zoomBy = (factor) => { zoom = Math.max(fitZoom(W, H) * 0.48, Math.min(3.4, zoom * factor)); };
+    canvas.addEventListener('wheel', (e) => { e.preventDefault(); zoomBy(e.deltaY > 0 ? 0.92 : 1.08); }, { passive: false });
+    zoomOutBtn.addEventListener('click', () => zoomBy(0.86));
+    zoomInBtn.addEventListener('click', () => zoomBy(1.16));
+    function resetView() { yaw = 0.72; pitch = -0.16; zoom = fitZoom(W, H); panX = 0; panY = 0; canvas.dataset.pan = '0,0'; spin = true; spinBtn.setAttribute('aria-pressed', 'true'); spinBtn.textContent = '自转 · 开'; }
     resetBtn.addEventListener('click', resetView);
+    // 键盘同样能平移：Shift+方向键挪画面；不按 Shift 时方向键留给旋转/俯仰。
     canvas.addEventListener('keydown', (e) => {
       if (e.key === ' ' || e.code === 'Space') { e.preventDefault(); spinBtn.click(); }
       else if (e.key === 'r' || e.key === 'R') resetView();
-      else if (e.key === 'ArrowLeft') { e.preventDefault(); yaw -= 0.12; }
-      else if (e.key === 'ArrowRight') { e.preventDefault(); yaw += 0.12; }
-      else if (e.key === 'ArrowUp') { e.preventDefault(); pitch = Math.max(-1.2, pitch - 0.08); }
-      else if (e.key === 'ArrowDown') { e.preventDefault(); pitch = Math.min(1.2, pitch + 0.08); }
-      else if (e.key === '+' || e.key === '=') { e.preventDefault(); zoom = Math.min(3.4, zoom * 1.1); }
-      else if (e.key === '-' || e.key === '_') { e.preventDefault(); zoom = Math.max(fitZoom(W, H) * 0.48, zoom / 1.1); }
+      else if (e.key === 'ArrowLeft') { e.preventDefault(); if (e.shiftKey) { panX -= 26; canvas.dataset.pan = `${Math.round(panX)},${Math.round(panY)}`; } else yaw -= 0.12; }
+      else if (e.key === 'ArrowRight') { e.preventDefault(); if (e.shiftKey) { panX += 26; canvas.dataset.pan = `${Math.round(panX)},${Math.round(panY)}`; } else yaw += 0.12; }
+      else if (e.key === 'ArrowUp') { e.preventDefault(); if (e.shiftKey) { panY -= 26; canvas.dataset.pan = `${Math.round(panX)},${Math.round(panY)}`; } else pitch = Math.max(-1.2, pitch - 0.08); }
+      else if (e.key === 'ArrowDown') { e.preventDefault(); if (e.shiftKey) { panY += 26; canvas.dataset.pan = `${Math.round(panX)},${Math.round(panY)}`; } else pitch = Math.min(1.2, pitch + 0.08); }
+      else if (e.key === '+' || e.key === '=') { e.preventDefault(); zoomBy(1.1); }
+      else if (e.key === '-' || e.key === '_') { e.preventDefault(); zoomBy(1 / 1.1); }
     });
     let resizeTimer = 0;
     const ro = new ResizeObserver(() => { clearTimeout(resizeTimer); resizeTimer = setTimeout(() => { if (alive(seq)) resize(); }, 120); });

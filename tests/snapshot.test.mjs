@@ -62,7 +62,8 @@ const makeEnv = async (dirName, opts = {}) => {
   const snapText = (sid) => {
     try { return JSON.parse(readFileSync(join(dir, 'snap', `${String(sid).replace(/[^\w.-]/g, '_')}.json`), 'utf8')).text } catch { return null }
   }
-  return { dir, ctx, tools, handlers, fire, snapText, T: (n) => tools.get(n) }
+  const emit = (sid, type, data) => sessionEventHandler && sessionEventHandler({ id: sid }, { type, data })
+  return { dir, ctx, tools, handlers, fire, emit, snapText, T: (n) => tools.get(n) }
 }
 
 // ------------------------------------------------------------------ 1. 会话相关 + 隐私 + ref 线索
@@ -156,6 +157,33 @@ const makeEnv = async (dirName, opts = {}) => {
   const z2 = snap.indexOf('买猫粮')
   ok(z1 >= 0 && (z2 < 0 || z1 < z2), `cue 命中会话文本的线索排前（${z1}/${z2}）`)
   ok(snap.includes(i1.tid), `线索带 tid 可回查（${i1.tid}）`)
+}
+
+// ------------------------------------------------------------------ 3b. rc.1 中断的助手消息：保留片段，但不当成完整结论写进快照
+{
+  const env = await makeEnv('interrupted-assistant')
+  const sid = 'sess-interrupted-1'
+  env.fire(sid, 'user/message', '先写报告开头，再写结论', 'user')
+  await sleep(25)
+  env.fire(sid, 'assistant/message', '完整结论：报告已经写完，周五可以发布。')
+  await sleep(25)
+  env.emit(sid, 'assistant/message', {
+    interrupted: true,
+    message: { content: [{ type: 'text', text: '中断的半句：我正准备继续写，但用户按了停止。' }] },
+  })
+  await sleep(25)
+  env.fire(sid, 'compaction/start', '')
+  const snap = env.snapText(sid)
+  ok(!!snap && snap.includes('完整结论：报告已经写完'), '中断消息不改写：上一条完整的助手结论仍在快照里')
+  ok(!snap.includes('中断的半句'), '中断的助手片段不冒充完整结论进快照')
+  const rawDir = join(env.dir, 'raw')
+  const rawRecs = existsSync(rawDir)
+    ? readdirSync(rawDir, { recursive: true }).filter((p) => String(p).endsWith('.jsonl')).flatMap((p) => readFileSync(join(rawDir, String(p)), 'utf8').split('\n').filter(Boolean).map((l) => { try { return JSON.parse(l) } catch { return null } }).filter(Boolean))
+    : []
+  const partial = rawRecs.find((r) => r.text === '中断的半句：我正准备继续写，但用户按了停止。')
+  ok(!!partial && partial.interrupted === true && partial.kind === 'assistant' && partial.who === '助手', '中断片段仍在原文轨保留，并带 interrupted:true 标记')
+  const complete = rawRecs.find((r) => r.text === '完整结论：报告已经写完，周五可以发布。')
+  ok(!!complete && complete.interrupted === undefined && complete.kind === 'assistant', '正常完整结论不带 interrupted 标记')
 }
 
 // ------------------------------------------------------------------ 4. 有界：超长内容截断到上限内

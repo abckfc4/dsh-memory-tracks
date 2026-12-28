@@ -4,12 +4,20 @@ name: CI
 # 分组原则：
 #   - core：自包含套件（临时目录 + mock，Node 22/24 × Ubuntu/Windows 全矩阵）
 #   - browser-ui：需要真实 Chrome/Edge 的 UI 套件，在自带浏览器的 Windows runner 上跑
-#     （密钥保存成功路径依赖 Windows DPAPI；无保护后端的 Linux 按设计拒绝落盘，不能拿它验保存成功）
-#   - owner：需要 DSH 宿主模块（@deepseek-ai/dsh-compaction）的套件，无法在公开 runner 上获得，
-#     不进 CI——按设计它会显式失败而不是假绿，所以干脆不排程；本地/维护者环境另行运行。
-# Linux 无 DPAPI：distill-dpapi 的 Windows 专属项按条件 skip，注入式 unsupported / POSIX chmod
-# 仍照常验收。distill-key / distill-neutral / distill-privacy / product-readiness 的用例要求
-# 真实系统保护来持久化 API Key，由 Windows 的两个 Node 矩阵跑；其余离线套件照常在 Linux 上跑。
+#   - owner：需要 DSH 宿主模块（@deepseek-ai/dsh-compaction / @deepseek-ai/cordis）的套件
+#     （owner 及 owner-cross-instance / owner-dispose / owner-ga / owner-rc1-selection /
+#     owner-request-finish 等宿主版本分支），无法在公开 runner 上获得，不进 CI——按设计它会
+#     显式失败而不是假绿，所以干脆不排程；本地/维护者环境另行运行。
+# 密钥保护：生产实现仍是 Windows DPAPI（或 Electron 宿主实际提供的 safeStorage），Linux 没有
+# 系统后端时照旧 fail-closed。distill-key / distill-neutral / distill-privacy / product-readiness
+# 用 tests/test-safe-storage.mjs 的显式测试替身跑成功路径，验证状态、绑定、迁移和隐私逻辑；
+# 该替身可逆、不是加密，不进入生产代码，也不代表 Linux 有可用的系统密钥保护。真实 DPAPI、
+# Electron safeStorage 和无保护时的拒绝路径仍由 Windows 矩阵及 distill-dpapi 另行覆盖。
+# 旧式自计离线套件（injection-stats / modelid-guard / npm-arg-guard / recall-receipts /
+# redirect-guard / semantic / snapshot）只吃临时目录与 mock fetch 或本地回环服务，不联网、
+# 不下载模型，归入 core。真实浏览器 UI 套件 injection-ui / recall-ui 与 workbench-ui 同属
+# 旧式自计脚本，归入 browser-ui；memory-library-ui 也验真实右键拖动与按日直达。verify-published-release 则是离线 mock 的 node:test 套件
+# （本地 tgz + 127.0.0.1 mock registry，不访问真实 npm），归入 core 的 node:test 段。
 on:
   push:
     branches: [main, master]
@@ -50,7 +58,7 @@ jobs:
         run: |
           set -e
           node tests/selftest.mjs
-          for t in workbench edition index doctor recall usefulness reflect safety upgrade shadow bili-import scale meow-import mainline-switch; do
+          for t in workbench edition index doctor recall usefulness reflect safety upgrade shadow bili-import scale meow-import mainline-switch injection-stats modelid-guard npm-arg-guard recall-receipts redirect-guard semantic snapshot; do
             echo "== tests/$t.test.mjs"
             node "tests/$t.test.mjs"
           done
@@ -58,18 +66,10 @@ jobs:
       - name: node:test 套件（离线 mock，无浏览器依赖的项）
         run: |
           set -e
-          for t in http-defense legacy-csrf provider-live-smoke quickstart-uat; do
+          for t in http-defense legacy-csrf provider-live-smoke quickstart-uat verify-published-release distill-key distill-neutral distill-privacy product-readiness; do
             echo "== tests/$t.test.mjs"
             node --test "tests/$t.test.mjs"
           done
-          if [ "$RUNNER_OS" = "Windows" ]; then
-            for t in distill-key distill-neutral distill-privacy product-readiness; do
-              echo "== tests/$t.test.mjs"
-              node --test "tests/$t.test.mjs"
-            done
-          else
-            echo "Windows 专属持久化套件（distill-key / distill-neutral / distill-privacy / product-readiness）在 $RUNNER_OS 跳过，由 Windows 矩阵覆盖"
-          fi
         shell: bash
         env:
           WB_SCREENS_DIR: ${{ runner.temp }}/wb-screens
@@ -107,7 +107,7 @@ jobs:
         run: |
           set -e
           if [ -z "$CHROME_PATH" ]; then echo "CHROME_PATH 未设置"; exit 1; fi
-          for t in visual a11y-ui distill-ui product-readiness-ui; do
+          for t in visual a11y-ui distill-ui product-readiness-ui memory-library-ui; do
             echo "== tests/$t.test.mjs"
             node --test "tests/$t.test.mjs"
           done
@@ -115,8 +115,13 @@ jobs:
         env:
           CHROME_PATH: ${{ env.CHROME_PATH }}
           WB_SCREENS_DIR: ${{ runner.temp }}/wb-screens-ui
-      - name: workbench-ui（旧式自计）
-        run: node tests/workbench-ui.test.mjs
+      - name: 旧式自计 UI 套件（workbench-ui / injection-ui / recall-ui）
+        run: |
+          set -e
+          for t in workbench-ui injection-ui recall-ui; do
+            echo "== tests/$t.test.mjs"
+            node "tests/$t.test.mjs"
+          done
         shell: bash
         env:
           CHROME_PATH: ${{ env.CHROME_PATH }}

@@ -13,6 +13,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { apply } from '../index.js'
+import { TEST_SAFE_STORAGE, TEST_WORKBENCH_STORE_OPTS } from './test-safe-storage.mjs'
 import {
   normalizeBaseUrl, validateModel, validateKey, chatCompletion, testConnection, chatUrlOf, PROVIDERS,
 } from '../lib/distill-provider.mjs'
@@ -72,7 +73,7 @@ async function startWb(dir, opts = {}) {
     tools: { register(d) { tools.set(d.name, d); return () => { tools.delete(d.name) } } },
   }
   const secretsDir = opts.secretsDir || join(dir, '..', 'secrets-' + Math.random().toString(36).slice(2, 8))
-  apply(ctx, { dir, reflectAuto: false, autoRecall: false, inject: false, webPort: port, distillSecretsDir: secretsDir, ...opts.cfg })
+  apply(ctx, { dir, reflectAuto: false, autoRecall: false, inject: false, webPort: port, distillSecretsDir: secretsDir, distillStoreOpts: TEST_WORKBENCH_STORE_OPTS, ...opts.cfg })
   const base = `http://127.0.0.1:${port}`
   for (let i = 0; i < 120; i++) { try { const r = await fetch(base + '/api/wb/meta'); if (r.ok) break } catch { /* retry */ } await sleep(25) }
   const getJson = async (p) => { const r = await fetch(base + p); return { status: r.status, text: await r.clone().text(), body: await r.json() } }
@@ -126,7 +127,7 @@ test('A1 远程只允许 HTTPS；loopback 可用 HTTP；userinfo/查询串/片�
 // ─────────────────────────────────────────────────────────────── B
 test('B1 存储：保存/读取/留空不覆盖/替换/清除/幂等/损坏回退/原子写', () => {
   const dir = join(tmpRoot, 'store1')
-  const store = createDistillStore({ dir, safeStorage: null, platform: process.platform })
+  const store = createDistillStore({ dir, safeStorage: TEST_SAFE_STORAGE })
   assert.equal(store.get().exists, false)
   store.save({ provider: 'openai', model: 'gpt-4o-mini', baseUrl: 'https://api.example.com/v1/', key: SECRET, autoDistill: true })
   const f = store.file
@@ -179,8 +180,9 @@ test('B1 存储：保存/读取/留空不覆盖/替换/清除/幂等/损坏回�
   assert.equal(dflt.includes(join('dsh-memory-tracks')), true)
   // POSIX 权限 0600
   if (process.platform !== 'win32') {
-    const store2 = createDistillStore({ dir: join(tmpRoot, 'store-perm'), safeStorage: null })
-    store2.save({ key: SECRET })
+    const store2 = createDistillStore({ dir: join(tmpRoot, 'store-perm'), safeStorage: TEST_SAFE_STORAGE })
+    // A fresh store has no provider/model; saving a key alone is rejected by design.
+    store2.save({ provider: 'openai', model: 'gpt-4o-mini', key: SECRET })
     assert.equal(statSync(store2.file).mode & 0o777, 0o600)
     assert.equal(statSync(store2.dir).mode & 0o777, 0o700)
   }
@@ -188,7 +190,7 @@ test('B1 存储：保存/读取/留空不覆盖/替换/清除/幂等/损坏回�
 
 test('B2 优先级：工作台保存 > 显式 distillKeyPath > 环境变量；清除只清工作台', () => {
   const dir = join(tmpRoot, 'prio')
-  const store = createDistillStore({ dir, safeStorage: null })
+  const store = createDistillStore({ dir, safeStorage: TEST_SAFE_STORAGE })
   const kf = join(dir, 'keyfile.txt')
   mkdirSync(dir, { recursive: true })
   writeFileSync(kf, 'sk-keyfile-AAAA\n', 'utf8')
@@ -217,14 +219,14 @@ test('B2 优先级：工作台保存 > 显式 distillKeyPath > 环境变量；�
   rt = resolveDistillRuntime({ store, cfg: {}, env })
   assert.equal(rt.key, 'sk-env-BBBB')
   // 本地回环 + 无 Key：允许空 Key，状态说明清楚
-  const store2 = createDistillStore({ dir: join(tmpRoot, 'prio2'), safeStorage: null })
+  const store2 = createDistillStore({ dir: join(tmpRoot, 'prio2'), safeStorage: TEST_SAFE_STORAGE })
   store2.save({ provider: 'openai', model: 'local-m', baseUrl: 'http://127.0.0.1:1234/v1' })
   rt = resolveDistillRuntime({ store: store2, cfg: {}, env: {} })
   assert.equal(rt.allowEmptyKey, true); assert.equal(rt.keyConfigured, true); assert.equal(rt.keySource, 'none')
   const pub = publicDistillState(rt, { cfg: {}, store: store2 })
   assert.equal(pub.configured, true); assert.equal(pub.keyConfigured, false); assert.match(pub.keySourceText, /无鉴权/)
   // 远程无 Key：未配置
-  const store3 = createDistillStore({ dir: join(tmpRoot, 'prio3'), safeStorage: null })
+  const store3 = createDistillStore({ dir: join(tmpRoot, 'prio3'), safeStorage: TEST_SAFE_STORAGE })
   rt = resolveDistillRuntime({ store: store3, cfg: {}, env: {} })
   assert.equal(rt.allowEmptyKey, false); assert.equal(rt.keyConfigured, false)
 })
@@ -542,7 +544,7 @@ test('G3 无 Key 不联网：开启开关但未配置 Key 时，发消息不触�
 // ─────────────────────────────────────────────────────────────── H 密钥与目标绑定（P1）
 test('H1 存储层：Key 与 provider+规范化 Base URL 绑定；换目标没带新 Key 就清掉，带新 Key 原子替换', () => {
   const dir = join(tmpRoot, 'bind1')
-  const store = createDistillStore({ dir, safeStorage: null })
+  const store = createDistillStore({ dir, safeStorage: TEST_SAFE_STORAGE })
   // 显式选择 DashScope + 模型，Key 绑定到其默认地址
   store.save({ provider: 'dashscope', model: 'qwen-max', key: SECRET })
   assert.equal(store.storedKey(), SECRET)
@@ -558,7 +560,7 @@ test('H1 存储层：Key 与 provider+规范化 Base URL 绑定；换目标没�
   store.save({ autoDistill: true, distillDaily: true })
   assert.equal(store.storedKey(), SECRET)
   // 未完成配置（空存储）时只提交开关/Key → 拒绝
-  const fresh = createDistillStore({ dir: join(tmpRoot, 'bind1-fresh'), safeStorage: null })
+  const fresh = createDistillStore({ dir: join(tmpRoot, 'bind1-fresh'), safeStorage: TEST_SAFE_STORAGE })
   assert.throws(() => fresh.save({ autoDistill: true }), (e) => e.code === 'bad_provider')
   assert.throws(() => fresh.save({ provider: 'openai' }), (e) => e.code === 'bad_model')
   assert.throws(() => fresh.save({ key: SECRET }), (e) => e.code === 'bad_provider')
@@ -601,7 +603,7 @@ test('H1 存储层：Key 与 provider+规范化 Base URL 绑定；换目标没�
 
 test('H2 解析层：目标不匹配时 runtime 不用旧 Key，按新 provider 回退自身 keyfile/env（不借用旧 provider 的 env Key）', () => {
   const dir = join(tmpRoot, 'bind2')
-  const store = createDistillStore({ dir, safeStorage: null })
+  const store = createDistillStore({ dir, safeStorage: TEST_SAFE_STORAGE })
   const kf = join(dir, 'keyfile.txt')
   mkdirSync(dir, { recursive: true })
   writeFileSync(kf, 'sk-keyfile-AAAA\n', 'utf8')
@@ -626,7 +628,7 @@ test('H2 解析层：目标不匹配时 runtime 不用旧 Key，按新 provider 
 
 test('H3 旧格式记录（有 Key 无 keyBind）默认不信任：读取时丢弃，保存/清除后从文件移除', () => {
   const dir = join(tmpRoot, 'bind3'); mkdirSync(dir, { recursive: true })
-  const store = createDistillStore({ dir, safeStorage: null })
+  const store = createDistillStore({ dir, safeStorage: TEST_SAFE_STORAGE })
   // 手写旧格式
   writeFileSync(store.file, JSON.stringify({ version: 1, provider: 'dashscope', model: 'qwen-plus-latest', baseUrl: '', key: { enc: 'plain', value: SECRET }, keyUpdatedAt: 1, autoDistill: null, distillDaily: null, updatedAt: 1 }), 'utf8')
   assert.equal(store.status().hasKey, false, '旧格式 Key 不被信任')
@@ -640,7 +642,7 @@ test('H3 旧格式记录（有 Key 无 keyBind）默认不信任：读取时丢�
   assert.equal(store.status().keyDropped, false)
   // clearKey 对旧格式也算清除（幂等）
   const dir2 = join(tmpRoot, 'bind3b'); mkdirSync(dir2, { recursive: true })
-  const store2 = createDistillStore({ dir: dir2, safeStorage: null })
+  const store2 = createDistillStore({ dir: dir2, safeStorage: TEST_SAFE_STORAGE })
   writeFileSync(store2.file, JSON.stringify({ version: 1, provider: 'dashscope', key: { enc: 'plain', value: SECRET } }), 'utf8')
   const c = store2.clearKey()
   assert.equal(c.cleared, true)
@@ -827,7 +829,7 @@ test('I3 safeStorage 解密失败/为空：不借用旧 provider 的 env Key，�
 
 test('I4 连续部分保存：只提交开关 / 只改 model / 显式空 baseUrl / 尾斜杠与主机名大小写规范化 / 改 provider 保留自定义地址但清 Key', () => {
   const dir = join(tmpRoot, 'i4')
-  const store = createDistillStore({ dir, safeStorage: null })
+  const store = createDistillStore({ dir, safeStorage: TEST_SAFE_STORAGE })
   // 目标：openai 自定义地址（带尾斜杠、主机名大写）→ 规范化后绑定
   store.save({ provider: 'openai', model: 'gpt-4o-mini', baseUrl: 'https://API.Example.COM/v1///', key: SECRET })
   assert.deepEqual(store.get().settings.keyBind, { provider: 'openai', baseUrl: 'https://api.example.com/v1' })
@@ -867,7 +869,7 @@ test('I4 连续部分保存：只提交开关 / 只改 model / 显式空 baseUrl
 
 test('I5 cfg.distillBaseUrl 回退：绑定按实际生效目标；YAML 地址变化后 Key 不匹配（不用旧 Key）；保存不带 baseUrl 也按 cfg 目标判断', () => {
   const dir = join(tmpRoot, 'i5')
-  const store = createDistillStore({ dir, safeStorage: null })
+  const store = createDistillStore({ dir, safeStorage: TEST_SAFE_STORAGE })
   const cfgUrl = 'https://gw.example.com/v1'
   // 只带 Key 保存（未保存 baseUrl）→ 绑定到 cfg 的实际地址
   store.save({ provider: 'openai', model: 'gpt-4o-mini', key: SECRET }, { cfgBaseUrl: cfgUrl })
@@ -914,7 +916,7 @@ test('I6 clearKey 幂等 / 换目标后 clearKey / 旧无绑定密文（safeStor
   assert.equal(store2.clearKey().cleared, false)
   // 无 Key 的普通设置：clearKey false 且不改文件
   const dir3 = join(tmpRoot, 'i6c'); mkdirSync(dir3, { recursive: true })
-  const store3 = createDistillStore({ dir: dir3, safeStorage: null })
+  const store3 = createDistillStore({ dir: dir3, safeStorage: TEST_SAFE_STORAGE })
   store3.save({ provider: 'openai', model: 'gpt-4o-mini', autoDistill: true })
   const before = readFileSync(store3.file, 'utf8')
   assert.equal(store3.clearKey().cleared, false)

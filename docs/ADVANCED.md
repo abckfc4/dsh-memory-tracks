@@ -231,7 +231,7 @@ Every option has a default; omitted options use the default. The grouped view (b
     owner: false                    # example sets explicit off; under full, omitted owner defaults to on since 1.3.0-rc.5; explicit false and workbench disable are respected; core force-off
     ownerMode: engine
     ownerThresholdRatio: 0.75       # 0.05–0.99
-    ownerRetainRatio: 0.16          # 0–0.95
+    ownerRetainRatio: 0.16          # optional raw-tail retention, 0–0.95; omitted on 0.4+ means 0 (rc1 retainTail=false), legacy 0.3 default 0.16
     ownerHeadroomTokens: 0
     ownerSummaryMaxTokens: 32768
     ownerMaxOverflowRetries: 1

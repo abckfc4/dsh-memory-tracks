@@ -16,6 +16,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { apply } from '../index.js'
+import { TEST_WORKBENCH_STORE_OPTS } from './test-safe-storage.mjs'
 import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, existsSync, readdirSync, rmSync } from 'node:fs'
 import { createServer as createHttp } from 'node:http'
 import { createServer as createNet } from 'node:net'
@@ -68,7 +69,7 @@ async function startEnv(dir) {
     effect(fn) { try { const d = fn && fn(); if (typeof d === 'function') disposers.push(d) } catch { /* ignore */ } },
     tools: { register() { return () => {} } },
   }
-  apply(ctx, { dir, reflectAuto: false, autoRecall: false, inject: false, webPort: port, distillSecretsDir: join(dir, '..', 'secrets-' + Math.random().toString(36).slice(2, 8)) })
+  apply(ctx, { dir, reflectAuto: false, autoRecall: false, inject: false, webPort: port, distillSecretsDir: join(dir, '..', 'secrets-' + Math.random().toString(36).slice(2, 8)), distillStoreOpts: TEST_WORKBENCH_STORE_OPTS })
   const base = `http://127.0.0.1:${port}`
   for (let i = 0; i < 120; i++) { try { if ((await fetch(base + '/api/wb/meta')).ok) break } catch { /* retry */ } await sleep(25) }
   const getJson = async (p) => { const r = await fetch(base + p); return { status: r.status, body: await r.json() } }

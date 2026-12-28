@@ -213,6 +213,7 @@ function resolveConfig(raw) {
     ownerMode: str(o.ownerMode, 'engine'),
     ownerThresholdRatio: Math.min(0.99, Math.max(0.05, Number(o.ownerThresholdRatio ?? 0.75))),
     ownerRetainRatio: Math.min(0.95, Math.max(0, Number(o.ownerRetainRatio ?? 0.16))),
+    ownerRetainExplicit: o.ownerRetainRatio !== undefined && o.ownerRetainRatio !== null,
     ownerHeadroomTokens: Math.max(0, Number(o.ownerHeadroomTokens ?? 0)),
     ownerSummaryMaxTokens: Math.max(1, Math.floor(Number(o.ownerSummaryMaxTokens ?? 32768))),
     ownerMaxOverflowRetries: Math.max(0, Math.floor(Number(o.ownerMaxOverflowRetries ?? 1))),
@@ -1486,8 +1487,15 @@ function cleanDebtText(raw) {
         return
       }
       if (event.type === 'assistant/message') {
-        const text = blocksToText(event.data?.content ?? event.data?.message?.content)
+        const text = blocksToText(event.data?.message?.content ?? event.data?.content)
         if (!text) return
+        // rc.1 在用户取消时会把已生成的部分正文写成 interrupted:true 的 assistant/message。
+        // 它仍是原文轨里真实出现过的片段，但不是助手给出的完整结论：保留片段并标明中断，
+        // 不覆盖「上一条助手结论」，也不拿这半句生成压缩快照。
+        if (event.data?.interrupted === true) {
+          writeRaw(sid, '助手', text, { kind: 'assistant', interrupted: true })
+          return
+        }
         st(sid).lastAsst = String(text).slice(0, 300)
         writeRaw(sid, '助手', text, { kind: 'assistant' })
         archiveOld()
@@ -6165,6 +6173,7 @@ function cleanDebtText(raw) {
         ownerMode: cfg.ownerMode,
         thresholdRatio: cfg.ownerThresholdRatio,
         retainRatio: cfg.ownerRetainRatio,
+        retainExplicit: cfg.ownerRetainExplicit,
         summarizationProvider: cfg.ownerSummarizationProvider,
         summarizationModel: cfg.ownerSummarizationModel,
         hostRoot: cfg.ownerHostRoot,
@@ -6184,6 +6193,7 @@ function cleanDebtText(raw) {
           auto: cfg.ownerAuto,
           thresholdRatio: cfg.ownerThresholdRatio,
           retainRatio: cfg.ownerRetainRatio,
+          retainExplicit: cfg.ownerRetainExplicit,
           headroomTokens: cfg.ownerHeadroomTokens,
           summaryMaxTokens: cfg.ownerSummaryMaxTokens,
           maxOverflowRetries: cfg.ownerMaxOverflowRetries,
@@ -6436,21 +6446,31 @@ ${rows || '<tr><td colspan="5">还没有有效事实。</td></tr>'}
     return { bytes, files, dirs, exists: true }
   }
   /** 原话时间线（新→旧）：直接读 raw/ 与 archive/，默认不展示 private / isolated。 */
-  const wbRawTimeline = ({ limit = 60, role = '', q = '', includePrivate = false } = {}) => {
+  const wbRawTimeline = ({ limit = 60, offset = 0, role = '', q = '', date = '', includePrivate = false } = {}) => {
     const lim = Math.max(1, Math.min(200, Number(limit) || 60))
+    const off = Math.max(0, Math.floor(Number(offset) || 0))
     const out = []
+    let matched = 0
     const kw = String(q || '').toLowerCase()
+    // 日期在取 limit 条之前筛：目标日可以落在最新 80 条之外，不能先截断再让前端假装能翻到。
+    const wantDay = String(date || '').trim()
+    const dayFilter = /^\d{4}-\d{2}-\d{2}$/.test(wantDay) ? wantDay : ''
+    if (wantDay && !dayFilter) return { records: [], truncated: false, day: '', offset: off, invalidDate: true }
     const pushRec = (rec) => {
       if (!rec || !rec.text) return false
       if (rec.ns === 'isolated') return false
       if (!includePrivate && rec.ns === 'private') return false
+      if (dayFilter && dayOf(Number(rec.at) || 0) !== dayFilter) return false
       if (role && String(rec.who || '') !== role) return false
       // q 同时匹配正文、rid、uid：从事实详情「在原话时间线定位」填的是出处 ref（rid/uid），必须能命中
       if (kw && !(String(rec.text).toLowerCase().includes(kw)
         || String(rec.rid || '').toLowerCase().includes(kw)
         || String(rec.uid || '').toLowerCase().includes(kw))) return false
+      // offset 是匹配当前筛选（日期/角色/关键字）之后的游标；翻页不会把不相关记录算进去。
+      if (matched++ < off) return false
       out.push({ rid: rec.rid || '', uid: rec.uid || '', at: Number(rec.at) || 0, who: rec.who || '', sid: rec.sid || '', kind: rec.kind || '', text: String(rec.text) })
-      return out.length >= lim
+      // 多收一条只用来确认真有下一条；恰好收满 limit 不算截断。
+      return out.length > lim
     }
     for (const dir of rawFiles()) {
       let files = []
@@ -6461,7 +6481,7 @@ ${rows || '<tr><td colspan="5">还没有有效事实。</td></tr>'}
         for (let i = lines.length - 1; i >= 0; i--) {
           if (!lines[i]) continue
           let rec; try { rec = JSON.parse(lines[i]) } catch { continue }
-          if (pushRec(rec)) return { records: out, truncated: true }
+          if (pushRec(rec)) return { records: out.slice(0, lim), truncated: true, day: dayFilter, offset: off }
         }
       }
     }
@@ -6472,10 +6492,10 @@ ${rows || '<tr><td colspan="5">还没有有效事实。</td></tr>'}
       for (let i = lines.length - 1; i >= 0; i--) {
         if (!lines[i]) continue
         let rec; try { rec = JSON.parse(lines[i]) } catch { continue }
-        if (pushRec(rec)) return { records: out, truncated: true }
+        if (pushRec(rec)) return { records: out.slice(0, lim), truncated: true, day: dayFilter, offset: off }
       }
     }
-    return { records: out, truncated: false }
+    return { records: out, truncated: false, day: dayFilter, offset: off }
   }
   const wbFactVisible = (f, includePrivate) => !!(f && f.ns !== 'isolated' && (includePrivate || f.ns !== 'private'))
   const wbLiveFacts = (includePrivate = false) => {
@@ -6698,7 +6718,8 @@ ${rows || '<tr><td colspan="5">还没有有效事实。</td></tr>'}
   }
   const wbRawList = async (q) => ({
     ...wbRawTimeline({
-      limit: q.get('limit'), role: q.get('role') || '', q: q.get('q') || '',
+      limit: q.get('limit'), offset: q.get('offset') || 0, role: q.get('role') || '', q: q.get('q') || '',
+      date: q.get('date') || '',
       includePrivate: q.get('include_private') === '1',
     }),
     includePrivate: q.get('include_private') === '1',

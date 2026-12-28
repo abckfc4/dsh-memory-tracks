@@ -18,7 +18,7 @@
  * 全部临时目录 + 本地 fake ctx/宿主模块；不联网、不碰真实数据目录。
  */
 import { apply, testing } from '../index.js'
-import { installOwnerEngine, loadHostModules } from '../lib/owner-engine.mjs'
+import { installOwnerEngine, loadHostModules, usesRequestFinish } from '../lib/owner-engine.mjs'
 import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, existsSync, rmSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import { join, dirname } from 'node:path'
@@ -30,6 +30,7 @@ const ok = (cond, name) => { if (cond) { pass++; console.log(`  ok   ${name}`) }
 
 const HOST_ROOT = process.env.DSH_HOST_NODE_MODULES || ''
 const host = loadHostModules(HOST_ROOT ? { hostRoot: HOST_ROOT } : {})
+const REQUEST_EVENT = usesRequestFinish(host) ? 'agent/request-finish' : 'agent/request-error'
 if (!host) {
   console.log('  FAIL 无法解析宿主 @deepseek-ai/dsh-compaction（设置 DSH_HOST_NODE_MODULES 指向 DSH 安装 node_modules）')
   process.exit(1)
@@ -57,7 +58,7 @@ const { Context } = Cordis
 const tmp = mkdtempSync(join(tmpdir(), 'owner-dispose-test-'))
 let portSeq = 19450
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
-const HOOKS = ['agent/pre-step', 'agent/status', 'session/event', 'agent/request-error']
+const HOOKS = ['agent/pre-step', 'agent/status', 'session/event', REQUEST_EVENT]
 const hookCount = (root, name) => (root.events._hooks[name] || []).length
 
 function makeRoot() {
@@ -127,7 +128,10 @@ const mkAgent = (sid) => ({
   try {
     root.events.emit('agent/status', { agent: mkAgent('s-after'), status: 'idle' })
     root.events.emit('session/event', { id: 's-after' }, { type: 'assistant/message' })
-    await root.events.waterfall('agent/request-error', { agent: mkAgent('s-after'), failure: { code: 'CONTEXT_WINDOW_EXCEEDED' }, signal: new AbortController().signal }, async () => undefined)
+    const failurePayload = REQUEST_EVENT === 'agent/request-finish'
+      ? { agent: mkAgent('s-after'), reason: { kind: 'error', failure: { code: 'CONTEXT_WINDOW_EXCEEDED' } }, signal: new AbortController().signal }
+      : { agent: mkAgent('s-after'), failure: { code: 'CONTEXT_WINDOW_EXCEEDED' }, signal: new AbortController().signal }
+    await root.events.waterfall(REQUEST_EVENT, failurePayload, async () => undefined)
   } catch (e) { statusErr = e }
   ok(statusErr === null, 'B 卸载后其余事件派发无异常')
 

@@ -17,6 +17,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { apply } from '../index.js'
+import { TEST_SAFE_STORAGE, TEST_WORKBENCH_STORE_OPTS } from './test-safe-storage.mjs'
 import { createDistillStore, resolveDistillRuntime, publicDistillState } from '../lib/distill-secrets.mjs'
 import { PROVIDERS, DEFAULT_PROVIDER, normalizeBaseUrl, validateModel, chatCompletion } from '../lib/distill-provider.mjs'
 import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, existsSync, rmSync } from 'node:fs'
@@ -72,7 +73,7 @@ async function startEnv(dir, opts = {}) {
     effect(fn) { try { const d = fn && fn(); if (typeof d === 'function') disposers.push(d) } catch { /* ignore */ } },
     tools: { register() { return () => {} } },
   }
-  apply(ctx, { dir, reflectAuto: false, autoRecall: false, inject: false, webPort: port, distillSecretsDir: opts.secretsDir || join(dir, '..', 'secrets-' + Math.random().toString(36).slice(2, 8)), ...(opts.cfg || {}) })
+  apply(ctx, { dir, reflectAuto: false, autoRecall: false, inject: false, webPort: port, distillSecretsDir: opts.secretsDir || join(dir, '..', 'secrets-' + Math.random().toString(36).slice(2, 8)), distillStoreOpts: TEST_WORKBENCH_STORE_OPTS, ...(opts.cfg || {}) })
   const base = `http://127.0.0.1:${port}`
   for (let i = 0; i < 120; i++) { try { if ((await fetch(base + '/api/wb/meta')).ok) break } catch { /* retry */ } await sleep(25) }
   const getJson = async (p) => { const r = await fetch(base + p); return { status: r.status, body: await r.json() } }
@@ -288,7 +289,7 @@ test('N7 旧显式 provider/model 配置原样读取（含 v1 明文 Key + keyBi
     key: { enc: 'plain', value: SECRET }, keyBind: { provider: 'dashscope', baseUrl: 'https://dashscope.aliyuncs.com/compatible-mode/v1' },
     keyUpdatedAt: 1, autoDistill: true, distillDaily: false, updatedAt: 1,
   }), 'utf8')
-  const store = createDistillStore({ dir, platform: 'win32', safeStorage: null })
+  const store = createDistillStore({ dir, platform: 'win32', safeStorage: TEST_SAFE_STORAGE })
   const rt = resolveDistillRuntime({ store, cfg: {}, env: {} })
   assert.equal(rt.provider, 'dashscope'); assert.equal(rt.model, 'qwen-plus-latest')
   assert.equal(rt.providerSelected, true); assert.equal(rt.modelSet, true)
@@ -309,7 +310,7 @@ test('N8 旧记录缺 provider/model：保持中性不补默认；带 keyBind �
     key: { enc: 'plain', value: SECRET }, keyBind: { provider: 'dashscope', baseUrl: 'https://dashscope.aliyuncs.com/compatible-mode/v1' },
     keyUpdatedAt: 1, autoDistill: true, distillDaily: null, updatedAt: 1,
   }), 'utf8')
-  const store = createDistillStore({ dir, platform: 'win32', safeStorage: null })
+  const store = createDistillStore({ dir, platform: 'win32', safeStorage: TEST_SAFE_STORAGE })
   const s = store.get().settings
   assert.equal(s.provider, '', '缺 provider 保持空，不补 dashscope')
   assert.equal(s.model, '', '缺 model 保持空，不补 qwen')
@@ -331,7 +332,7 @@ test('N8 旧记录缺 provider/model：保持中性不补默认；带 keyBind �
 // ─────────────────────────────────────────────────────────────── N9
 test('N9 环境变量 Key 存在但未选 provider：不自动变成某家 provider，configured=false', () => {
   const dir = join(tmpRoot, 'n9'); mkdirSync(dir, { recursive: true })
-  const store = createDistillStore({ dir, platform: 'win32', safeStorage: null })
+  const store = createDistillStore({ dir, platform: 'win32', safeStorage: TEST_SAFE_STORAGE })
   const rt = resolveDistillRuntime({ store, cfg: {}, env: { DASHSCOPE_API_KEY: 'sk-env-DASH-0001', OPENAI_API_KEY: 'sk-env-OAI-0001' } })
   assert.equal(rt.provider, ''); assert.equal(rt.providerSelected, false)
   assert.equal(rt.key, ''); assert.equal(rt.keySource, 'none')
@@ -341,7 +342,7 @@ test('N9 环境变量 Key 存在但未选 provider：不自动变成某家 provi
   // 即使显式保存了 provider 但未填 model，env 也不让 configured 变 true（模型名缺失）
   const dir2 = join(tmpRoot, 'n9b'); mkdirSync(dir2, { recursive: true })
   writeFileSync(join(dir2, 'distill.json'), JSON.stringify({ version: 2, provider: 'dashscope', model: '', baseUrl: '', updatedAt: 1 }), 'utf8')
-  const st2 = createDistillStore({ dir: dir2, platform: 'win32', safeStorage: null })
+  const st2 = createDistillStore({ dir: dir2, platform: 'win32', safeStorage: TEST_SAFE_STORAGE })
   const rt2 = resolveDistillRuntime({ store: st2, cfg: {}, env: { DASHSCOPE_API_KEY: 'sk-env-DASH-0001' } })
   assert.equal(rt2.providerSelected, true); assert.equal(rt2.modelSet, false)
   assert.equal(rt2.keyConfigured, false, '缺模型名时不认为已配置')
