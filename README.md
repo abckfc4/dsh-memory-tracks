@@ -19,7 +19,7 @@
   <img alt="DSH plugin" src="https://img.shields.io/badge/DSH-plugin-8b5cf6">
 </p>
 
-> **发行状态：v1.3.1-rc.1 已预发布**（npm `next` 通道与 GitHub Pre-release，2026-12-28；安装用 `npm install dsh-memory-tracks@1.3.1-rc.1` 或 `@next`）；npm `latest` 仍是正式版 **v1.3.0**。本候选针对 DSH 0.4.0-rc.1 补齐 `agent/request-finish` 的溢出/截断恢复、压力阈值、`answered-history` / `keepUnread` 区间选择和摘要输出上限适配，并带来 Linux 回归可移植性、记忆库按天日签、记忆潮汐直达指定日、长历史续页、年轮右键平移与显式操作提示，见 [CHANGELOG](CHANGELOG.md)。数据格式与 1.2.0 相同，工具数不变（core 14 / full 35）。发行说明见 [CHANGELOG](CHANGELOG.md)，发布检查见 [发行检查清单](docs/RELEASE-CHECKLIST.md)。
+> **发行状态：v1.3.1 候选已准备（未发布，2026-12-30）**；npm `latest` 仍是正式版 **v1.3.0**，`next` 是预发布 **v1.3.1-rc.1**。1.3.1 与 rc.1 代码相同，是面向 DSH 0.4（已实测 0.4.0-rc.2 与 0.4.1-alpha.1）的兼容性修复转正候选：补齐 `agent/request-finish` 的溢出/截断恢复、压力阈值、`answered-history` / `keepUnread` 区间选择和摘要输出上限适配，并带来 Linux 回归可移植性、记忆库按天日签、记忆潮汐直达指定日、长历史续页、年轮右键平移与显式操作提示，见 [CHANGELOG](CHANGELOG.md)。数据格式与 1.2.0 相同，工具数不变（core 14 / full 35）。发行说明见 [CHANGELOG](CHANGELOG.md)，发布检查见 [发行检查清单](docs/RELEASE-CHECKLIST.md)。
 >
 > **费用与默认行为**：`full` 下单 owner 压缩引擎未显式写 `owner` 时**默认开启**——它会把被压缩区间的会话消息发给当前配置模型，产生真实调用与费用；显式 `owner: false` 或工作台「对话压缩」停用始终被尊重，`core` 强制关；宿主模块缺失、不兼容或座位被占时 fail-soft 让位。工作台显示的「节省」是本地 token 估算，不是账单。完整变更、兼容范围与验证记录见 [CHANGELOG](CHANGELOG.md)。
 

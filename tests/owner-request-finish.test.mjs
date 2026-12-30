@@ -1,5 +1,5 @@
 /**
- * DSH 0.4.0-rc.1 owner 自动压缩兼容回归。
+ * DSH 0.4.x（0.4.0-rc.1 / 0.4.0-rc.2 / 0.4.1-alpha.1）owner 自动压缩兼容回归。
  *
  * rc.1 用 agent/request-finish 取代 agent/request-error；失败在 reason.kind/reason.failure 里，
  * max-tokens 带 reason.maxTokens 表示输出上限被调低后的截断，重发前应先压缩。
@@ -10,7 +10,7 @@
  *   4. 同一 agent 的溢出重试有上限，成功响应后计数清零。
  *   5. 0.4 压力阈值不再扣请求输出预留；旧宿主继续按旧口径。
  *
- * 设置 DSH_HOST_NODE_MODULES 指向 0.4.0-rc.1 的 node_modules 即直接跑真实目标版本包。
+ * 设置 DSH_HOST_NODE_MODULES 指向 0.4.x（已实测 0.4.1-alpha.1）的 node_modules 即直接跑真实目标版本包。
  */
 import { installOwnerEngine, loadHostModules, probeOwnerAvailability, usesRequestFinish } from '../lib/owner-engine.mjs'
 import { mkdtempSync, rmSync } from 'node:fs'
@@ -145,7 +145,7 @@ function mount(hostFlavor, name, { meter, fakeLlm, ...opts } = {}) {
 
 try {
   ok(usesRequestFinish('0.3.0-rc.4') === false, '版本门：0.3.0-rc.4 走旧事件')
-  ok(usesRequestFinish('0.4.0-alpha.1') && usesRequestFinish('0.4.0-rc.1') && usesRequestFinish('0.4.0'), '版本门：0.4 的 alpha/rc/正式版都走新事件')
+  ok(usesRequestFinish('0.4.0-alpha.1') && usesRequestFinish('0.4.0-rc.1') && usesRequestFinish('0.4.0-rc.2') && usesRequestFinish('0.4.1-alpha.1') && usesRequestFinish('0.4.1') && usesRequestFinish('0.4.0'), '版本门：0.4 的 alpha/rc/正式版（含 0.4.1 系列）都走新事件')
   ok(usesRequestFinish(modernHost) && !usesRequestFinish(legacyHost), '版本门：按宿主包版本选择，不靠测试名猜')
 
   {

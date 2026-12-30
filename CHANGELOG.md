@@ -1,3 +1,15 @@
+## 1.3.1（正式发行候选，未发布，2026-12-30）
+
+> **1.3.1 尚未发布**；它是 1.3.1-rc.1 的转正候选：代码与 rc.1 相同（数据格式与 1.2.0 相同，工具集 full 35 / core 14 不变），只补上 DSH 0.4.1-alpha.1 / 0.4.0-rc.2 的实测核对记录，并放宽版本门回归覆盖。npm `latest` 仍是 **1.3.0**，`next` 是 **1.3.1-rc.1**。
+
+### DSH 0.4.1-alpha.1 / 0.4.0-rc.2 核对
+
+- **无新增破坏性变更，1.3.1-rc.1 的适配直接适用**：对照 DSH `0.4.1-alpha.1`（2026-12-29 发布，alpha 通道）与 `0.4.0-rc.2`（latest/next，2026-12-29 发布）的升级指南与真实包源码，`@deepseek-ai/dsh-compaction` / `@deepseek-ai/dsh-llm` / `@deepseek-ai/dsh-session` 接口与 rc.1 一致；本插件未使用 0.4.1 调整的 `ctx.agentPresets.recompose`、`writeText`/`writeBytes`、`deepseekAccount`、`ctx.bail`/`ctx.serial` 返回 `false` 语义或 `ctx.use()` 替换的 `ctx.plugin()`；`agent/pre-step`、`agent/request-finish`、`agent/created`、`agent/status`、`session/event` 监听签名不变。
+- **真实 0.4.1-alpha.1 宿主模块回归**：设 `DSH_HOST_NODE_MODULES` 指向 `@deepseek-ai/dsh@0.4.1-alpha.1` 的 node_modules，六套 owner 回归共 412/412 通过（owner 198、owner-request-finish 39、owner-rc1-selection 14、owner-cross-instance 37、owner-dispose 26、owner-ga 98）。
+- **真实 0.4.1-alpha.1 启动实测**：以临时 `DSH_HOME` 初始化 web profile 并把本地插件作为 bundle 装入，`dsh --profile web`（0.4.1-alpha.1）正常启动；工作台 `/api/wb/compression` 返回 `status: active`、`mounted: true`、`host.version: "0.4.1-alpha.1"`、`host.compatible: true`、`missing: []`，`ctx.compaction` 座位由 memory-tracks owner 占用。
+- **版本门回归**：`usesRequestFinish()` 断言补上 `0.4.0-rc.2`、`0.4.1-alpha.1`、`0.4.1`，确认 0.4.1 系列同样走 `agent/request-finish` 新事件。
+- **兼容声明不变**：`engines.dsh` 与 `@deepseek-ai/dsh-llm` / `@deepseek-ai/dsh-compaction` peer 仍是 `>=0.2.2-rc.2 <0.5.0-0`（DSH 以 `includePrerelease` 匹配，覆盖 0.4.0-rc.2 与 0.4.1-alpha.1）。
+
 ## 1.3.1-rc.1（预发布，2026-12-28）
 
 > **1.3.1-rc.1 已发布到 npm（`next` 预发布通道）与 GitHub Releases（Pre-release，2026-12-28）**。npm 的 `latest` 仍指向正式版 **1.3.0**；安装此候选请用 `npm install dsh-memory-tracks@1.3.1-rc.1` 或 `@next`。它是针对 DeepSeek Harness **0.4.0-rc.1** 的兼容性修复预发布，数据格式、工具集（full 35 / core 14）不变。
