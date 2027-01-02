@@ -2,39 +2,76 @@
 
 > 压缩可以降采样，原文不许消失。
 
-**给在 DeepSeek Harness 里长时间聊天、做事的普通人**：上下文一压缩，模型手里只剩摘要，原话就回不来了。这个插件把每条原话和每件记下的事都留在本地公开格式的文件里——压缩、重启、换进程之后，仍能用一句话把当时那句话一字不差地捞回来，并告诉你每条事实出自哪句原话。
+和 AI 聊久了，你大概遇到过：前面刚定好的规则、说过的偏好、交代过的细节，聊到后面它只记得一个大概。上下文一压缩，模型手里剩下的是摘要，你再说“就按刚才那个来”，它已经说不准你当时到底怎么讲的。
 
-- **留得住**：原话自动落本地 JSONL，公开格式，压缩/重启不丢。
-- **查得回**：一句话找到旧事；`mem_read` 按 `rid` 取回原文，一个字都不摘要；事实带 `ref` 指回出处。
-- **能整理**：重复的合并建议、旧事实被新事实取代都留痕，删不删、合不合由你决定，不静悄悄删。
-- **归自己**：本地优先，可导出、备份、恢复、卸载；不装语义模型也能用。
+**dsh-memory-tracks 是给 DeepSeek Harness（DSH）用的开源（MIT）记忆插件。它把你说过的话原样存在你自己的电脑上。压缩、重启之后，你仍能把当时那句原话找回来，一字不差。** 除了聊天记录，它也能记下事实、日记、经验，并告诉你每条事实出自哪句原话；旧结论被新结论取代时留痕，不会悄悄覆盖或删掉原文。
 
-**English TL;DR** — Local-first durable memory for DeepSeek Harness: raw transcripts stay on disk and can be recalled verbatim, facts carry a `ref` back to the source quote, and `mem_reflect` produces evidence-backed review reports. Two editions: `edition: core` is the public core (14 tools) and `edition: full` keeps 35 tools (advanced + companion + experimental); the transitional default is `full`, so set `edition: core` explicitly for the smallest surface. No external model is required · MIT. 详见 [English detail](docs/DETAIL.md) 与 [Advanced & experimental](docs/ADVANCED.md)。
+- **它替你留底**：说过的话自动保存，不用每句都提醒“记住”。
+- **找回的是原话**：插件取回当时存下的原文，不是模型凭印象复述。模型自由回答时可能转述，核对以存下的原文为准。
+- **每件事有来路**：事实能指回原话，后来的更新保留取代痕迹；要合并、保留哪条由你决定。
+- **数据归你自己**：本地优先、公开格式，能打开、导出、备份、恢复、卸载；不额外安装本地检索模型也能用。
+
+**不想为它再配模型？用 `core`：14 个核心工具，不需要额外模型或 API key。**
+
+## 先看演示：找回一句原话
 
 <p align="center">
-  <a href="https://github.com/abckfc4/dsh-memory-tracks/releases/tag/v1.3.0"><img alt="GitHub release" src="https://img.shields.io/github/v/release/abckfc4/dsh-memory-tracks"></a>
+  <a href="docs/demo.gif" title="点开看 1280×800 原始动图"><img src="docs/demo.gif" alt="当前 v1.3.1 工作台真实界面截图连播：六条合成对话落盘；重新拉起插件进程后搜索蓝色行李箱，只剩一条命中；点开显示逐字原话和 rid。合成测试数据，非真人记忆。" width="100%"></a>
+</p>
+
+上面是**当前 v1.3.1 工作台的真实界面截图连播，合成测试对话、非真人记忆**：六句原话落盘 → 重新拉起插件进程后搜「蓝色行李箱」→ 点开看到逐字原文和 `rid`。点击动图可看原始尺寸。
+
+## 安装：一条命令，记得显式选 `core`
+
+需要 DSH 与 Node ≥ 22（推荐 Node 24）。从 npm 安装：
+
+```bash
+dsh plugin --profile desktop add dsh-memory-tracks
+```
+
+装完重启一次宿主，然后在插件配置里**明确写上 `edition: core`**：
+
+```yaml
+- id: memory-tracks
+  name: dsh-memory-tracks
+  config:
+    dir: ~/.dsh/memory-tracks
+    edition: core
+```
+
+**为什么不能省这一行**：当前过渡版省略 `edition` 时默认成 `full`（35 个工具）。`core` 只启用 14 个核心工具，并强制关闭 owner 压缩；`full` 的 owner 压缩引擎在未显式写 `owner: false` 时默认开启，会把被压缩区间的会话消息发给当前配置的模型，产生真实调用与费用。想按上面说的“零额外模型”来用，就把 `edition: core` 写出来。
+
+### 30 秒自测：找回一句原话
+
+1. 新建一个测试会话，说一句只有你知道、模型猜不出的合成句子，例如：`记住暗号：蓝色行李箱在第 7 格。`
+2. 经历一次上下文压缩，或退出并重开 DSH。
+3. 回来让它取回：`把刚才那句暗号的原话取回来，我要核对原文。`
+4. 对照两处：本地 `~/.dsh/memory-tracks/raw/<日期>/<会话>.jsonl` 里的那一行，以及 `mem_read` 按 `rid` 返回的原话。
+
+该行在文件里、聊天里却没答好：核心已经跑通，记下问题和问法即可。想不依赖模型回答直接看，也可以打开本地工作台 `/ui` 的「记忆库 → 原话时间线」搜同一个关键词。
+
+<p align="center">
+  <a href="https://github.com/abckfc4/dsh-memory-tracks/releases/tag/v1.3.1"><img alt="GitHub release" src="https://img.shields.io/github/v/release/abckfc4/dsh-memory-tracks"></a>
   <a href="https://www.npmjs.com/package/dsh-memory-tracks"><img alt="npm" src="https://img.shields.io/npm/v/dsh-memory-tracks"></a>
   <a href="LICENSE"><img alt="License: MIT" src="https://img.shields.io/badge/license-MIT-blue.svg"></a>
   <img alt="Node >= 22" src="https://img.shields.io/badge/node-%3E%3D22-3c873a">
   <img alt="DSH plugin" src="https://img.shields.io/badge/DSH-plugin-8b5cf6">
 </p>
 
-> **发行状态：v1.3.1 候选已准备（未发布，2026-12-30）**；npm `latest` 仍是正式版 **v1.3.0**，`next` 是预发布 **v1.3.1-rc.1**。1.3.1 与 rc.1 代码相同，是面向 DSH 0.4（已实测 0.4.0-rc.2 与 0.4.1-alpha.1）的兼容性修复转正候选：补齐 `agent/request-finish` 的溢出/截断恢复、压力阈值、`answered-history` / `keepUnread` 区间选择和摘要输出上限适配，并带来 Linux 回归可移植性、记忆库按天日签、记忆潮汐直达指定日、长历史续页、年轮右键平移与显式操作提示，见 [CHANGELOG](CHANGELOG.md)。数据格式与 1.2.0 相同，工具数不变（core 14 / full 35）。发行说明见 [CHANGELOG](CHANGELOG.md)，发布检查见 [发行检查清单](docs/RELEASE-CHECKLIST.md)。
+> **发行状态：v1.3.1 已正式发布**（npm `latest` 通道，2026-12-31）。它是 1.3.1-rc.1 的转正版：代码与 rc.1 相同，面向 DSH 0.4（已实测 0.4.0-rc.2 与 0.4.1-alpha.1）补齐 `agent/request-finish` 的溢出/截断恢复、压力阈值、`answered-history` / `keepUnread` 区间选择和摘要输出上限适配，并带来 Linux 回归可移植性、记忆库按天日签、记忆潮汐直达指定日、长历史续页、年轮右键平移与显式操作提示，见 [CHANGELOG](CHANGELOG.md)。数据格式与 1.2.0 相同，工具数不变（core 14 / full 35）。发行说明见 [CHANGELOG](CHANGELOG.md)，发布检查见 [发行检查清单](docs/RELEASE-CHECKLIST.md)。
 >
 > **费用与默认行为**：`full` 下单 owner 压缩引擎未显式写 `owner` 时**默认开启**——它会把被压缩区间的会话消息发给当前配置模型，产生真实调用与费用；显式 `owner: false` 或工作台「对话压缩」停用始终被尊重，`core` 强制关；宿主模块缺失、不兼容或座位被占时 fail-soft 让位。工作台显示的「节省」是本地 token 估算，不是账单。完整变更、兼容范围与验证记录见 [CHANGELOG](CHANGELOG.md)。
 
-<p align="center">
-  <img src="docs/demo.gif" alt="dsh-memory-tracks: raw quotes, facts with refs, and reflection reports" width="100%">
-</p>
+**English TL;DR** — Local-first durable memory for DeepSeek Harness: raw transcripts stay on disk and can be recalled verbatim, facts carry a `ref` back to the source quote, and `mem_reflect` produces evidence-backed review reports. Two editions: `edition: core` is the public core (14 tools) and `edition: full` keeps 35 tools (advanced + companion + experimental); the transitional default is `full`, so set `edition: core` explicitly for the smallest surface. No external model is required · MIT. 详见 [English detail](docs/DETAIL.md) 与 [Advanced & experimental](docs/ADVANCED.md)。
 
-## 5 分钟最快上手
+## 完整上手：更多安装方式、可选能力与自检
 
 ### 1. 安装
 
 推荐 **Node 24**（`engines.node` 要求 `>=22`）。三种装法任选其一，装完重启一次宿主：
 
 ```bash
-# A. 从 npm 装（最新发布 1.3.0；也可使用本地打包的 tgz 或克隆目录安装）
+# A. 从 npm 装（最新发布 1.3.1；也可使用本地打包的 tgz 或克隆目录安装）
 dsh plugin --profile desktop add dsh-memory-tracks
 
 # B. 从 GitHub 作为 bundle 装
@@ -68,7 +105,7 @@ allowBuilds:
 
 ### 2. 最小配置
 
-**不写 YAML 也能用**：所有配置项都有默认值。数据目录默认 `~/.dsh/memory-tracks`，想换位置只写 `dir`；想用大众核心面（推荐）加一行 `edition: core`。过渡期 `edition` 不写时仍是 `full`（35 个工具，老用户升级不会突然少工具）。
+**不写 YAML 也能运行，但默认不等于 `core`**：所有配置项都有默认值。数据目录默认 `~/.dsh/memory-tracks`，想换位置只写 `dir`；想用大众核心面（推荐）加一行 `edition: core`。过渡期 `edition` 不写时仍是 `full`（35 个工具，老用户升级不会突然少工具；费用与默认行为见上面的发行状态）。面向新用户，建议按上面的首屏示例明确写 `edition: core`。
 
 ```yaml
 - id: memory-tracks
