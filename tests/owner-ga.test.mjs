@@ -295,6 +295,8 @@ if (usesRequestFinish(host)) {
     `P1 低阈值入口：0.4+ ownerThresholdRatio=0.1 且省略 ownerRetainRatio 时正常 active（${testing.ownerState.status}/${testing.ownerState.code} ${testing.ownerState.reason || ''}）`)
   ok(testing.ownerEngine && testing.ownerEngine.ownerConfig.retainExplicit === false && testing.ownerEngine.ownerConfig.retainRatio === 0.16,
     'P1 低阈值入口：入口如实传下 retainExplicit=false（旧默认值仅留作 0.3 兼容，不再误拒 0.4+）')
+  ok(testing.ownerEngine && testing.ownerEngine.ownerConfig.keepTurns === 6,
+    'P1 留页：插件默认保留最近 6 条真人发言（直接引擎调用保持旧默认 0）')
   ok(tools.has('mem_note') && tools.size > 30, 'P1 低阈值入口：其它记忆工具照常注册')
 }
 
@@ -306,7 +308,7 @@ if (usesRequestFinish(host)) {
   const { ctx } = makeCtx()
   const fakeLlm = makeFakeLlm('GA 摘要内容：压缩成功')
   withServices(ctx, { tokenMeter: meter, llm: fakeLlm })
-  apply(ctx, { dir, reflectAuto: false, autoRecall: false, inject: false, webPort: portSeq++, owner: true, ownerAuto: false, ownerHostRoot: HOST_ROOT, ownerThresholdRatio: 0.01, ownerRetainRatio: 0 })
+  apply(ctx, { dir, reflectAuto: false, autoRecall: false, inject: false, webPort: portSeq++, owner: true, ownerAuto: false, ownerHostRoot: HOST_ROOT, ownerThresholdRatio: 0.01, ownerRetainRatio: 0, ownerKeepTurns: 0 })
   const engine = testing.ownerEngine
   ok(engine && existsSync(join(dir, 'owner-stats.json')), '3 启动时初始化 owner-stats.json')
   const st0 = readStats(dir)
@@ -326,7 +328,7 @@ if (usesRequestFinish(host)) {
   const { ctx: ctx2, handlers: handlers2 } = makeCtx()
   const badLlm = makeFakeLlm('x', { throwErr: new Error('mock provider 500') })
   withServices(ctx2, { tokenMeter: meter2, llm: badLlm })
-  apply(ctx2, { dir: dir2, reflectAuto: false, autoRecall: false, inject: false, webPort: portSeq++, owner: true, ownerAuto: true, ownerHostRoot: HOST_ROOT, ownerThresholdRatio: 0.01, ownerRetainRatio: 0 })
+  apply(ctx2, { dir: dir2, reflectAuto: false, autoRecall: false, inject: false, webPort: portSeq++, owner: true, ownerAuto: true, ownerHostRoot: HOST_ROOT, ownerThresholdRatio: 0.01, ownerRetainRatio: 0, ownerKeepTurns: 0 })
   const eng2 = testing.ownerEngine
   ok(eng2 && handlers2.has('agent/pre-step'), '3b auto:true 注册了自动压缩监听')
   for (let i = 0; i < 3; i += 1) {
@@ -354,7 +356,7 @@ if (usesRequestFinish(host)) {
   const origStream = llm3.stream.bind(llm3)
   llm3.stream = (o) => { if (flip.fail) return (async function* () { throw new Error('temporary fail') })(); return origStream(o) }
   withServices(ctx3, { tokenMeter: makeMeter(s3, { perNode: 2000 }), llm: llm3 })
-  apply(ctx3, { dir: dir3, reflectAuto: false, autoRecall: false, inject: false, webPort: portSeq++, owner: true, ownerAuto: false, ownerHostRoot: HOST_ROOT, ownerThresholdRatio: 0.3, ownerRetainRatio: 0, ownerCompactionRetries: 0 })
+  apply(ctx3, { dir: dir3, reflectAuto: false, autoRecall: false, inject: false, webPort: portSeq++, owner: true, ownerAuto: false, ownerHostRoot: HOST_ROOT, ownerThresholdRatio: 0.3, ownerRetainRatio: 0, ownerKeepTurns: 0, ownerCompactionRetries: 0 })
   const eng3 = testing.ownerEngine
   await eng3.compactIfNeeded(makeAgent(s3), 'pressure', new AbortController().signal)
   ok(readStats(dir3).consecutiveFailures === 1, '3c 失败计数 +1')
@@ -373,7 +375,7 @@ if (usesRequestFinish(host)) {
     const { ctx } = makeCtx()
     const blankLlm = makeFakeLlm(blankText)
     withServices(ctx, { tokenMeter: makeMeter(s, { perNode: 2000 }), llm: blankLlm })
-    apply(ctx, { dir, reflectAuto: false, autoRecall: false, inject: false, webPort: portSeq++, owner: true, ownerAuto: false, ownerHostRoot: HOST_ROOT, ownerThresholdRatio: 0.01, ownerRetainRatio: 0 })
+    apply(ctx, { dir, reflectAuto: false, autoRecall: false, inject: false, webPort: portSeq++, owner: true, ownerAuto: false, ownerHostRoot: HOST_ROOT, ownerThresholdRatio: 0.01, ownerRetainRatio: 0, ownerKeepTurns: 0 })
     const eng = testing.ownerEngine
     const beforeNodes = JSON.stringify(s.surface.nodes)
     const r = await eng.compactIfNeeded(makeAgent(s), 'pressure', new AbortController().signal)
@@ -402,6 +404,7 @@ if (usesRequestFinish(host)) {
   const g = await (await fetch(base + '/api/wb/compression')).json()
   ok(g.ok === true && g.mounted === true && g.status === 'active', `5 GET /api/wb/compression 返回真实状态（${g.status}）`)
   ok(g.backend && g.backend.id === 'memory-tracks-owner', '5 状态标明后端 memory-tracks-owner')
+  ok(g.backend && g.backend.name === '留页' && g.backend.label === '留页压缩引擎' && g.engine.keepTurns === 6, '5 留页专属展示名与默认保留策略随状态返回')
   ok(g.host && g.host.version === host.hostVersion && g.host.compatible === true, '5 状态含宿主版本与兼容性')
   ok(g.route && typeof g.route.summary === 'string' && /模型/.test(g.route.summary), '5 状态含模型路由说明')
   ok(typeof g.privacy === 'string' && /费用/.test(g.privacy) && /raw\//.test(g.privacy), '5 状态含费用与隐私说明')

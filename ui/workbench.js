@@ -671,14 +671,15 @@
     return box;
   }
 
-  // ── 最近回忆记录（回忆的回执）：刚才在对话里回忆了什么 + 一键「帮上忙了 / 没用」
-  //   数据来自 /api/wb/recall/receipts（真实 mem_recall 成功后的本地回执）；反馈走 /api/wb/recall/feedback，
-  //   与 mem_recall_used 共用 facts-usage.json 的 usedOk / usedMiss 与有界排序系数。
+  // ── 最近回忆记录（回忆的回执）：模型自己判断哪条真用上，人工按钮只做纠正/撤回。
+  //   模型显式用 mem_recall_used 自报；开启 recallSelfJudge 时最终回复后由当前模型补判未自报的公开事实。
+  //   人工纠正走 /api/wb/recall/feedback；两条路径共用同一份净增量票状态机与有界排序系数。
   const RECALL_COLLAPSE_AT = 3;
   const recallOpen = new Set(); // 展开了全部命中的回执 id（跨重绘保留）
   function recallReceiptsCard(data, seq) {
     const receipts = Array.isArray(data && data.receipts) ? data.receipts : [];
     const stats = (data && data.stats) || { ok: 0, miss: 0 };
+    const selfJudge = (data && data.selfJudge) || { enabled: false };
     let total = Number(data && data.total) || receipts.length;
     const box = el('div', { class: 'card recall-card' });
     let confirmClear = false;
@@ -712,7 +713,9 @@
       box.appendChild(el('h2', { class: 'card-title' },
         icon('receipt', 18),
         '最近回忆记录',
-        el('span', { class: 'hint' }, '刚才在对话里回忆了什么 · 点一下「帮上忙了 / 没用」，以后的回忆会排得更准'),
+        el('span', { class: 'hint' }, selfJudge.enabled
+          ? '刚才在对话里回忆了什么 · 模型回复后自己复盘哪条用上了；下方按钮只在你发现判错时纠正'
+          : '刚才在对话里回忆了什么 · 由模型自己判断并自报用上没有；按钮只做人工纠正'),
         headBtns,
       ));
 
@@ -721,7 +724,7 @@
           tuantuan(46, 'empty-art'),
           el('div', null,
             el('strong', null, '还没有回忆回执'),
-            el('div', { class: 'muted' }, '去对话里回忆一次（让模型用 mem_recall 查旧事），回执就会出现在这里；每条回执都能点「帮上忙了 / 没用」。'),
+            el('div', { class: 'muted' }, '去对话里回忆一次（让模型用 mem_recall 查旧事），回执就会出现在这里；模型会自己复盘，不需要你来点判断。'),
           ),
         ));
       } else {
@@ -729,7 +732,9 @@
           el('span', { class: 'recall-sum-chip' }, icon('telescope', 14), '最近 ', el('b', null, String(total)), ' 次回忆'),
           el('span', { class: 'recall-sum-chip ok' }, icon('check', 14), '帮上忙 ', el('b', null, String(stats.ok || 0)), ' 条'),
           el('span', { class: 'recall-sum-chip miss' }, icon('x', 14), '没用 ', el('b', null, String(stats.miss || 0)), ' 条'),
-          el('span', { class: 'recall-sum-note' }, '点同一按钮再点一次可撤回'),
+          el('span', { class: 'recall-sum-note' }, Number(stats.selfOk || 0) + Number(stats.selfMiss || 0) > 0
+            ? `模型自评 ${Number(stats.selfOk || 0) + Number(stats.selfMiss || 0)} 条 · 人工纠正 ${Number(stats.manualOk || 0) + Number(stats.manualMiss || 0)} 条；再点一次人工票可撤回`
+            : '模型会自己判断；人工按钮只做纠正，再点一次撤回'),
         ));
         const list = el('div', { class: 'recall-list' });
         for (const r of receipts) list.appendChild(recallReceiptRow(r, seq, paint));
@@ -740,7 +745,11 @@
       }
       box.appendChild(el('div', { class: 'recall-foot' },
         icon('shield', 13),
-        '回执只存在本机数据目录（最近 ' + String(Number(data && data.max) || 60) + ' 条），只记查询摘要和事实的短标题，不存原话全文、不联网。清空回执不会抹掉已经学到的排序权重。',
+        '回执只存在本机数据目录（最近 ' + String(Number(data && data.max) || 60) + ' 条），只记查询摘要和事实的短标题，不存原话全文。'
+          + (selfJudge.enabled
+            ? '开启的回忆自评只用当前会话模型：发送本次回执的公开事实、脱敏查询摘要与最终可见回复（仅密钥样式遮盖，不是敏感内容分类器）；不含私密/隔离事实、工具原文或中间步骤文本，可能计费。'
+            : '不联网；模型可在对话中显式自报，未自报的回执保留为中性。')
+          + '清空回执不会抹掉已经学到的排序权重。',
       ));
     };
 
@@ -758,6 +767,13 @@
         el('div', { class: 'recall-r-meta' },
           el('time', { class: 'recall-r-time', datetime: new Date(Number(r.at) || 0).toISOString(), title: fmtTime(r.at) }, fmtAgo(r.at)),
           el('span', { class: 'recall-r-count' }, '召回 ', el('b', null, String(Number(r.n) || facts.length)), ' 条事实', (Number(r.rawN) || 0) > 0 ? ` · ${r.rawN} 句原话` : ''),
+          r.judge && r.judge.status === 'done'
+            ? el('span', { class: 'recall-r-count' }, `模型已自评${r.judge.judged ? ' · ' + String(r.judge.judged) + ' 条' : ''}`)
+            : r.judge && r.judge.status === 'error'
+              ? el('span', { class: 'recall-r-count' }, '自评暂未完成（不影响回执）')
+              : r.judge && r.judge.status === 'skipped'
+                ? el('span', { class: 'recall-r-count' }, `这一轮超过自动评审上限，未评分（${r.judge.error === 'turn_receipt_limit:8' ? '每轮最多 8 张' : '已跳过'}）`)
+              : null,
         ),
       ));
       const hiddenN = Number(r.hidden) || 0;
@@ -785,44 +801,51 @@
     // 单条命中：层级签 + 标题 + 两个反馈按钮（aria-pressed 表示当前票）
     function recallHit(f, receiptId, repaint) {
       let vote = f.vote === 'ok' || f.vote === 'miss' ? f.vote : '';
+      let voteSource = vote ? (f.voteSource === 'self' ? 'self' : 'manual') : '';
       let busy = false;
       const item = el('div', { class: 'recall-hit', dataset: { fact: f.id, vote: vote || 'none' } });
       item.appendChild(el('span', { class: `layer-tag ${f.layer}` }, f.layer));
       item.appendChild(el('span', { class: 'recall-hit-title', title: f.title }, f.title));
       const status = el('span', { class: 'recall-hit-state', 'aria-live': 'polite' }, '');
-      const btnOk = el('button', { class: 'recall-vote ok', type: 'button', 'aria-pressed': vote === 'ok' ? 'true' : 'false', title: '这条帮上忙了（再点一次撤回）',
-        on: { click: () => send('ok') } }, icon('check', 14), '帮上忙了');
-      const btnMiss = el('button', { class: 'recall-vote miss', type: 'button', 'aria-pressed': vote === 'miss' ? 'true' : 'false', title: '这条没用（再点一次撤回）',
-        on: { click: () => send('miss') } }, icon('x', 14), '没用');
+      const btnOk = el('button', { class: 'recall-vote ok', type: 'button', 'aria-pressed': vote === 'ok' ? 'true' : 'false', title: '人工纠正：这条帮上忙了（再点一次撤回人工票）',
+        on: { click: () => send('ok') } }, icon('check', 14), '纠正：用上了');
+      const btnMiss = el('button', { class: 'recall-vote miss', type: 'button', 'aria-pressed': vote === 'miss' ? 'true' : 'false', title: '人工纠正：这条没用（再点一次撤回人工票）',
+        on: { click: () => send('miss') } }, icon('x', 14), '纠正：没用');
       item.appendChild(el('div', { class: 'recall-vote-wrap' }, status, btnOk, btnMiss));
 
-      const reflect = (v) => {
+      const reflect = (v, source = '') => {
         item.dataset.vote = v || 'none';
+        item.dataset.voteSource = v ? source : '';
         btnOk.setAttribute('aria-pressed', v === 'ok' ? 'true' : 'false');
         btnMiss.setAttribute('aria-pressed', v === 'miss' ? 'true' : 'false');
-        status.textContent = v === 'ok' ? '已记：帮上忙' : v === 'miss' ? '已记：没用' : '';
+        status.textContent = v === 'ok'
+          ? (source === 'self' ? '模型自评：用上了' : '已记：帮上忙')
+          : v === 'miss' ? (source === 'self' ? '模型自评：没用' : '已记：没用') : '';
       };
-      reflect(vote);
+      reflect(vote, voteSource);
 
       async function send(which) {
         if (busy) return;
         busy = true;
         btnOk.disabled = true; btnMiss.disabled = true;
         const prev = vote;
+        const prevSource = voteSource;
         // 点当前已选中的按钮 = 撤回（中性）；点另一个 = 改票
         const next = prev === which ? 'none' : which;
         try {
           const r = await apiPost('recall/feedback', { receiptId, factId: f.id, vote: next });
           if (!r || r.ok !== true) throw new Error((r && r.error) || '反馈失败');
           vote = next === 'none' ? '' : next;
+          voteSource = vote ? 'manual' : '';
           f.vote = vote;
+          f.voteSource = voteSource;
           if (data && data.stats) {
             if (prev === 'ok') data.stats.ok = Math.max(0, (data.stats.ok || 0) - 1);
             if (prev === 'miss') data.stats.miss = Math.max(0, (data.stats.miss || 0) - 1);
             if (vote === 'ok') data.stats.ok = (data.stats.ok || 0) + 1;
             if (vote === 'miss') data.stats.miss = (data.stats.miss || 0) + 1;
           }
-          reflect(vote);
+          reflect(vote, voteSource);
           if (vote === 'ok') toast('记下了：这条帮上忙了（下次回忆会稍微靠前）');
           else if (vote === 'miss') toast('记下了：这条没用（下次回忆会稍微靠后）');
           else toast('已撤回这条反馈');
@@ -830,7 +853,7 @@
           const chips = box.querySelectorAll('.recall-sum-chip b');
           if (chips.length >= 3 && data && data.stats) { chips[1].textContent = String(data.stats.ok || 0); chips[2].textContent = String(data.stats.miss || 0); }
         } catch (e) {
-          reflect(prev);
+          vote = prev; voteSource = prevSource; reflect(prev, prevSource);
           toast('反馈没记上：' + String((e && e.message) || e), true);
         } finally {
           busy = false;
@@ -2402,7 +2425,7 @@
       return;
     }
     if (sub === 'compression') {
-      // 对话压缩（owner 引擎）：状态 / 启停 / 费用与隐私说明 / 真实统计
+  // 对话压缩（留页引擎）：状态 / 启停 / 费用与隐私说明 / 真实统计
       swap(seq, flashBox, compressionCard(comp));
       return;
     }
@@ -2580,12 +2603,12 @@
     return card;
   }
 
-  // ── 对话压缩卡片（自动整理页内）：owner 压缩引擎的正式入口 ──
+  // ── 对话压缩卡片（自动整理页内）：留页压缩引擎的正式入口 ──
   // 只展示后端真实返回的状态与统计（无记录显示 0 / 尚无记录），不造假数据。
   function compressionCard(comp) {
     const card = el('div', { class: 'card', id: 'compressionCard' });
-    card.appendChild(el('h2', { class: 'card-title' }, '对话压缩',
-      el('span', { class: 'hint' }, '宿主上下文的压缩后端：谁在压缩、是否可用、最近压缩的真实统计')));
+    card.appendChild(el('h2', { class: 'card-title' }, '留页 · 对话压缩',
+      el('span', { class: 'hint' }, 'memory-tracks 的专属压缩引擎：最近对话留在上下文，较早对话归档并压成摘要')));
     if (!comp || comp.ok === false) {
       card.appendChild(el('div', { class: 'error-box', role: 'alert' }, `读取对话压缩状态失败：${(comp && comp.error) || '未知原因'}`));
       return card;
@@ -2596,7 +2619,7 @@
     const route = comp.route || {};
     const badgeCls = comp.mounted ? 'ok' : (comp.status === 'blocked' || comp.status === 'failed' ? 'warn' : 'muted');
     const statusText = comp.mounted
-      ? '已启用 · 正在由本插件负责压缩'
+      ? '已启用 · 正在由留页负责压缩'
       : comp.status === 'blocked' ? '已请求启用 · 未能启用（已回退宿主压缩）'
         : comp.status === 'failed' ? '启用失败（已回退宿主压缩）'
           : (comp.coreLocked ? 'core 档强制关闭' : (comp.configured && comp.configured.effectiveOwner === false ? '已停用（回退宿主压缩）' : '未启用'));
@@ -2641,6 +2664,9 @@
         el('dt', null, 'ctx.compaction 座位'), el('dd', null, comp.seat && comp.seat.occupiedBy ? comp.seat.occupiedBy : '空'),
         el('dt', null, 'billion-context'), el('dd', null, comp.bili && (comp.bili.active || comp.bili.gate) ? '在位（与 owner 冲突，需先移除 billion-context bundle）' : '未检测到'),
         el('dt', null, '模型路由'), el('dd', null, route.summary || '跟随宿主当前会话模型路由'),
+        el('dt', null, '留页的保留策略'), el('dd', { id: 'compressionRetention' }, Number(comp.engine && comp.engine.keepTurns) > 0
+          ? `最近 ${Number(comp.engine.keepTurns)} 轮真人对话（同一轮连发合并）连同回答、工具步骤原样保留；更早对话归档到 raw/ 对话库后再压入摘要`
+          : '未开启按轮保留；仅按尾部 token 比例保留，较早对话归档到 raw/ 对话库后再压入摘要'),
         el('dt', null, '开关来源'), el('dd', null, srcLabel),
       ),
     ];
@@ -2650,15 +2676,15 @@
     const msg = el('div', { class: 'distill-msg', id: 'compressionMsg', role: 'status', 'aria-live': 'polite', hidden: true });
     const setMsg = (text, kind) => { msg.textContent = text || ''; msg.className = 'distill-msg' + (kind ? ' ' + kind : ''); msg.hidden = !text; };
     const want = comp.coreLocked ? false : (comp.configured && comp.configured.effectiveOwner === true);
-    const btnOn = el('button', { class: 'btn primary', id: 'compressionEnable', type: 'button', disabled: comp.coreLocked || want }, '启用对话压缩（owner 引擎）');
-    const btnOff = el('button', { class: 'btn', id: 'compressionDisable', type: 'button', disabled: comp.coreLocked || !want }, '停用并回退宿主压缩');
+    const btnOn = el('button', { class: 'btn primary', id: 'compressionEnable', type: 'button', disabled: comp.coreLocked || want }, '启用留页压缩');
+    const btnOff = el('button', { class: 'btn', id: 'compressionDisable', type: 'button', disabled: comp.coreLocked || !want }, '停用留页（回退宿主压缩）');
     const toggle = async (enabled) => {
       btnOn.disabled = true; btnOff.disabled = true;
       setMsg(enabled ? '正在保存启用设置…' : '正在保存停用设置…');
       try {
         const r = await apiPost('compression/toggle', { enabled });
         if (!r.ok) { setMsg(`未保存：${r.error || '失败'}`, 'bad'); btnOn.disabled = comp.coreLocked || want; btnOff.disabled = comp.coreLocked || !want; return; }
-        toast(enabled ? '已保存：启用对话压缩' : '已保存：停用对话压缩');
+        toast(enabled ? '已保存：启用留页压缩' : '已保存：停用留页压缩');
         orgFlash = { text: r.reloadRequired ? '设置已保存。压缩引擎座位在 DSH 启动时注册，需重启 DSH 后生效。' : '设置已保存并生效。', kind: 'ok' };
         renderPage();
       } catch (e) { setMsg(String((e && e.message) || e), 'bad'); btnOn.disabled = comp.coreLocked || want; btnOff.disabled = comp.coreLocked || !want; }
@@ -2673,7 +2699,7 @@
       comp.coreLocked ? el('div', { class: 'muted', style: { marginTop: '6px' } }, 'core 档位不提供对话压缩；如需使用请把 edition 设为 full。') : null,
       msg,
     ];
-    card.appendChild(block('启用 / 停用', '启用后由 memory-tracks 接管 ctx.compaction；停用后回退宿主压缩（重启 DSH 生效）', ...toggleKids));
+    card.appendChild(block('启用 / 停用', '启用后由留页负责自动压缩；停用后回退宿主压缩（重启 DSH 生效）', ...toggleKids));
 
     // 3) 费用与隐私
     card.appendChild(block('费用与隐私', '启用前请先读这一段',
@@ -2689,12 +2715,15 @@
         el('dt', null, '最近一次'), el('dd', null, st.lastAt ? `${fmtTime(st.lastAt)}${st.lastTrigger ? '（' + st.lastTrigger + '）' : ''}` : '尚无记录'),
         el('dt', null, '最近成功'), el('dd', null, st.lastOkAt ? fmtTime(st.lastOkAt) : '尚无记录'),
         el('dt', null, '最近一次节省（估算）'), el('dd', null, st.lastSavedTokens === null || st.lastSavedTokens === undefined ? '尚无记录' : `${fmtTok(st.lastSavedTokens)} tokens（被替换 ${fmtTok(st.lastShadowedTokens)} → 摘要 ${fmtTok(st.lastFramedTokens)}）`),
+        el('dt', null, '最近保留近期轮数'), el('dd', { id: 'compressionLastKeptTurns' }, Number.isFinite(st.lastKeepTurns)
+          ? `${st.lastKeepTurns} 轮${Number.isFinite(st.lastRequestedKeepTurns) && st.lastRequestedKeepTurns > st.lastKeepTurns ? `（紧急降级；配置请求 ${st.lastRequestedKeepTurns} 轮）` : ''} · 累计紧急降级 ${Number(st.degradedCount) || 0} 次`
+          : '尚未记录'),
         el('dt', null, '累计节省（估算）'), el('dd', null, `${fmtTok(st.totalSavedTokensEst)} tokens`),
         el('dt', null, '连续失败'), el('dd', null, `${Number(st.consecutiveFailures) || 0} 次${st.circuitOpenUntil && st.circuitOpenUntil > Date.now() ? '（熔断至 ' + fmtTime(st.circuitOpenUntil) + '）' : ''}`),
         el('dt', null, '最近错误'), el('dd', null, st.lastError ? String(st.lastError).slice(0, 200) : '无'),
       ),
     ];
-    card.appendChild(block('最近压缩统计', '来自真实压缩结果（owner-stats.json），不包含原文或摘要内容', ...statsKids));
+    card.appendChild(block('留页的最近压缩统计', '来自真实压缩结果（owner-stats.json），不包含原文或摘要内容', ...statsKids));
     return card;
   }
 

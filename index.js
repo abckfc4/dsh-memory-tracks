@@ -32,7 +32,10 @@ import {
 } from './lib/bili-import.mjs'
 import { traceStatus, linkStats, traceRef } from './lib/source-trace.mjs'
 import { createShadowObserver, summarizeShadow, SHADOW_FILE } from './lib/source-shadow.mjs'
-import { installOwnerEngine, probeOwnerAvailability, probeHostCapabilities } from './lib/owner-engine.mjs'
+import {
+  installOwnerEngine, probeOwnerAvailability, probeHostCapabilities,
+  OWNER_ENGINE_NAME, OWNER_ENGINE_LABEL, DEFAULT_OWNER_KEEP_TURNS,
+} from './lib/owner-engine.mjs'
 import { writeTgz, readTgzFile, safeEntryPath } from './lib/archive.mjs'
 import { probeSemanticEnv, prepareModel, cleanupParts, runNpmInstall, isSafeModelId, normalizeEndpoint, DEFAULT_MODEL_ID, DEFAULT_ENDPOINT, RUNTIME_PACKAGE } from './lib/semantic-setup.mjs'
 import { createRawIndex } from './lib/raw-index.mjs'
@@ -42,6 +45,10 @@ import {
   buildRecallReceipt, normalizeReceipts, normalizeVote, voteDelta, applyUsageDelta,
   sanitizePreview, factClass,
 } from './lib/recall-receipts.mjs'
+import {
+  buildSelfJudgePrompt, parseSelfJudgeOutput, createTextCollector,
+  SELF_JUDGE_MAX_TOKENS, SELF_JUDGE_PROMPT_VERSION,
+} from './lib/recall-selfjudge.mjs'
 import {
   STATS_MAX as INJECTION_STATS_MAX, buildInjectionSample, normalizeInjectionStats,
   appendInjectionSample, computeInjectionStats, estimateTokens,
@@ -85,7 +92,7 @@ export const testing = { autoRecall: null, ownerEngine: null, ownerState: null }
 
 const PLUGIN_DIR = dirname(fileURLToPath(import.meta.url))
 /** 已发布到 npm 的版本（发行时同步本清单；未列出的开发版本如实显示「未发布」）。 */
-const PUBLISHED_VERSIONS = ['1.1.0', '1.2.0', '1.3.0', '1.3.1-rc.1']
+const PUBLISHED_VERSIONS = ['1.1.0', '1.2.0', '1.3.0', '1.3.1-rc.1', '1.3.1', '1.4.0']
 /** 插件版本与发行状态（如实显示：已发布版本写「x.y.z 已发布」，开发中版本写「x.y.z 未发布」）。 */
 const PLUGIN_META = (() => {
   let version = '1.1.0'
@@ -214,11 +221,20 @@ function resolveConfig(raw) {
     ownerThresholdRatio: Math.min(0.99, Math.max(0.05, Number(o.ownerThresholdRatio ?? 0.75))),
     ownerRetainRatio: Math.min(0.95, Math.max(0, Number(o.ownerRetainRatio ?? 0.16))),
     ownerRetainExplicit: o.ownerRetainRatio !== undefined && o.ownerRetainRatio !== null,
+    // 留页：最近 N 条真人发言及其后的完整问答原样留在模型上下文。0 = 关闭按轮保留，回到纯 token 比例。
+    ownerKeepTurns: (() => {
+      const n = Number(o.ownerKeepTurns ?? DEFAULT_OWNER_KEEP_TURNS)
+      return Number.isFinite(n) ? Math.max(0, Math.min(50, Math.floor(n))) : DEFAULT_OWNER_KEEP_TURNS
+    })(),
     ownerHeadroomTokens: Math.max(0, Number(o.ownerHeadroomTokens ?? 0)),
     ownerSummaryMaxTokens: Math.max(1, Math.floor(Number(o.ownerSummaryMaxTokens ?? 32768))),
     ownerMaxOverflowRetries: Math.max(0, Math.floor(Number(o.ownerMaxOverflowRetries ?? 1))),
     ownerCompactionRetries: Math.max(0, Math.floor(Number(o.ownerCompactionRetries ?? 1))),
     ownerAuto: o.ownerAuto !== false,
+    // 回忆自评：full 下显式开启后，模型没来得及用 mem_recall_used 自报的回执，由当前会话模型在最终回复后自动复核；
+    // 只处理公开事实，额外调用当前模型路由可能计费。core 强制关闭（模型仍可显式用 mem_recall_used 记账）。
+    recallSelfJudge: !isCore && o.recallSelfJudge === true,
+    recallSelfJudgeTimeoutMs: Math.max(3000, Math.min(120000, Number(o.recallSelfJudgeTimeoutMs ?? 30000) || 30000)),
     ownerSummarizationProvider: str(o.ownerSummarizationProvider, ''),
     ownerSummarizationModel: str(o.ownerSummarizationModel, ''),
     ownerHostRoot: str(o.ownerHostRoot, ''),
@@ -686,7 +702,8 @@ export function apply(ctx, rawConfig) {
     try {
       atomicWrite(usageFileFacts, JSON.stringify(factUsage, null, 0) + '\n')
       factUsageAt = 0
-    } catch { /* 计数失败不影响主流程 */ }
+      return true
+    } catch { return false /* 老调用方仍 fail-soft；回执投票必须检查返回值，失败不能谎报 */ }
   }
   const bumpFactUsage = (ids, patch) => {
     loadFactUsage()
@@ -732,16 +749,31 @@ export function apply(ctx, rawConfig) {
     receiptsAt = ''
     return clean
   }
-  const appendRecallReceipt = (query, factsOut, rawN) => {
+  /** 当前尚未闭合的 turn 号；用于把回执与它所属的那一次用户提问绑定，防止新回答误判旧回执。无事件快照返回 null。 */
+  const openTurnOfSession = (session) => {
+    try {
+      if (!session || typeof session.snapshotEvents !== 'function') return null
+      let open = null
+      for (const ev of session.snapshotEvents()) {
+        if (!ev) continue
+        if (ev.type === 'turn/start') { const n = Number(ev.data?.turn); open = Number.isFinite(n) ? n : null }
+        else if (ev.type === 'turn/end') open = null
+      }
+      return open
+    } catch { return null }
+  }
+  const appendRecallReceipt = (query, factsOut, rawN, opts = {}) => {
+    let rec = null
     try {
       withFileLock(cfg.dir, () => {
         loadReceipts()
         // 落盘只留 id / layer / 可见分类 c；private / isolated 条不抄标题，priv 由实际含私密条推出。
-        const rec = buildRecallReceipt(query, factsOut, rawN)
+        rec = buildRecallReceipt(query, factsOut, rawN, { sid: opts.sid, ...(opts.turn !== null && opts.turn !== undefined && Number.isFinite(Number(opts.turn)) ? { turn: Number(opts.turn) } : {}) })
         const next = [rec, ...receiptsCache.filter((r) => r.id !== rec.id)].slice(0, RECEIPT_MAX)
         saveReceipts(next)
       })
     } catch { /* 回执写不出不影响检索 */ }
+    return rec
   }
   const clearRecallReceipts = () => {
     try {
@@ -830,6 +862,198 @@ export function apply(ctx, rawConfig) {
     deadCache = { s, n: facts.length }
     deadAt = factsAt
     return s
+  }
+
+  /**
+   * 回执单条投票的状态机（人工纠正与模型自评共用）：校验公开可见性 → 按净增量改 facts-usage → 更新回执票。
+   * source='manual' 是用户纠正；source='self' 是模型自己判断（via='tool' 显式自报，via='auto' 回复后补判）。
+   */
+  const applyReceiptVote = ({ receiptId, factId, vote, source = 'manual', via = '', why = '', at = Date.now(), respectExisting = false }) => {
+    if (typeof receiptId !== 'string' || !RECEIPT_ID_RE.test(receiptId) || typeof factId !== 'string' || !FACT_ID_RE.test(factId)) {
+      return { ok: false, code: 'bad_id', error: '回执号或事实 id 不合法' }
+    }
+    const nextVote = normalizeVote(vote)
+    let out = null
+    withFileLock(cfg.dir, () => {
+      loadReceipts()
+      const rec = receiptsCache.find((r) => r.id === receiptId)
+      if (!rec) { out = { ok: false, code: 'unknown_receipt', error: '找不到这条回忆回执（可能已被清空或过期）' }; return }
+      const item = rec.facts.find((f) => f.id === factId)
+      if (!item) { out = { ok: false, code: 'fact_not_in_receipt', error: '这条事实不在该回执的召回结果里，不能反馈' }; return }
+      loadFacts()
+      const c0 = receiptItemClass(item)
+      if (c0 === 'iso') { out = { ok: false, code: 'hidden_fact', error: '隔离范围的事实不在工作台展示，也不能在此反馈' }; return }
+      const dead = supersededIds()
+      const fact = facts.find((f) => String(f.id) === factId)
+      if (!fact || dead.has(fact.id)) { out = { ok: false, code: 'unknown_fact', error: '这条事实已不在事实库里（可能被合并、取代或删除）' }; return }
+      if (factClass(fact) !== 'pub') { out = { ok: false, code: 'hidden_fact', error: '私密/隔离范围的事实不在工作台展示，也不能在此反馈' }; return }
+      // 人工票（含人工撤回后的中性锁）优先于任何模型自报/自动补判；自动补判也不覆盖已有显式自报。
+      if (source === 'self' && (item.hd === true || item.vs === 'manual')) { out = { ok: true, changed: false, skippedExisting: true, skippedManual: true, vote: item.v || '', voteSource: item.v ? 'manual' : '', factId, receiptId }; return }
+      if (respectExisting && (item.v === 'ok' || item.v === 'miss')) { out = { ok: true, changed: false, skippedExisting: true, vote: item.v, voteSource: item.vs || '', factId, receiptId }; return }
+      const d = voteDelta(item.v || '', nextVote)
+      if (!d.changed) { out = { ok: true, changed: false, vote: item.v || '', voteSource: item.vs || '', voteVia: item.vb || '', factId, receiptId }; return }
+      loadFactUsage()
+      const row = factUsage[factId] || (factUsage[factId] = {})
+      const hadRow = Object.prototype.hasOwnProperty.call(factUsage, factId)
+      const prevRow = JSON.parse(JSON.stringify(row))
+      applyUsageDelta(row, d)
+      if (d.to === 'ok' || d.to === 'miss') row.usedAt = at
+      if (source === 'self' && (d.to === 'ok' || d.to === 'miss')) {
+        row.usedNote = Array.isArray(row.usedNote) ? row.usedNote : []
+        row.usedNote.unshift({ at, ok: d.to === 'ok', note: String(why || '模型自评').slice(0, 200), src: via === 'tool' ? 'self-tool' : 'self-auto' })
+        row.usedNote = row.usedNote.slice(0, 3)
+      }
+      if (!saveFactUsage()) {
+        if (hadRow) factUsage[factId] = prevRow; else delete factUsage[factId]
+        out = { ok: false, code: 'write_failed', error: '使用计数没能写入本地文件，本次未改回执票' }
+        return
+      }
+      const prev = { v: item.v || '', vs: item.vs || '', vb: item.vb || '', why: item.why || '', hd: item.hd === true }
+      if (d.to) {
+        item.v = d.to
+        item.vs = source === 'self' ? 'self' : 'manual'
+        if (source === 'self') { item.vb = via === 'tool' ? 'tool' : 'auto'; if (why) item.why = sanitizePreview(why, 80) } else { delete item.vb; delete item.why }
+      } else { delete item.v; delete item.vs; delete item.vb; delete item.why }
+      if (source === 'manual') item.hd = true
+      try { saveReceipts(receiptsCache) } catch (e) {
+        if (prev.v) { item.v = prev.v; if (prev.vs) item.vs = prev.vs; else delete item.vs; if (prev.vb) item.vb = prev.vb; else delete item.vb; if (prev.why) item.why = prev.why; else delete item.why } else { delete item.v; delete item.vs; delete item.vb; delete item.why }
+        if (prev.hd) item.hd = true; else delete item.hd
+        if (hadRow) factUsage[factId] = prevRow; else delete factUsage[factId]
+        saveFactUsage()
+        out = { ok: false, code: 'write_failed', error: '反馈没能写入本地回执文件，请稍后再试' }
+        return
+      }
+      const cal = usefulnessCalibration(fact, row)
+      out = { ok: true, changed: true, vote: d.to, voteSource: item.vs || '', voteVia: item.vb || '', factId, receiptId, calibration: cal, delta: { ok: d.ok, miss: d.miss } }
+    })
+    return out || { ok: false, code: 'write_failed', error: '反馈没能写入' }
+  }
+
+  // ---- 回忆自评（full 下显式 recallSelfJudge:true）：模型没来得及用工具自报时，最终回复后由同一模型补判公开事实。
+  // 默认关；只把本次回执里的公开事实、查询摘要与模型自己的可见回答发给当前会话模型，不会再发私密/隔离事实或工具原文。
+  const selfJudgeState = {
+    attempts: 0, judgedReceipts: 0, failed: 0, skippedNoPending: 0,
+    lastAt: 0, lastError: '', lastProvider: '', lastModel: '', active: 0,
+  }
+  const selfJudgeQueued = new Set()
+  let selfJudgeQueue = Promise.resolve()
+  const publicSelfJudgeStatus = () => ({
+    attempts: selfJudgeState.attempts, judgedReceipts: selfJudgeState.judgedReceipts,
+    failed: selfJudgeState.failed, skippedNoPending: selfJudgeState.skippedNoPending,
+    lastAt: selfJudgeState.lastAt, lastError: selfJudgeState.lastError,
+    lastProvider: selfJudgeState.lastProvider, lastModel: selfJudgeState.lastModel,
+    active: selfJudgeState.active, promptVersion: SELF_JUDGE_PROMPT_VERSION,
+  })
+  const markReceiptJudge = (receiptId, judge) => {
+    try {
+      withFileLock(cfg.dir, () => {
+        loadReceipts()
+        const rec = receiptsCache.find((r) => r.id === receiptId)
+        if (!rec) return
+        rec.judge = judge
+        saveReceipts(receiptsCache)
+      })
+    } catch { /* 只影响诊断状态，不影响自评票已落盘 */ }
+  }
+  const runAutoSelfJudge = async (receiptId, session, answer, route) => {
+    selfJudgeState.attempts += 1
+    selfJudgeState.lastAt = Date.now()
+    selfJudgeState.active += 1
+    selfJudgeState.lastProvider = route.provider
+    selfJudgeState.lastModel = route.model
+    let abortTimer = null
+    try {
+      // 后台排队期间用户可能清过回执；重新取盘上的当前记录。
+      loadReceipts()
+      const rec = receiptsCache.find((r) => r.id === receiptId)
+      if (!rec) return
+      loadFacts()
+      const dead = supersededIds()
+      const byId = new Map(facts.map((f) => [String(f.id), f]))
+      const pendingItems = []
+      for (const it of rec.facts) {
+        if (it.v === 'ok' || it.v === 'miss' || it.hd === true || it.vs === 'manual') continue
+        if (receiptItemClass(it) !== 'pub') continue
+        const cur = byId.get(String(it.id))
+        if (!cur || dead.has(cur.id) || factClass(cur) !== 'pub') continue
+        pendingItems.push({ id: it.id, text: sanitizePreview(String(cur.text || ''), 1200) })
+      }
+      if (!pendingItems.length) { selfJudgeState.skippedNoPending += 1; return }
+      // 隐私最小化：只送脱敏查询摘要、公开事实和这一次最终可见回复；不再附带中间步骤里的其他文本。
+      // sanitizePreview 只遮盖明显密钥样式并截断，不是自然语言敏感分类器；开启自动补判前须知最终回复可能含敏感正文。
+      const prompt = buildSelfJudgePrompt({ query: rec.q, facts: pendingItems, answer: sanitizePreview(answer, 12000), observations: [] })
+      if (!prompt) return
+      const llm = (() => { try { return ctx.get ? ctx.get('llm') : ctx.llm } catch { return undefined } })()
+      if (!llm || typeof llm.stream !== 'function') throw new Error('llm_unavailable')
+      const ac = new AbortController()
+      abortTimer = setTimeout(() => { try { ac.abort() } catch { /* ignore */ } }, cfg.recallSelfJudgeTimeoutMs)
+      try { abortTimer.unref?.() } catch { /* ignore */ }
+      const collector = createTextCollector()
+      for await (const chunk of llm.stream({
+        provider: route.provider, model: route.model,
+        messages: [{ role: 'user', content: [{ type: 'text', text: prompt }] }],
+        maxTokens: SELF_JUDGE_MAX_TOKENS,
+        ...(session?.id ? { sessionId: session.id } : {}),
+        purpose: 'memory-recall-selfjudge', signal: ac.signal,
+      })) collector.push(chunk)
+      const got = collector.result()
+      if (got.finish && (got.finish.kind === 'error' || got.finish.kind === 'aborted')) throw new Error(`model_${got.finish.kind}`)
+      if (got.finish && got.finish.kind === 'max-tokens') throw new Error('model_truncated')
+      if (got.errors.length) throw new Error('model_stream_error')
+      const parsed = parseSelfJudgeOutput(got.text, pendingItems.map((x) => x.id))
+      if (!parsed.ok) throw new Error(`invalid_verdict:${parsed.error}`)
+      let applied = 0
+      const failedVotes = []
+      for (const v of parsed.verdicts) {
+        const res = applyReceiptVote({ receiptId, factId: v.id, vote: v.used ? 'ok' : 'miss', source: 'self', via: 'auto', why: v.why, respectExisting: true })
+        if (res && res.ok && res.changed) applied += 1
+        else if (!res || res.ok !== true) failedVotes.push(`${v.id}:${String(res?.code || 'write_failed')}`)
+      }
+      if (failedVotes.length) throw new Error(`vote_write_failed:${failedVotes.length}`)
+      const at = Date.now()
+      markReceiptJudge(receiptId, { status: 'done', at, via: 'auto', provider: route.provider, model: route.model, judged: applied })
+      selfJudgeState.judgedReceipts += 1
+      selfJudgeState.lastError = ''
+    } catch (e) {
+      const code = String((e && (e.code || e.message || e.name)) || e || 'error').slice(0, 120)
+      selfJudgeState.failed += 1
+      selfJudgeState.lastError = code
+      markReceiptJudge(receiptId, { status: 'error', at: Date.now(), via: 'auto', provider: route.provider, model: route.model, error: code })
+      try { ctx.logger?.warn?.(`memory-tracks: 回忆自评失败（不影响对话）：${code}`) } catch { /* ignore */ }
+    } finally {
+      selfJudgeState.active = Math.max(0, selfJudgeState.active - 1)
+      if (abortTimer) { try { clearTimeout(abortTimer) } catch { /* ignore */ } }
+    }
+  }
+  /** 只在一条自然语言最终回复（无 tool-call）且配置开启时排队；不等模型、不阻塞写原文轨。 */
+  const scheduleAutoSelfJudge = (sid, session, event) => {
+    if (!cfg.recallSelfJudge || !sid || event?.data?.interrupted === true) return
+    try {
+      const msg = event?.data?.message || event?.data
+      const blocks = Array.isArray(msg?.content) ? msg.content : []
+      if (blocks.some((b) => b && (b.type === 'tool-call' || b.type === 'tool_call'))) return
+      const answer = blocksToText(blocks)
+      if (!answer) return
+      const provider = String(msg?.source?.provider || '')
+      const model = String(msg?.source?.model || '')
+      if (!provider || !model) return
+      loadReceipts()
+      // 只补判当前这一轮产生的回执：不同用户的提问绝不共用同一段回答来打分。
+      // 同一轮（可能有多条最终文本）合计最多自动补判 8 张；排队中的也占额度，超出明确标 skipped。
+      const turn = openTurnOfSession(session)
+      const sameTurnAll = receiptsCache.filter((r) => r.sid === sid && (Number.isFinite(r.turn) ? r.turn : null) === turn)
+      const autoUsed = sameTurnAll.filter((r) => selfJudgeQueued.has(r.id) || (r.judge && ['done', 'error', 'skipped'].includes(r.judge.status))).length
+      const sameTurnPending = sameTurnAll.filter((r) => !r.judge && !selfJudgeQueued.has(r.id) && r.facts.some((it) => !it.v && it.hd !== true && it.vs !== 'manual' && receiptItemClass(it) === 'pub'))
+        .sort((a, b) => (a.at || 0) - (b.at || 0))
+      const slots = Math.max(0, 8 - autoUsed)
+      const pending = sameTurnPending.slice(0, slots)
+      for (const overflow of sameTurnPending.slice(slots)) markReceiptJudge(overflow.id, { status: 'skipped', at: Date.now(), via: 'auto', provider, model, error: 'turn_receipt_limit:8' })
+      for (const rec of pending) {
+        if (selfJudgeQueued.has(rec.id)) continue
+        selfJudgeQueued.add(rec.id)
+        selfJudgeQueue = selfJudgeQueue.then(() => runAutoSelfJudge(rec.id, session, answer, { provider, model })).catch(() => {}).finally(() => selfJudgeQueued.delete(rec.id))
+      }
+    } catch { /* 自评排程失败绝不影响主对话 */ }
   }
 
   // ---- dream：闲下来自己整理一遍（纯本地规则，不调模型、不联网）
@@ -1499,6 +1723,8 @@ function cleanDebtText(raw) {
         st(sid).lastAsst = String(text).slice(0, 300)
         writeRaw(sid, '助手', text, { kind: 'assistant' })
         archiveOld()
+        // 回忆自评兜底：只在自然语言最终回复后排后台任务，不阻塞、不改变回复本身。
+        scheduleAutoSelfJudge(sid, session, event)
       }
     } catch (e) {
       ctx.logger?.warn?.(`memory-tracks: 事件处理失败：${(e && e.message) || e}`)
@@ -2461,11 +2687,14 @@ function cleanDebtText(raw) {
           for (const r of o.raw) out.push(`· ${r.era === 'v1' ? '【旧版·非这一版我说的】' : ''}${r.rid} ${r.who}：${String(r.text).replace(/\s+/g, ' ').slice(0, 140)}`)
         }
         if (!out.length) out.push('没搜到。可能是真没说过，也可能换个词才对——别当成"没这回事"。')
+        if (o.receiptId && Array.isArray(o.facts) && o.facts.length) {
+          out.push('', `本次回执 ${o.receiptId}：回答完后请自己判断哪些事实真的用上了，用 mem_recall_used({ receipt_id: "${o.receiptId}", ids: [...用上的id], ok: true, note: "一句依据" }) 自报；确实翻了没用的可再报 ok:false。这是你自己的复盘，不要让用户去工作台点按钮。`)
+        }
         return { type: 'text', text: out.join('\n') }
       },
     },
     timeoutMs: 20000,
-    async execute(args) {
+    async execute(args, exec) {
       const query = String(args?.query || '').trim()
       if (!query) return { facts: [], raw: [] }
       const k = Math.max(1, Math.min(20, Number(args?.k) || 5))
@@ -2556,13 +2785,18 @@ function cleanDebtText(raw) {
       }
       // 最近回忆记录：真实面向用户的 mem_recall 成功返回后记一条轻量回执（只记时间/查询摘要/返回的 fact 快照）。
       // 返回格式不变；回执写失败不影响检索。
-      if (scoredFacts.length || raw.length) appendRecallReceipt(query, scoredFacts, raw.length)
+      let receipt = null
+      if (scoredFacts.length || raw.length) {
+        const runSession = exec?.agent?.session
+        receipt = appendRecallReceipt(query, scoredFacts, raw.length, { sid: sidOf(runSession), turn: openTurnOfSession(runSession) })
+      }
       return {
         facts: scoredFacts.map((f) => {
           const u = usageOf(f.id)
           return { ...f, hits: u.hits || f.hits || 0, lastHit: u.lastHit || f.lastHit }
         }),
         raw,
+        ...(receipt ? { receiptId: receipt.id } : {}),
       }
     },
   })
@@ -2860,13 +3094,14 @@ function cleanDebtText(raw) {
   // 不标的话 hits 只说明「被翻出来过」，跟「有用」是两件事。
   reg({
     name: 'mem_recall_used',
-    description: '用完 mem_recall 的结果之后回来说一声：哪几条事实真帮上忙了。用法：mem_recall_used({ ids: ["事实id", ...], ok: true | false, note: "可选" })。ids 必须是数组（取自 mem_recall 结果里每条事实的 id），可以只传帮上的那几条；ok=true 表示帮上了，ok=false 表示这几条翻了没用。不要写成单个 id 或 used 字段，否则不会记账。',
+    description: '用完 mem_recall 后由你自己复盘，不要让用户去工作台点按钮。判断哪些事实真参与了自己的回答/决定。用法：mem_recall_used({ receipt_id: "mem_recall 返回的回执id", ids: ["事实id", ...], ok: true|false, note: "一句依据" })。ids 是事实 id 的字符串数组；ok=true 表示这些用上了，ok=false 表示这些翻了没用。带 receipt_id（或宿主传入当前会话）时会把同样结果写进「最近回忆记录」；省略 receipt_id 仍兼容旧的纯计数用法。',
     parameters: {
       type: 'object',
       properties: {
         ids: { type: 'array', items: { type: 'string' }, description: '事实 id 的数组（字符串数组），就是 mem_recall 结果里每条事实的 id 字段；不是单个 id，也不是 used。' },
         ok: { type: 'boolean', description: '这几条帮上了吗：true = 帮上了，false = 翻了没用。' },
         note: { type: 'string', description: '一句为什么（可选）。' },
+        receipt_id: { type: 'string', description: '可选：mem_recall 返回的 receiptId。带上后同步给「最近回忆记录」里的自评票；省略时若有当前会话会自动匹配最近一条含这些事实的回执。' },
       },
       required: ['ok'],
     },
@@ -2875,11 +3110,11 @@ function cleanDebtText(raw) {
       render(_a, v) {
         const o = v && typeof v === 'object' ? v : {}
         if (o.error) return { type: 'text', text: o.error }
-        return { type: 'text', text: `记下了：${o.n} 条事实${o.ok ? '帮上了' : '没帮上'}（累计 有用 ${o.okTotal} / 没用 ${o.missTotal}）` }
+        return { type: 'text', text: `记下了：模型自评 ${o.n} 条事实${o.ok ? '用上了' : '翻了没用'}${o.receiptId ? `，已同步回执 ${o.receiptId}（${Number(o.receiptSynced) || 0} 票）` : ''}${Number(o.receiptSkipped) > 0 ? `；${Number(o.receiptSkipped)} 条私密/隔离/已失效，不回执计票也不重复记数` : ''}（累计 有用 ${o.okTotal} / 没用 ${o.missTotal}）` }
       },
     },
     timeoutMs: 10000,
-    async execute(args) {
+    async execute(args, exec) {
       const ok = !!args?.ok
       const rawIds = args?.ids
       // 参数误用提示（不写账、不改变正常调用语义）：常见误用是把 ids 写成单个 id / used 字段，或传空数组。
@@ -2897,6 +3132,52 @@ function cleanDebtText(raw) {
       loadFactUsage()
       const byId = new Map(facts.map((f) => [String(f.id), f]))
       const note = String(args?.note || '').trim().slice(0, 200)
+      const now = Date.now()
+      const valid = ids.filter((id) => byId.has(id))
+      const explicitReceipt = typeof args?.receipt_id === 'string' ? args.receipt_id.trim() : (typeof args?.receiptId === 'string' ? args.receiptId.trim() : '')
+      if (explicitReceipt && !RECEIPT_ID_RE.test(explicitReceipt)) return { error: 'receipt_id 不合法：请原样传 mem_recall 返回的 receiptId。', n: 0, ok, okTotal: 0, missTotal: 0, invalid: 'bad_receipt_id' }
+      loadReceipts()
+      let linked = null
+      if (explicitReceipt) {
+        linked = receiptsCache.find((r) => r.id === explicitReceipt) || null
+        if (!linked) return { error: `找不到回执 ${explicitReceipt}（可能已被清空）；本次没有记账，也没有让用户手动补点。`, n: 0, ok, okTotal: 0, missTotal: 0, invalid: 'unknown_receipt' }
+      } else {
+        const sid = sidOf(exec?.agent?.session)
+        if (sid && valid.length) {
+          linked = receiptsCache.filter((r) => r.sid === sid && r.facts.some((f) => valid.includes(String(f.id)))).sort((a, b) => (b.at || 0) - (a.at || 0))[0] || null
+        }
+      }
+      const fallback = []
+      const skippedIds = []
+      let synced = 0
+      for (const id of valid) {
+        const item = linked ? linked.facts.find((f) => String(f.id) === id) : null
+        if (item) {
+          const res = applyReceiptVote({ receiptId: linked.id, factId: id, vote: ok ? 'ok' : 'miss', source: 'self', via: 'tool', why: note || '模型判断这条参与了自己的回答', at: now })
+          if (res && res.ok) {
+            if (!res.skippedManual && !res.skippedExisting && (res.changed || res.vote === (ok ? 'ok' : 'miss'))) synced++
+            continue
+          }
+          if (res && res.code === 'write_failed') return { error: '自评已判断，但本地回执写入失败；未重复计票。', n: 0, ok, okTotal: 0, missTotal: 0, invalid: 'write_failed' }
+          // 同一回执里私密/隔离/已删事实由模型端不可见，也不能落进旧计数器造成重复自报双计；直接跳过。
+          skippedIds.push(id)
+          continue
+        }
+        fallback.push(id)
+      }
+      if (fallback.length) {
+        bumpFactUsage(fallback, (row) => {
+          if (ok) row.usedOk = (Number(row.usedOk) || 0) + 1
+          else row.usedMiss = (Number(row.usedMiss) || 0) + 1
+          row.usedAt = now
+          if (note) {
+            row.usedNote = Array.isArray(row.usedNote) ? row.usedNote : []
+            row.usedNote.unshift({ at: now, ok, note })
+            row.usedNote = row.usedNote.slice(0, 3)
+          }
+        })
+      }
+      loadFactUsage()
       const nums = { okTotal: 0, missTotal: 0 }
       for (const id of Object.keys(factUsage)) {
         nums.okTotal += Number(factUsage[id].usedOk) || 0
@@ -2907,29 +3188,7 @@ function cleanDebtText(raw) {
         nums.okTotal += Number(f.usedOk) || 0
         nums.missTotal += Number(f.usedMiss) || 0
       }
-      const now = Date.now()
-      let n = 0
-      const touch = []
-      for (const id of ids) {
-        if (!byId.has(id)) continue
-        touch.push(id)
-        n++
-      }
-      if (touch.length) {
-        bumpFactUsage(touch, (row) => {
-          if (ok) row.usedOk = (Number(row.usedOk) || 0) + 1
-          else row.usedMiss = (Number(row.usedMiss) || 0) + 1
-          row.usedAt = now
-          if (note) {
-            row.usedNote = Array.isArray(row.usedNote) ? row.usedNote : []
-            row.usedNote.unshift({ at: now, ok, note })
-            row.usedNote = row.usedNote.slice(0, 3)
-          }
-        })
-        if (ok) nums.okTotal += touch.length
-        else nums.missTotal += touch.length
-      }
-      return { n, ok, okTotal: nums.okTotal, missTotal: nums.missTotal }
+      return { n: valid.length, ok, okTotal: nums.okTotal, missTotal: nums.missTotal, ...(linked ? { receiptId: linked.id, receiptSynced: synced, ...(skippedIds.length ? { receiptSkipped: skippedIds.length } : {}) } : {}) }
     },
   })
 
@@ -6062,6 +6321,7 @@ function cleanDebtText(raw) {
     const base = {
       attempts: 0, ok: 0, failed: 0, lastAt: 0, lastOkAt: 0, lastError: '', lastTrigger: '',
       lastShadowedTokens: 0, lastFramedTokens: null, lastSavedTokens: null,
+      lastKeepTurns: null, lastRequestedKeepTurns: null, degradedCount: 0,
       totalShadowedTokens: 0, totalSavedTokensEst: 0,
       consecutiveFailures: 0, circuitOpenUntil: 0, updatedAt: 0,
     }
@@ -6077,6 +6337,9 @@ function cleanDebtText(raw) {
         lastShadowedTokens: num(o.lastShadowedTokens, 0),
         lastFramedTokens: o.lastFramedTokens === null || o.lastFramedTokens === undefined ? null : num(o.lastFramedTokens, null),
         lastSavedTokens: o.lastSavedTokens === null || o.lastSavedTokens === undefined ? null : num(o.lastSavedTokens, null),
+        lastKeepTurns: o.lastKeepTurns === null || o.lastKeepTurns === undefined ? null : num(o.lastKeepTurns, null),
+        lastRequestedKeepTurns: o.lastRequestedKeepTurns === null || o.lastRequestedKeepTurns === undefined ? null : num(o.lastRequestedKeepTurns, null),
+        degradedCount: num(o.degradedCount, 0),
         totalShadowedTokens: num(o.totalShadowedTokens, 0),
         totalSavedTokensEst: num(o.totalSavedTokensEst, 0),
         consecutiveFailures: num(o.consecutiveFailures, 0),
@@ -6107,6 +6370,9 @@ function cleanDebtText(raw) {
       ownerStats.lastSavedTokens = outcome.savedTokens === null || outcome.savedTokens === undefined ? null : Number(outcome.savedTokens)
       ownerStats.totalShadowedTokens += ownerStats.lastShadowedTokens
       ownerStats.totalSavedTokensEst += Number(outcome.savedTokens) || 0
+      ownerStats.lastKeepTurns = Number.isFinite(Number(outcome.effectiveKeepTurns)) ? Number(outcome.effectiveKeepTurns) : null
+      ownerStats.lastRequestedKeepTurns = Number.isFinite(Number(outcome.requestedKeepTurns)) ? Number(outcome.requestedKeepTurns) : null
+      if (outcome.degraded === true) ownerStats.degradedCount += 1
       ownerStats.consecutiveFailures = 0
       ownerStats.circuitOpenUntil = 0
     } else {
@@ -6124,8 +6390,8 @@ function cleanDebtText(raw) {
     status: ownerEnabled ? 'pending' : 'off',
     code: ownerEnabled ? '' : (cfg.edition === 'core' ? 'core_locked' : 'disabled'),
     reason: ownerEnabled ? '' : (cfg.edition === 'core'
-      ? '当前是 core 档位：对话压缩（owner 引擎）在 core 下强制关闭，不能启用'
-      : '对话压缩（owner 引擎）未启用；当前由宿主自己的压缩实现负责压缩'),
+      ? `当前是 core 档位：对话压缩（${OWNER_ENGINE_NAME}）在 core 下强制关闭，不能启用`
+      : `对话压缩（${OWNER_ENGINE_NAME}）未启用；当前由宿主自己的压缩实现负责压缩`),
     mounted: false,
     backend: '',
     backendLabel: '',
@@ -6147,13 +6413,13 @@ function cleanDebtText(raw) {
       try { seat = ctx.get('compaction', false) } catch { seat = undefined }
       if (seat) {
         const nm = (seat && seat.constructor && seat.constructor.name) || typeof seat
-        ownerState.seatOccupiedBy = ownerState.mounted ? 'memory-tracks owner' : nm
+        ownerState.seatOccupiedBy = ownerState.mounted ? OWNER_ENGINE_LABEL : nm
       } else {
         ownerState.seatOccupiedBy = ''
       }
       if (ownerState.mounted) {
         ownerState.backend = 'memory-tracks-owner'
-        ownerState.backendLabel = 'memory-tracks owner 压缩引擎'
+      ownerState.backendLabel = OWNER_ENGINE_LABEL
       } else if (ownerState.biliActive || ownerState.biliGate) {
         ownerState.backend = 'billion-context'
         ownerState.backendLabel = 'billion-context'
@@ -6186,7 +6452,7 @@ function cleanDebtText(raw) {
         ownerState.status = 'blocked'
         ownerState.code = probe.code
         ownerState.reason = probe.reason
-        try { ctx.logger?.warn?.(`memory-tracks: owner 压缩引擎未启用（fail-soft，不占座，回退宿主压缩）：${probe.reason}`) } catch { /* ignore */ }
+        try { ctx.logger?.warn?.(`memory-tracks: ${OWNER_ENGINE_NAME}未启用（fail-soft，不占座，回退宿主压缩）：${probe.reason}`) } catch { /* ignore */ }
       } else {
         const engine = installOwnerEngine(ctx, {
           ownerMode: cfg.ownerMode,
@@ -6194,6 +6460,7 @@ function cleanDebtText(raw) {
           thresholdRatio: cfg.ownerThresholdRatio,
           retainRatio: cfg.ownerRetainRatio,
           retainExplicit: cfg.ownerRetainExplicit,
+          keepTurns: cfg.ownerKeepTurns,
           headroomTokens: cfg.ownerHeadroomTokens,
           summaryMaxTokens: cfg.ownerSummaryMaxTokens,
           maxOverflowRetries: cfg.ownerMaxOverflowRetries,
@@ -6213,13 +6480,13 @@ function cleanDebtText(raw) {
         ownerState.reason = ''
         ownerState.installedAt = Date.now()
         ownerState.engine = engine
-        ctx.logger?.info?.(`memory-tracks: owner 压缩引擎已挂载（ctx.compaction，mode=${cfg.ownerMode}）`)
+        ctx.logger?.info?.(`memory-tracks: ${OWNER_ENGINE_NAME}压缩引擎已挂载（mode=${cfg.ownerMode}，保留最近 ${cfg.ownerKeepTurns} 轮原文）`)
       }
     } catch (e) {
       ownerState.status = 'failed'
       ownerState.code = 'install_failed'
       ownerState.lastError = String((e && e.message) || e || '').slice(0, 300)
-      ownerState.reason = `owner 压缩引擎安装失败（fail-soft，不占座，回退宿主压缩）：${ownerState.lastError}`
+        ownerState.reason = `${OWNER_ENGINE_NAME}压缩引擎安装失败（fail-soft，不占座，回退宿主压缩）：${ownerState.lastError}`
       try { ctx.logger?.warn?.(`memory-tracks: ${ownerState.reason}`) } catch { /* ignore */ }
     }
   }
@@ -7393,8 +7660,8 @@ ${rows || '<tr><td colspan="5">还没有有效事实。</td></tr>'}
     return { ok: true, rebuilt: persisted, rebuiltMemory: ok, persisted, warning, index: { ...s } }
   }
 
-  // ── 对话压缩（owner 引擎）工作台接口：状态 + 统计 + 启停（需重启生效）
-  const OWNER_PRIVACY_TEXT = '摘要请求走你当前配置的模型路由（与正常对话同一个模型服务）：会话被压缩的片段会发给该模型服务，可能产生真实调用与费用。工作台不会读取或展示你的 API Key；原文仍完整保留在本地 raw/ 原话轨与宿主会话日志里，压缩只替换宿主上下文里的视图。'
+  // ── 对话压缩（留页引擎）工作台接口：状态 + 统计 + 启停（需重启生效）
+  const OWNER_PRIVACY_TEXT = `摘要请求走你当前配置的模型路由（与正常对话同一个模型服务）：较早的会话片段会发给该模型服务，可能产生真实调用与费用。工作台不会读取或展示你的 API Key。最近 ${cfg.ownerKeepTurns} 轮真人对话（同一轮连发合并）连同回答、工具步骤原样留在模型上下文；真实超窗或切小窗口等紧急情况才会按有界阶梯临时少保留几轮并记录告警。更早的对话逐字保存在本地 raw/ 对话库与宿主会话日志里，可用 mem_search / mem_read 找回，压缩只替换宿主上下文里的视图。`
   const wbCompressionState = () => {
     refreshOwnerBackendInfo()
     let engineStatus = null
@@ -7418,7 +7685,7 @@ ${rows || '<tr><td colspan="5">还没有有效事实。</td></tr>'}
       code: ownerState.code,
       reason: ownerState.reason,
       mounted: ownerState.mounted,
-      backend: { id: ownerState.backend, label: ownerState.backendLabel },
+      backend: { id: ownerState.backend, label: ownerState.backendLabel, name: ownerState.backend === 'memory-tracks-owner' ? OWNER_ENGINE_NAME : '' },
       seat: { occupiedBy: ownerState.seatOccupiedBy || '' },
       bili: { active: ownerState.biliActive, gate: ownerState.biliGate },
       host: ownerState.host,
@@ -7519,7 +7786,7 @@ ${rows || '<tr><td colspan="5">还没有有效事实。</td></tr>'}
   }
   const wbCompressionToggle = async (body) => {
     if (cfg.edition === 'core') {
-      return { ok: false, code: 'core_locked', error: '当前是 core 档位：对话压缩（owner 引擎）在 core 下强制关闭，不能启用' }
+    return { ok: false, code: 'core_locked', error: `当前是 core 档位：对话压缩（${OWNER_ENGINE_NAME}）在 core 下强制关闭，不能启用` }
     }
     if (typeof body?.enabled !== 'boolean') {
       return { ok: false, code: 'bad_request', error: '请求缺少 enabled（true/false）' }
@@ -7567,25 +7834,40 @@ ${rows || '<tr><td colspan="5">还没有有效事实。</td></tr>'}
           continue
         }
         if (!alive) { hidden++; continue }
-        out.push({ id: it.id, layer: cur.layer || it.layer, title: sanitizePreview(cur.text, TITLE_MAX) || '（无标题）', vote: it.v === 'ok' || it.v === 'miss' ? it.v : '', hidden: false })
+        const vote = it.v === 'ok' || it.v === 'miss' ? it.v : ''
+        out.push({
+          id: it.id, layer: cur.layer || it.layer, title: sanitizePreview(cur.text, TITLE_MAX) || '（无标题）', vote, hidden: false,
+          voteSource: vote ? (it.vs === 'self' ? 'self' : 'manual') : '',
+          ...(vote && it.vb ? { voteVia: it.vb === 'auto' ? 'auto' : 'tool' } : {}),
+          ...(vote && it.why ? { why: it.why } : {}),
+        })
       }
-      return { id: r.id, at: r.at, q: r.q, n: r.n, rawN: r.rawN, priv: !!r.priv, hidden, facts: out }
+      return { id: r.id, at: r.at, q: r.q, n: r.n, rawN: r.rawN, priv: !!r.priv, hidden, facts: out, judge: r.judge || null }
     }
     const receipts = all.slice(0, limit).map(dto)
     // 统计按全部回执的可见票算（隐藏条不计票），与「最近 N 次回忆」的 N 口径一致；
     // 工作台总览只取前 8 条展示，但顶部数字仍代表全部回执。
-    let okTotal = 0, missTotal = 0
+    let okTotal = 0, missTotal = 0, selfOk = 0, selfMiss = 0, manualOk = 0, manualMiss = 0
     for (const r of all) {
       for (const it of r.facts) {
         const c0 = receiptItemClass(it)
         const cur = byId.get(String(it.id))
         const alive = !!(cur && !dead.has(cur.id))
         if (!alive || c0 !== 'pub' || factClass(cur) !== 'pub') continue
-        if (it.v === 'ok') okTotal++
-        else if (it.v === 'miss') missTotal++
+        if (it.v === 'ok') { okTotal++; if (it.vs === 'self') selfOk++; else manualOk++ }
+        else if (it.v === 'miss') { missTotal++; if (it.vs === 'self') selfMiss++; else manualMiss++ }
       }
     }
-    return { receipts, total: all.length, limit, max: RECEIPT_MAX, includePrivate, stats: { ok: okTotal, miss: missTotal } }
+    return {
+      receipts, total: all.length, limit, max: RECEIPT_MAX, includePrivate,
+      stats: { ok: okTotal, miss: missTotal, selfOk, selfMiss, manualOk, manualMiss },
+      selfJudge: {
+        enabled: cfg.recallSelfJudge === true,
+        mode: cfg.recallSelfJudge === true ? '模型回复后自动补判未自报的公开事实' : '仅模型显式调用 mem_recall_used 自报',
+        coreLocked: cfg.edition === 'core',
+        status: publicSelfJudgeStatus(),
+      },
+    }
   }
   const wbRecallFeedback = async (body) => {
     const receiptId = typeof body?.receiptId === 'string' ? body.receiptId : ''
@@ -7594,46 +7876,9 @@ ${rows || '<tr><td colspan="5">还没有有效事实。</td></tr>'}
     if (!receiptId || !factId) return { ok: false, code: 'bad_request', error: '缺少 receiptId 或 factId' }
     if (receiptId.length > 40 || factId.length > 64) return { ok: false, code: 'bad_request', error: '参数过长' }
     if (rawVote !== 'ok' && rawVote !== 'miss' && rawVote !== 'none') return { ok: false, code: 'bad_vote', error: 'vote 只能是 ok / miss / none' }
-    const nextVote = normalizeVote(rawVote)
     if (!RECEIPT_ID_RE.test(receiptId) || !FACT_ID_RE.test(factId)) return { ok: false, code: 'bad_id', error: '回执号或事实 id 不合法' }
-    let out = null
-    withFileLock(cfg.dir, () => {
-      loadReceipts()
-      const rec = receiptsCache.find((r) => r.id === receiptId)
-      if (!rec) { out = { ok: false, code: 'unknown_receipt', error: '找不到这条回忆回执（可能已被清空或过期）' }; return }
-      const item = rec.facts.find((f) => f.id === factId)
-      if (!item) { out = { ok: false, code: 'fact_not_in_receipt', error: '这条事实不在该回执的召回结果里，不能反馈' }; return }
-      // 按当前事实库的可见性拒绝：隔离永不投票；私密只在显式可见时也不行（工作台按钮只对公开事实开放）；
-      // 事实已删/被取代/过期 → 拒绝。落盘时是隔离的，即使后来变公开也拒绝（保守）。
-      loadFacts()
-      const c0 = receiptItemClass(item)
-      if (c0 === 'iso') { out = { ok: false, code: 'hidden_fact', error: '隔离范围的事实不在工作台展示，也不能在此反馈' }; return }
-      const dead = supersededIds()
-      const fact = facts.find((f) => String(f.id) === factId)
-      if (!fact || dead.has(fact.id)) { out = { ok: false, code: 'unknown_fact', error: '这条事实已不在事实库里（可能被合并、取代或删除）' }; return }
-      if (factClass(fact) !== 'pub') { out = { ok: false, code: 'hidden_fact', error: '私密/隔离范围的事实不在工作台展示，也不能在此反馈' }; return }
-      const d = voteDelta(item.v || '', nextVote)
-      if (!d.changed) { out = { ok: true, changed: false, vote: item.v || '', factId, receiptId }; return }
-      // 先改计数（同一把锁内，与 mem_recall_used 写的是同一份 facts-usage.json、同一对 usedOk/usedMiss）
-      loadFactUsage()
-      const row = factUsage[factId] || (factUsage[factId] = {})
-      const counts = applyUsageDelta(row, d)
-      if (d.to === 'ok' || d.to === 'miss') row.usedAt = Date.now()
-      saveFactUsage()
-      // 再改回执里的票状态；写失败就回滚计数，保持一致
-      const prev = item.v || ''
-      if (d.to) item.v = d.to; else delete item.v
-      try { saveReceipts(receiptsCache) } catch (e) {
-        if (prev) item.v = prev; else delete item.v
-        applyUsageDelta(row, { ok: -d.ok, miss: -d.miss })
-        saveFactUsage()
-        out = { ok: false, code: 'write_failed', error: '反馈没能写入本地回执文件，请稍后再试' }
-        return
-      }
-      const cal = usefulnessCalibration(fact, row)
-      out = { ok: true, changed: true, vote: d.to, factId, receiptId, calibration: cal, delta: { ok: d.ok, miss: d.miss } }
-    })
-    return out || { ok: false, code: 'write_failed', error: '反馈没能写入' }
+    // 人工点击只作“纠正/撤回”；同一份净增量状态机与模型自评共用，来源标记 manual。
+    return applyReceiptVote({ receiptId, factId, vote: rawVote, source: 'manual' })
   }
   const wbRecallClear = async (body) => {
     if (body?.confirm !== true) return { ok: false, code: 'need_confirm', error: '清空回忆回执需要确认（confirm: true）' }

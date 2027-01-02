@@ -16,10 +16,10 @@
 ## 先看演示：找回一句原话
 
 <p align="center">
-  <a href="docs/demo.gif" title="点开看 1280×800 原始动图"><img src="docs/demo.gif" alt="当前 v1.3.1 工作台真实界面截图连播：六条合成对话落盘；重新拉起插件进程后搜索蓝色行李箱，只剩一条命中；点开显示逐字原话和 rid。合成测试数据，非真人记忆。" width="100%"></a>
+  <a href="docs/demo.gif" title="点开看 1280×800 原始动图"><img src="docs/demo.gif" alt="v1.3.1 工作台真实界面截图连播：六条合成对话落盘；重新拉起插件进程后搜索蓝色行李箱，只剩一条命中；点开显示逐字原话和 rid。合成测试数据，非真人记忆。" width="100%"></a>
 </p>
 
-上面是**当前 v1.3.1 工作台的真实界面截图连播，合成测试对话、非真人记忆**：六句原话落盘 → 重新拉起插件进程后搜「蓝色行李箱」→ 点开看到逐字原文和 `rid`。点击动图可看原始尺寸。
+上面是 **v1.3.1 工作台的真实界面截图连播，合成测试对话、非真人记忆**：六句原话落盘 → 重新拉起插件进程后搜「蓝色行李箱」→ 点开看到逐字原文和 `rid`。点击动图可看原始尺寸。
 
 ## 安装：一条命令，记得显式选 `core`
 
@@ -58,7 +58,7 @@ dsh plugin --profile desktop add dsh-memory-tracks
   <img alt="DSH plugin" src="https://img.shields.io/badge/DSH-plugin-8b5cf6">
 </p>
 
-> **发行状态：v1.3.1 已正式发布**（npm `latest` 通道，2026-12-31）。它是 1.3.1-rc.1 的转正版：代码与 rc.1 相同，面向 DSH 0.4（已实测 0.4.0-rc.2 与 0.4.1-alpha.1）补齐 `agent/request-finish` 的溢出/截断恢复、压力阈值、`answered-history` / `keepUnread` 区间选择和摘要输出上限适配，并带来 Linux 回归可移植性、记忆库按天日签、记忆潮汐直达指定日、长历史续页、年轮右键平移与显式操作提示，见 [CHANGELOG](CHANGELOG.md)。数据格式与 1.2.0 相同，工具数不变（core 14 / full 35）。发行说明见 [CHANGELOG](CHANGELOG.md)，发布检查见 [发行检查清单](docs/RELEASE-CHECKLIST.md)。
+> **发行状态：v1.4.0 已正式发布**（npm `latest` 通道，2027-01-02）。这一版带来 **留页（PageKeeper）** 压缩：普通压力下保住最近 6 轮真人对话及其回答/工具步骤，只压更早内容；真实超窗、手动压缩或逼近硬上限时有界降级并如实记录实际保留轮数。较早对话继续逐字留在本地 `raw/` 对话库，可检索可取回。还新增 **回忆自评**：`mem_recall` 带 `receiptId`，模型自己用 `mem_recall_used` 判断哪些事实真用上了，工作台按钮只作人工纠正；`recallSelfJudge` 可选自动补判默认关闭，开启时只复核公开事实并可能额外调用当前模型。数据格式与 1.3.1 兼容，工具数不变（core 14 / full 35）。发行说明见 [CHANGELOG](CHANGELOG.md)，发布检查见 [发行检查清单](docs/RELEASE-CHECKLIST.md)。
 >
 > **费用与默认行为**：`full` 下单 owner 压缩引擎未显式写 `owner` 时**默认开启**——它会把被压缩区间的会话消息发给当前配置模型，产生真实调用与费用；显式 `owner: false` 或工作台「对话压缩」停用始终被尊重，`core` 强制关；宿主模块缺失、不兼容或座位被占时 fail-soft 让位。工作台显示的「节省」是本地 token 估算，不是账单。完整变更、兼容范围与验证记录见 [CHANGELOG](CHANGELOG.md)。
 
@@ -71,7 +71,7 @@ dsh plugin --profile desktop add dsh-memory-tracks
 推荐 **Node 24**（`engines.node` 要求 `>=22`）。三种装法任选其一，装完重启一次宿主：
 
 ```bash
-# A. 从 npm 装（最新发布 1.3.1；也可使用本地打包的 tgz 或克隆目录安装）
+# A. 从 npm 装（最新发布 1.4.0；也可使用本地打包的 tgz 或克隆目录安装）
 dsh plugin --profile desktop add dsh-memory-tracks
 
 # B. 从 GitHub 作为 bundle 装
@@ -258,6 +258,9 @@ allowBuilds:
     # 未显式写 owner 的已有安装升级后同样默认走到可用 owner 路径；显式 owner: false 与工作台「对话压缩」关闭始终被尊重、不会偷偷重开。
     # core 档强制关闭；宿主内建/其他压缩器在位、模块缺失或不兼容时安全让位（fail-soft，不抢座、不影响聊天），状态与原因在工作台「对话压缩」卡可见。
     # owner: false                  # 显式关闭：写明即尊重
+    ownerKeepTurns: 6               # 留页：最近 6 轮真人对话（同轮连发合并）连同回答/工具步骤原样留在上下文；0 关闭按轮保护
+    # 较早对话逐字留在本地 raw/ 对话库（mem_search / mem_read 可查）；工作台「自动整理 → 对话压缩」显示为「留页」。
+    recallSelfJudge: false          # 回忆自评兜底（full，默认关）：只在模型没用 mem_recall_used 自报时，最终回复后额外调用当前会话模型补判公开事实，可能计费
     shadow: false                   # shadow-run 观察器（实验性，默认关；true 才注册 llm/stream 旁听）
     autoDistill: false              # 自动归纳候选（需配置 API Key；默认关；也可在工作台「自动整理 → 模型归纳设置」里开关）
     distillDaily: false             # 每日自动归纳（默认关；同上）
